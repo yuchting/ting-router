@@ -72,6 +72,12 @@ export const SCHEMA_2 = `
   ) STRICT;
   `;
 
+/** Added in schema version 3, the last one of phase 2. */
+export const SCHEMA_3 = `
+  ALTER TABLE egress ADD COLUMN credential_required INTEGER NOT NULL DEFAULT 0
+    CHECK (credential_required IN (0, 1));
+  `;
+
 export const PHASE_1 = { password: "synthetic-password-1", key: "tr_synthetic-phase-1-key", revokedKey: "tr_synthetic-phase-1-revoked", session: "p".repeat(43), publicUrl: "https://example.com/ting" };
 
 export async function createPhase1Database(path: string): Promise<void> {

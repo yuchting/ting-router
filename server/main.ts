@@ -9,7 +9,8 @@ import { createTingServer } from "./ting-server.ts";
 
 process.umask(0o077);
 const config = loadConfig(process.env);
-const db = openDatabase(join(config.dataDir, "ting.db"));
+const databasePath = join(config.dataDir, "ting.db");
+const db = openDatabase(databasePath);
 const renderer = await loadRenderer();
 const { direct, tlsProxy, closeEgress } = createTingServer({ config, db, renderer });
 const listeners: Server[] = [];
@@ -29,6 +30,7 @@ async function listen(server: Server, port: number, host: string): Promise<void>
 if (config.tlsProxyPort !== null) await listen(tlsProxy, config.tlsProxyPort, "127.0.0.1");
 await listen(direct, config.port, config.host);
 console.log(`ting-router is listening on ${config.host} port ${config.port}.`);
+console.log(`Database: ${databasePath}`);
 if (config.tlsProxyPort !== null) {
   console.log(`The TLS proxy listener is on 127.0.0.1 port ${config.tlsProxyPort}.`);
 } else if (new PublicUrlSetting(db).get()?.origin.startsWith("https:")) {

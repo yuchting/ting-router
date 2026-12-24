@@ -1,6 +1,7 @@
 import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { assertRoutingContent } from "./content.ts";
 
 /** ASCII "TING"; lets restore recognize our files. */
 export const APPLICATION_ID = 0x54494e47;
@@ -75,12 +76,92 @@ const MIGRATIONS = [
   ALTER TABLE egress ADD COLUMN credential_required INTEGER NOT NULL DEFAULT 0
     CHECK (credential_required IN (0, 1));
   `,
+  // Models get stable IDs. Public names are unique across models and Combos: the
+  // triggers hold for every process, whatever its own checks have seen.
+  // A candidate has no foreign key on purpose: a removed model stays visible to the admin.
+  `
+  ALTER TABLE provider_models RENAME TO previous_models;
+  CREATE TABLE provider_models (
+    id TEXT PRIMARY KEY,
+    alias TEXT NOT NULL UNIQUE,
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    upstream_model TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (provider_id, upstream_model)
+  ) STRICT;
+  INSERT INTO provider_models (id, alias, provider_id, upstream_model, created_at)
+    SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-'
+      || substr('89ab', 1 + abs(random() % 4), 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+      alias, provider_id, upstream_model, created_at FROM previous_models;
+  DROP TABLE previous_models;
+  CREATE TABLE modifier_profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'disabled', 'archived')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE UNIQUE INDEX modifier_profiles_by_name ON modifier_profiles (name COLLATE NOCASE) WHERE status <> 'archived';
+  CREATE TABLE modifier_revisions (
+    profile_id TEXT NOT NULL REFERENCES modifier_profiles(id),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    rules TEXT NOT NULL CHECK (json_valid(rules)),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, revision)
+  ) STRICT, WITHOUT ROWID;
+  CREATE TRIGGER modifier_revisions_are_immutable BEFORE UPDATE ON modifier_revisions
+    BEGIN SELECT RAISE(ABORT, 'a revision cannot be changed'); END;
+  CREATE TABLE combos (
+    id TEXT PRIMARY KEY,
+    alias TEXT NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    profile_id TEXT REFERENCES modifier_profiles(id),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE combo_candidates (
+    combo_id TEXT NOT NULL REFERENCES combos(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    model_id TEXT NOT NULL,
+    PRIMARY KEY (combo_id, position),
+    UNIQUE (combo_id, model_id)
+  ) STRICT, WITHOUT ROWID;
+  CREATE TRIGGER model_alias_added BEFORE INSERT ON provider_models
+    WHEN EXISTS (SELECT 1 FROM combos WHERE alias = NEW.alias)
+    BEGIN SELECT RAISE(ABORT, 'the public name is in use'); END;
+  CREATE TRIGGER model_alias_changed BEFORE UPDATE OF alias ON provider_models
+    WHEN EXISTS (SELECT 1 FROM combos WHERE alias = NEW.alias)
+    BEGIN SELECT RAISE(ABORT, 'the public name is in use'); END;
+  CREATE TRIGGER combo_alias_added BEFORE INSERT ON combos
+    WHEN EXISTS (SELECT 1 FROM provider_models WHERE alias = NEW.alias)
+    BEGIN SELECT RAISE(ABORT, 'the public name is in use'); END;
+  CREATE TRIGGER combo_alias_changed BEFORE UPDATE OF alias ON combos
+    WHEN EXISTS (SELECT 1 FROM provider_models WHERE alias = NEW.alias)
+    BEGIN SELECT RAISE(ABORT, 'the public name is in use'); END;
+  CREATE TABLE session_bindings (
+    key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+    combo_id TEXT NOT NULL REFERENCES combos(id) ON DELETE CASCADE,
+    session BLOB NOT NULL CHECK (length(session) = 32),
+    source TEXT NOT NULL,
+    profile_id TEXT,
+    revision INTEGER,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL,
+    PRIMARY KEY (key_id, combo_id, session),
+    FOREIGN KEY (profile_id, revision) REFERENCES modifier_revisions(profile_id, revision),
+    CHECK ((profile_id IS NULL) = (revision IS NULL))
+  ) STRICT, WITHOUT ROWID;
+  CREATE INDEX session_bindings_by_combo ON session_bindings (combo_id);
+  CREATE INDEX session_bindings_by_revision ON session_bindings (profile_id, revision);
+  `,
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length;
 
 /** Copied by restore in this order: a table follows every table it references. */
-export const RESTORED_TABLES = ["admin", "api_keys", "settings", "providers", "provider_models", "egress"] as const;
+export const RESTORED_TABLES = [
+  "admin", "api_keys", "settings", "providers", "provider_models", "egress", "modifier_profiles", "modifier_revisions", "combos", "combo_candidates", "session_bindings",
+] as const;
 /** Sign-in state. Never part of a backup and always emptied by restore. */
 export const EPHEMERAL_TABLES = ["sessions", "bootstrap_token"] as const;
 
@@ -126,13 +207,14 @@ export function migrate(db: DatabaseSync): void {
   });
 }
 
-/** Checks the current schema, SQLite integrity including CHECK constraints, and foreign keys. */
+/** Checks the current schema, SQLite integrity including CHECK constraints, foreign keys, and content. */
 export function validateDatabase(db: DatabaseSync): void {
   assertSchema(db, LATEST_VERSION);
   if (db.prepare("PRAGMA integrity_check").get()?.integrity_check !== "ok") {
     throw new Error("The database failed its integrity check.");
   }
   if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("The database has broken foreign key references.");
+  assertRoutingContent(db);
 }
 
 /** Returns the schema version, or 0 for a new empty file. */

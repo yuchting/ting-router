@@ -1,7 +1,7 @@
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import {
-  assertNotEmpty, compactTexts, count, finishCalls, readText, readTexts, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
-  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type StreamDecoder, type StreamMonitor,
+  assertNotEmpty, checkContent, checkFunction, checkToolChoice, compactTexts, count, errorIn, finishCalls, readText, readTexts, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
+  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type StreamDecoder, type StreamMonitor,
 } from "./core.ts";
 import type { JsonWork, StreamState } from "./budget.ts";
 import { incompleteStream, invalidParameter, invalidResponse, unsupportedOutput, unsupportedParameter } from "./errors.ts";
@@ -25,6 +25,7 @@ export const openaiResponses: Dialect = {
       if (index !== -1) throw unsupportedParameter(`input[${index}].type`);
     }
   },
+  checkInput,
   isResult: (body) => Array.isArray(body.output),
   createMonitor,
   decodeRequest,
@@ -40,6 +41,17 @@ export const openaiResponses: Dialect = {
 
   createDecoder: (state) => new ResponsesDecoder(state),
   createEncoder,
+
+  endingOf(body) {
+    const { status, output } = body as { status?: unknown; output: unknown[] };
+    if (status === "failed" || errorIn(body) !== null) return "failed";
+    if (status === "cancelled") return "canceled";
+    if (status === "incomplete") return "incomplete";
+    if (status === "completed") return output.some((item) => isObject(item) && (item.status === "in_progress" || item.status === "incomplete")) ? "incomplete" : "completed";
+    // Some servers leave the status out. Any other one means that the answer is not finished.
+    if (status !== undefined && status !== null) return "invalid";
+    return output.length > 0 ? "unknown" : "missing";
+  },
 
   assess(body) {
     assertNoError(body);
@@ -120,11 +132,13 @@ function decodeUsage(value: unknown): CoreUsage | null {
 }
 
 const START_EVENTS = new Set<unknown>(["response.created", "response.queued", "response.in_progress"]);
+const START_STATUS = new Set<unknown>(["queued", "in_progress"]);
 const END_EVENTS = new Set<unknown>(["response.completed", "response.incomplete", "response.failed"]);
 const CONTENT_EVENT = /^response\.(?:output_|content_part|function_call|refusal|reasoning)/;
 
 function createMonitor(state: StreamState): StreamMonitor {
   let started = false;
+  let ending: Ending = "unknown";
   const openCalls = new Set<unknown>();
   return {
     step(_message, value) {
@@ -134,11 +148,15 @@ function createMonitor(state: StreamState): StreamMonitor {
       if (type === "response.failed" && !started) throw providerFailure(null, isObject(response) ? response.error : null);
       if (START_EVENTS.has(type)) {
         if (!isObject(response)) throw invalidResponse();
+        assertNoError(response);
+        if (!START_STATUS.has(response.status ?? "in_progress")) throw invalidResponse();
         started = true;
       } else if (END_EVENTS.has(type)) {
         // The event and the status inside it have to agree, and a finished answer has no open calls.
         if (!started || !isObject(response) || (response.status !== undefined && type !== `response.${String(response.status)}`)) throw invalidResponse();
+        if (type !== "response.failed") assertNoError(response);
         if (type === "response.completed" && openCalls.size > 0) throw incompleteStream();
+        ending = type === "response.completed" ? "completed" : type === "response.incomplete" ? "incomplete" : "failed";
         return "done";
       } else if (!started && CONTENT_EVENT.test(String(type))) {
         throw invalidResponse();
@@ -150,10 +168,40 @@ function createMonitor(state: StreamState): StreamMonitor {
       }
       return started ? "open" : "waiting";
     },
+    ending: () => ending,
     end() {
       throw incompleteStream();
     },
   };
+}
+
+function checkInput(body: JsonObject): void {
+  const fields = new Fields(body, "");
+  fields.optionalString("instructions");
+  const input = fields.take("input");
+  if (!(typeof input === "string" || Array.isArray(input)) || input.length === 0) throw invalidParameter("input", "must be a non-empty string or list");
+  for (const item of typeof input === "string" ? [] : fields.sections("input")) {
+    const type = item.optionalString("type") ?? "message";
+    if (type === "message") {
+      item.string("role");
+      if (checkContent(item, "content", ["input_text", "output_text"]) === undefined) throw item.invalid("content", "is required");
+    } else if (type === "function_call") {
+      for (const name of ["call_id", "name", "arguments"]) item.string(name);
+    } else if (type === "function_call_output") {
+      item.optionalString("call_id");
+      const output = item.take("output");
+      if (typeof output !== "string" && !Array.isArray(output) && !isObject(output)) throw item.invalid("output", "must be a string, a list or an object");
+      if (Array.isArray(output)) checkContent(item, "output", ["input_text"]);
+    }
+  }
+  for (const tool of fields.sections("tools")) if (tool.string("type") === "function") checkFunction(tool, "parameters");
+  checkToolChoice(fields);
+  fields.number("max_output_tokens", { min: 1, max: 100_000_000, integer: true });
+  fields.number("temperature", { min: 0, max: 2 });
+  fields.number("top_p", { min: 0, max: 1 });
+  for (const name of ["parallel_tool_calls", "store"]) fields.boolean(name);
+  for (const name of ["text", "reasoning", "stream_options"]) fields.section(name);
+  fields.list("include");
 }
 
 function decodeRequest(body: JsonObject): CoreRequest {

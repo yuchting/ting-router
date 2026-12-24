@@ -1,12 +1,14 @@
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
+import { check } from "./content.ts";
 import { APPLICATION_ID, EPHEMERAL_TABLES, migrate, openDatabase, pragma, RESTORED_TABLES, validateDatabase } from "./database.ts";
-import { isModelAlias, isUpstreamModel } from "./providers.ts";
+import { isUpstreamModel } from "./providers.ts";
 import { isSealed } from "./secret-store.ts";
 import { isPasswordHash } from "./secrets.ts";
 import { parseProxyUrl, parseUpstreamUrl } from "./upstream-url.ts";
 import { InvalidPublicUrlError, parsePublicBaseUrl } from "../shared/mount.ts";
+import { isModelAlias } from "../shared/provider-types.ts";
 
 export interface RestoreOptions {
   /** The operator accepts that revoked keys and an older admin password can become valid again. */
@@ -111,7 +113,11 @@ function activeProxy(db: DatabaseSync): string | null {
   return row ? String(row.proxy_url) : null;
 }
 
-/** Rules the SQL schema cannot express: values that would break sign-in, keys or the mount. */
+/**
+ * Values that would break sign-in, keys, providers or the mount. A server that
+ * finds one of them in its own database still starts, so that the console can
+ * repair it. What validateDatabase() checks was checked with the snapshot.
+ */
 function assertContent(path: string): void {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
@@ -133,15 +139,6 @@ function assertContent(path: string): void {
 
 /** Whether credentials can be decrypted is not checked: the key file is kept apart from backups. */
 function assertProviderContent(db: DatabaseSync): void {
-  const check = (what: string, valid: () => boolean) => {
-    let ok = false;
-    try {
-      ok = valid();
-    } catch {
-      // Parsers throw on invalid values.
-    }
-    if (!ok) throw new Error(`The database content is invalid: ${what}.`);
-  };
   for (const row of db.prepare("SELECT base_url, secret, headers FROM providers").iterate()) {
     check("provider base URL", () => parseUpstreamUrl(row.base_url).href === row.base_url);
     check("provider credential", () => [row.secret, row.headers].every((value) => value === null || isSealed(value)));

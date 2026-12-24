@@ -7,6 +7,7 @@ import { Egress } from "./egress.ts";
 import { Providers } from "./providers.ts";
 import { PublicUrlSetting } from "./public-url.ts";
 import { SecretStore } from "./secret-store.ts";
+import { SessionBindings } from "./session-bindings.ts";
 
 const USAGE = `Usage: npm run admin -- <command>
 
@@ -21,17 +22,22 @@ const USAGE = `Usage: npm run admin -- <command>
                          without proxy settings makes provider requests go out directly.
   discard-provider-secrets --accept-secret-loss
                          For a lost key file: delete all stored provider and proxy
-                         credentials and block what needed them until it is set up again.`;
+                         credentials and block what needed them until it is set up again.
+  forget-sessions <days> --accept-session-loss
+                         Delete pinned client sessions that were not used for that many
+                         days. If one continues, it gets the current context modifier.`;
 
 const ACCEPT_ROLLBACK = "--accept-credential-rollback";
 const ACCEPT_LOSS = "--accept-secret-loss";
+const ACCEPT_SESSIONS = "--accept-session-loss";
 
 process.umask(0o077);
 
 async function main([command, argument, ...rest]: string[]): Promise<void> {
   const acceptCredentialRollback = command === "restore" && rest[0] === ACCEPT_ROLLBACK;
   if (acceptCredentialRollback) rest.shift();
-  const needsArgument = command === "set-public-url" || command === "backup" || command === "restore" || command === "discard-provider-secrets";
+  if (command === "forget-sessions" && rest.shift() !== ACCEPT_SESSIONS) throw new Error(USAGE);
+  const needsArgument = command === "forget-sessions" || command === "set-public-url" || command === "backup" || command === "restore" || command === "discard-provider-secrets";
   if (rest.length > 0 || needsArgument !== (argument !== undefined)) throw new Error(USAGE);
   const config = loadConfig(process.env);
   const databasePath = join(config.dataDir, "ting.db");
@@ -80,6 +86,11 @@ async function main([command, argument, ...rest]: string[]): Promise<void> {
         if (credentialRequired) {
           console.log(`The proxy credential was deleted too. ${enabled ? "All provider requests are blocked" : "The proxy cannot be enabled"} until you enter it again on the Settings page, or state there that the proxy needs none.`);
         }
+      });
+    case "forget-sessions":
+      if (!/^\d{1,5}$/.test(argument!) || Number(argument) < 1) throw new Error(USAGE);
+      return withDatabase(databasePath, (db) => {
+        console.log(`${new SessionBindings(db).forget(Number(argument))} sessions deleted.`);
       });
     default:
       throw new Error(USAGE);

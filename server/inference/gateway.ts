@@ -1,22 +1,31 @@
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ApiKeys } from "../api-keys.ts";
+import type { ComboRoute, Combos } from "../combos.ts";
 import { CredentialGuard } from "../credential-guard.ts";
 import { toEgressError, EgressError, type Egress } from "../egress.ts";
 import { AppError } from "../errors.ts";
 import type { RequestContext } from "../http-boundary.ts";
+import { AVAILABLE_RULES, runRules, type ModifierRule } from "../modifier-rules.ts";
 import { answerHeaders, assertPlainEncoding, callProvider, failureOf, mediaType, providerFailure, readBounded, visibleError, type ProviderResponse } from "../provider-client.ts";
 import type { Providers, ResolvedModel } from "../providers.ts";
+import type { SessionBindings } from "../session-bindings.ts";
 import type { Transport } from "../transport.ts";
+import type { ApiKey } from "../../shared/api-types.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
 import { anthropicMessages } from "./anthropic-messages.ts";
 import { BODY_COST, JsonWork, StreamState, WorkBudget, type Reservation, type StreamLimits } from "./budget.ts";
-import { sseMessage, type Dialect, type StreamMessage, type StreamPhase } from "./core.ts";
-import { busy, GatewayError, invalidParameter, invalidResponse, NO_RETRY, unsupportedParameter } from "./errors.ts";
+import { accountReference } from "./account-state.ts";
+import { tryInOrder, type ComboLimits } from "./combo.ts";
+import { errorIn, sseMessage, type CoreEvent, type CoreRequest, type Dialect, type Ending, type StreamMessage, type StreamPhase } from "./core.ts";
+import { findSession } from "./downstream-session.ts";
+import { accountBound, asCandidateProblem, busy, canceledByProvider, GatewayError, invalidParameter, invalidResponse, NO_RETRY, providerUnavailable, requestTooLarge, unknownKey, unknownModel, unsupportedParameter } from "./errors.ts";
 import { isObject, JSON_LIMITS, type JsonObject } from "./json.ts";
 import { openaiChat } from "./openai-chat.ts";
 import { openaiResponses } from "./openai-responses.ts";
 import { closeBody, isComment, readMessages, release } from "./sse.ts";
+import { notify, type AttemptRecord, type Failure, type InferenceHooks, type RequestRecord } from "./telemetry.ts";
 
 export const DIALECTS: Record<Protocol, Dialect> = { "openai-chat": openaiChat, "openai-responses": openaiResponses, "anthropic-messages": anthropicMessages };
 
@@ -28,7 +37,7 @@ const ANTHROPIC_VERSIONS = ["2023-06-01", "2026-10-21"];
 const MAX_HELD_CHARS = 256 * 1024;
 const MAX_HELD_EVENTS = 64;
 
-export interface InferenceLimits extends StreamLimits {
+export interface InferenceLimits extends StreamLimits, ComboLimits {
   /** Requests handled at the same time, including open streams. */
   maxActive: number;
   /** Estimated memory of all requests together. See budget.ts for what is counted. */
@@ -58,12 +67,23 @@ export const DEFAULT_LIMITS: InferenceLimits = {
   headersTimeoutMs: 600_000,
   idleTimeoutMs: 300_000,
   stallTimeoutMs: 300_000,
+  candidateTimeoutMs: 600_000,
+  comboTimeoutMs: 900_000,
 };
 
 export interface InferenceServices {
   keys: ApiKeys;
   providers: Providers;
   egress: Egress;
+  combos: Combos;
+  sessions: SessionBindings;
+}
+
+export interface InferenceOptions {
+  limits?: Partial<InferenceLimits> | undefined;
+  /** Rules that context modifier profiles can contain. */
+  rules?: readonly ModifierRule[] | undefined;
+  hooks?: InferenceHooks | undefined;
 }
 
 /** The client's request after authentication and parsing. It does not change between attempts. */
@@ -75,6 +95,11 @@ export interface ClientRequest {
   headers: IncomingMessage["headers"];
   beta: boolean;
   signal: AbortSignal;
+  /**
+   * Set for Combos. All attempts share one decoded form, and an answer that
+   * reports a failure, or no regular end, counts as a failed attempt.
+   */
+  combo?: { core(): CoreRequest };
 }
 
 /**
@@ -82,40 +107,114 @@ export interface ClientRequest {
  * client yet. Whoever holds it must call close(), whether or not it was
  * delivered: only then are the provider connection and the memory given back.
  */
-export type Answer = { headers: Record<string, string>; close(): Promise<void> } & ({ kind: "json"; content: Buffer } | { kind: "stream"; first: string; rest: AsyncGenerator<string> });
+export type Answer = { headers: Record<string, string>; end(): AnswerEnd; close(): Promise<void> } & ({ kind: "json"; content: Buffer } | { kind: "stream"; first: string; rest: AsyncGenerator<string> });
+
+/** What the provider said about the end of its answer. Valid once the answer was read completely. */
+export interface AnswerEnd {
+  ending: Ending;
+  /** Set for a failure that the provider reports inside its regular answer. */
+  failure: Failure | null;
+}
+
+/** An answer on its way to the client, and the one report of how its attempt ended. */
+interface Running {
+  answer: Answer;
+  report(end: AnswerEnd): void;
+}
 
 /**
  * Serves /v1. Clients choose a public model name; the provider, its URL and
  * its credentials come only from the stored configuration.
  */
-export function createInference({ keys, providers, egress }: InferenceServices, overrides: Partial<InferenceLimits> = {}) {
+export function createInference({ keys, providers, egress, combos, sessions }: InferenceServices, { limits: overrides = {}, rules = AVAILABLE_RULES, hooks = {} }: InferenceOptions = {}) {
   const limits = { ...DEFAULT_LIMITS, ...overrides };
   const work = new WorkBudget(limits.maxWorkBytes);
   let active = 0;
 
   /**
+   * One attempt. It is reported here if it fails before its answer begins, and
+   * otherwise by whoever delivers the answer. Its errors say whether another
+   * provider may be asked.
+   */
+  const run = async (record: RequestRecord, candidate: Pick<AttemptRecord, "position" | "modelId" | "providerId">, model: () => ResolvedModel, request: ClientRequest, client: AbortSignal): Promise<Running> => {
+    const started = performance.now();
+    const attempted = { traceId: record.traceId, ...candidate };
+    record.attempts += 1;
+    let readyMs: number | null = null;
+    const report = ({ ending, failure }: AnswerEnd) => notify(() => hooks.attempt?.({ ...attempted, outcome: ending, readyMs, failure, durationMs: performance.now() - started }));
+    try {
+      const answer = await attempt(egress, model(), request, limits, work);
+      const beginning = (readyMs = performance.now() - started);
+      notify(() => hooks.ready?.({ ...attempted, readyMs: beginning }));
+      return { answer, report };
+    } catch (error) {
+      const failure = toGatewayError(error);
+      if (client.aborted) report({ ending: "canceled", failure: null });
+      else report({ ending: failure.code === "provider_canceled" ? "canceled" : "failed", failure: describe(failure) });
+      throw failure;
+    }
+  };
+
+  /**
+   * One logical request to a Combo. The order, the session's rules and the
+   * changed body are determined once, before the first attempt. The memory of
+   * a changed body belongs to the caller's reservation.
+   */
+  const openCombo = async (route: ComboRoute, key: ApiKey, req: IncomingMessage, original: ClientRequest, text: string, memory: Reservation, record: RequestRecord): Promise<Running> => {
+    const { dialect, model, signal } = original;
+    assertPortable(dialect, original.body);
+    const session = findSession(req.rawHeaders, dialect.protocol, original.body);
+    const { rules: pinned, ...binding } = sessions.resolve(key.id, route.id, model, session);
+    record.session = session?.source ?? null;
+    const { body, audit } = runRules(pinned, rules, { protocol: dialect.protocol, body: original.body }, text, memory, limits);
+    record.modifier = { ...binding, rules: audit };
+    // A rule must not add what a client may not send either.
+    if (body !== original.body) assertPortable(dialect, body);
+
+    const request: ClientRequest = { ...original, body, combo: { core: memoize(() => dialect.decodeRequest(body)) } };
+    return tryInOrder(route, model, limits, signal, {
+      attempt: ({ modelId, providerId, open: openModel }, position, limited) => run(record, { position, modelId, providerId }, openModel, { ...request, signal: limited }, signal),
+      skipped: ({ modelId, providerId }, position, error) =>
+        notify(() => hooks.attempt?.({ traceId: record.traceId, position, modelId, providerId, outcome: "skipped", readyMs: null, failure: describe(error), durationMs: 0 })),
+      withdrawn: ({ modelId }) => combos.withdrawn(key.id, route.id, modelId),
+    });
+  };
+
+  /**
    * Everything up to the answer. The request and its parsed form are counted
    * here, once for all attempts, and not referenced after it returns.
    */
-  const open = async (req: IncomingMessage, dialect: Dialect, beta: boolean, signal: AbortSignal): Promise<Answer> => {
+  const open = async (req: IncomingMessage, dialect: Dialect, beta: boolean, signal: AbortSignal, record: RequestRecord): Promise<Running> => {
     const reservation = work.reservation();
+    const modified = work.reservation();
     const parsed = new JsonWork(limits, work, "request");
     try {
       const text = await readBody(req, limits.maxRequestBytes, (size) => {
         if (!reservation.hold(size * BODY_COST)) throw busy();
       });
       // The key may have been revoked while a slow body was still arriving.
-      authenticate(keys, req);
+      const key = authenticate(keys, req);
+      record.keyId = key.id;
       const body = parsed.parse(text);
       if (!body) throw new GatewayError(400, "invalid_json", "The request body is not a valid JSON object.");
       const { model, stream = null } = body;
       if (typeof model !== "string") throw invalidParameter("model", "must be a string");
       if (stream !== null && typeof stream !== "boolean") throw invalidParameter("stream", "must be a boolean");
 
+      const request: ClientRequest = { dialect, body, model, stream: stream === true, headers: req.headers, beta, signal };
+      record.stream = request.stream;
       const resolved = providers.resolveAlias(model);
-      if (!resolved) throw new GatewayError(404, "model_not_found", `The model "${model.slice(0, 128)}" does not exist or is disabled.`, { param: "model" });
-      return await attempt(egress, resolved, { dialect, body, model, stream: stream === true, headers: req.headers, beta, signal }, limits, work);
+      if (resolved) {
+        const { modelId, target } = resolved;
+        record.route = { kind: "model", id: modelId };
+        return await run(record, { position: 0, modelId, providerId: target.id }, () => resolved, request, signal);
+      }
+      const combo = combos.resolve(model);
+      if (!combo) throw unknownModel(model);
+      record.route = { kind: "combo", id: combo.id };
+      return await openCombo(combo, key, req, request, text, modified, record);
     } finally {
+      modified.release();
       parsed.release();
       reservation.release();
     }
@@ -128,6 +227,10 @@ export function createInference({ keys, providers, egress }: InferenceServices, 
       if (!res.writableFinished) canceled.abort();
     });
     let counted = false;
+    const started = performance.now();
+    const record: RequestRecord = {
+      traceId: randomUUID(), protocol: dialect.protocol, stream: false, keyId: null, route: null, session: null, modifier: null, attempts: 0, outcome: "failed", status: null, durationMs: 0,
+    };
     try {
       // First of all, so that a key is never evaluated on a plaintext connection.
       if (!transport.trusted) {
@@ -141,19 +244,39 @@ export function createInference({ keys, providers, egress }: InferenceServices, 
       if (active >= limits.maxActive) throw busy();
       active += 1;
       counted = true;
-      await deliver(res, await open(req, dialect, beta, canceled.signal), dialect, canceled.signal, limits.stallTimeoutMs);
+      const { answer, report } = await open(req, dialect, beta, canceled.signal, record);
+      let broken: GatewayError | null;
+      try {
+        broken = await deliver(res, answer, dialect, canceled.signal, limits.stallTimeoutMs);
+      } catch (error) {
+        // Only the client's side throws here: it left, or it takes no more data.
+        report({ ending: "canceled", failure: null });
+        throw error;
+      }
+      const end: AnswerEnd = broken ? { ending: "failed", failure: describe(broken) } : answer.end();
+      report(end);
+      record.outcome = broken ? "interrupted" : end.ending;
     } catch (error) {
-      if (canceled.signal.aborted || res.headersSent) return void res.destroy();
-      sendFailure(res, dialect, toGatewayError(error));
+      if (canceled.signal.aborted || res.headersSent) {
+        record.outcome = canceled.signal.aborted ? "canceled" : "interrupted";
+        return void res.destroy();
+      }
+      const failure = toGatewayError(error);
+      record.status = failure.status;
+      sendFailure(res, dialect, failure);
     } finally {
-      if (counted) active -= 1;
+      if (counted) {
+        active -= 1;
+        record.durationMs = performance.now() - started;
+        notify(() => hooks.request?.(record));
+      }
     }
   };
 }
 
 /**
  * One request to one provider. It either returns an answer or throws, always
- * before the client received anything, so that a later release can try another
+ * before the client received anything, so that a Combo can try another
  * provider at this point without repeating output. When it throws, the call is
  * already closed. Its errors are safe to show.
  */
@@ -187,10 +310,11 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
     if (response.statusCode !== 200) throw await failureOf(response);
     const headers = answerHeaders(response, guard);
     if (!stream) {
-      const content = await readAnswer(response, provider, request, guard, limits, memory, state.json);
-      return { kind: "json", headers, content, close: async () => giveBack() };
+      const { content, end } = await readAnswer(response, provider, request, guard, limits, memory, state.json);
+      return { kind: "json", headers, content, end: () => end, close: async () => giveBack() };
     }
-    const rest = relay(response, native ? nativeStream(provider, request.model, guard, state) : translatedStream(provider, request, guard, state), guard, state);
+    const processor = native ? nativeStream(provider, request.model, guard, state) : translatedStream(provider, request, guard, state);
+    const rest = relay(response, processor, guard, state);
     // Waiting for the first message turns an early failure into a proper error response.
     const first = await rest.next();
     if (first.done) throw invalidResponse();
@@ -199,6 +323,7 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
       headers,
       first: first.value,
       rest: visibleFailures(rest, guard),
+      end: () => processor.outcome(),
       close: async () => {
         await rest.return(undefined);
         giveBack();
@@ -211,17 +336,56 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
   }
 }
 
-function encodeBody(provider: Dialect, { dialect, body, headers, beta }: ClientRequest, upstreamModel: string, json: JsonWork): JsonObject {
+/** Runs the function at most once and repeats its result or its error. */
+function memoize<T>(run: () => T): () => T {
+  let settled: { value: T } | { error: unknown } | null = null;
+  return () => {
+    if (settled === null) {
+      try {
+        settled = { value: run() };
+      } catch (error) {
+        settled = { error };
+      }
+    }
+    if ("error" in settled) throw settled.error;
+    return settled.value;
+  };
+}
+
+/**
+ * Refuses what no candidate may get, before a session is pinned or a provider
+ * asked, and whatever protocol the candidates speak. Account state is refused
+ * even if there is one provider: its address, key or headers can have changed
+ * since, and nothing here records which account issued what.
+ */
+function assertPortable(dialect: Dialect, body: JsonObject): void {
+  dialect.checkNative(body);
+  const reference = accountReference(dialect.protocol, body);
+  if (reference !== null) throw accountBound(reference);
+  dialect.checkInput(body);
+}
+
+function describe({ kind, status, code }: GatewayError): Failure {
+  return { kind, status, code };
+}
+
+function encodeBody(provider: Dialect, { dialect, body, headers, beta, combo }: ClientRequest, upstreamModel: string, json: JsonWork): JsonObject {
   if (provider === dialect) {
     dialect.checkNative(body);
     return { ...body, model: upstreamModel };
   }
   if (headers["anthropic-beta"] !== undefined) throw unsupportedParameter("anthropic-beta");
   if (beta) throw unsupportedParameter("beta");
-  return provider.encodeRequest(dialect.decodeRequest(body), upstreamModel, json);
+  if (!combo) return provider.encodeRequest(dialect.decodeRequest(body), upstreamModel, json);
+  try {
+    return provider.encodeRequest(combo.core(), upstreamModel, json);
+  } catch (error) {
+    // assertPortable() has found the form of the request sound, so another provider may well take it.
+    throw asCandidateProblem(error);
+  }
 }
 
-async function readAnswer(response: ProviderResponse, provider: Dialect, { dialect, model, body: clientBody }: ClientRequest, guard: CredentialGuard, limits: InferenceLimits, memory: Reservation, json: JsonWork): Promise<Buffer> {
+async function readAnswer(response: ProviderResponse, provider: Dialect, { dialect, model, body: clientBody, combo }: ClientRequest, guard: CredentialGuard, limits: InferenceLimits, memory: Reservation, json: JsonWork): Promise<{ content: Buffer; end: AnswerEnd }> {
   assertPlainEncoding(response);
   const text = await readBounded(response.body, limits.maxResponseBytes, (size) => {
     if (!memory.hold(size * BODY_COST)) throw busy({ billed: true });
@@ -232,17 +396,33 @@ async function readAnswer(response: ProviderResponse, provider: Dialect, { diale
     if (body.error !== undefined && body.error !== null) throw providerFailure(null, body.error);
     throw invalidResponse();
   }
+  const native = provider === dialect;
+  const ending = provider.endingOf(body);
+  // Status 200 does not prove success. Only a direct model of the same protocol passes on what the provider says about that.
+  if (ending === "invalid" || (ending === "missing" && combo)) throw invalidResponse("The provider did not finish its answer.");
+  const failure = ending === "failed" ? providerFailure(null, failureIn(body)) : null;
+  if (combo || !native) {
+    if (failure) throw failure;
+    if (ending === "canceled") throw canceledByProvider();
+  }
+  const end: AnswerEnd = { ending: ending === "missing" ? "unknown" : ending, failure: failure && describe(visibleError(failure, guard)) };
   // A failed answer of the Responses protocol is a regular body with an error inside.
-  if (provider === dialect) shapeError(body, guard);
-  guard.check(provider === dialect || !isObject(body.error) ? body : { ...body, error: null });
+  if (native) shapeError(body, guard);
+  guard.check(native || !isObject(body.error) ? body : { ...body, error: null });
   let answer = body;
-  if (provider === dialect) renameModel(body, model);
+  if (native) renameModel(body, model);
   else answer = dialect.encodeResult(provider.decodeResult(body, json), model, clientBody, json);
   const content = Buffer.from(JSON.stringify(answer));
   // Only the finished bytes outlive this function.
   json.release();
   if (!memory.hold(content.length)) throw busy({ billed: true });
-  return content;
+  return { content, end };
+}
+
+/** The error of an answer, or of one of its choices. */
+function failureIn(body: JsonObject): unknown {
+  const holders = [body, ...(Array.isArray(body.choices) ? (body.choices as unknown[]) : [])];
+  return holders.map(errorIn).find((error) => error !== null) ?? null;
 }
 
 /** Replaces a provider's error inside a regular answer by its safe form. */
@@ -257,14 +437,18 @@ interface StreamProcessor {
   /** Returns text for the client, and whether it should wait because a credential may have begun. */
   step(message: StreamMessage): { output: string; phase: StreamPhase; hold: boolean };
   end(): string;
+  /** Valid after the message that completes the answer, or after end(). */
+  outcome(): AnswerEnd;
 }
 
 function nativeStream(dialect: Dialect, model: string, guard: CredentialGuard, state: StreamState): StreamProcessor {
   const monitor = dialect.createMonitor(state);
+  let failure: Failure | null = null;
   return {
     step(message) {
       const value = state.json.parse(message.data);
       const phase = monitor.step(message, value);
+      if (phase === "done" && monitor.ending() === "failed") failure = describe(visibleError(providerFailure(null, errorIn(value?.response)), guard));
       const renamed = value !== null && renameModel(value, model);
       const shaped = isObject(value?.response) && shapeError(value.response, guard);
       const data = renamed || shaped ? JSON.stringify(value) : message.data;
@@ -272,6 +456,7 @@ function nativeStream(dialect: Dialect, model: string, guard: CredentialGuard, s
       return { output: sseMessage(data, message.event ?? undefined), phase, hold };
     },
     end: () => monitor.end(),
+    outcome: () => ({ ending: monitor.ending(), failure }),
   };
 }
 
@@ -279,15 +464,22 @@ function translatedStream(provider: Dialect, { dialect, model, body }: ClientReq
   const decoder = provider.createDecoder(state);
   const encode = dialect.createEncoder(model, body, state);
   let started = false;
+  let ending: Ending = "unknown";
+  const write = (events: CoreEvent[]) => {
+    const last = events.at(-1);
+    if (last?.type === "finish") ending = last.finish === "length" || last.finish === "refusal" ? "incomplete" : "completed";
+    return events.map(encode).join("");
+  };
   return {
     step(message) {
       const value = state.json.parse(message.data);
       const events = decoder.step(message, value);
       const hold = guard.inspect(null, "", value);
       started ||= events.length > 0;
-      return { output: events.map(encode).join(""), phase: events.at(-1)?.type === "finish" ? "done" : started ? "open" : "waiting", hold };
+      return { output: write(events), phase: events.at(-1)?.type === "finish" ? "done" : started ? "open" : "waiting", hold };
     },
-    end: () => decoder.end().map(encode).join(""),
+    end: () => write(decoder.end()),
+    outcome: () => ({ ending, failure: null }),
   };
 }
 
@@ -348,7 +540,11 @@ async function* visibleFailures(source: AsyncGenerator<string>, guard: Credentia
   }
 }
 
-async function deliver(res: ServerResponse, answer: Answer, dialect: Dialect, signal: AbortSignal, stallTimeoutMs: number): Promise<void> {
+/**
+ * Returns the error with which the provider's stream broke off, or null if the
+ * answer reached its regular end. Throws when the client left or stopped reading.
+ */
+async function deliver(res: ServerResponse, answer: Answer, dialect: Dialect, signal: AbortSignal, stallTimeoutMs: number): Promise<GatewayError | null> {
   const patience = () => ({ signal: AbortSignal.any([signal, AbortSignal.timeout(stallTimeoutMs)]) });
   const write = async (chunk: string | Buffer) => {
     if (!res.write(chunk)) await once(res, "drain", patience());
@@ -366,19 +562,31 @@ async function deliver(res: ServerResponse, answer: Answer, dialect: Dialect, si
       res.writeHead(200, { ...answer.headers, "Content-Type": "application/json; charset=utf-8", "Content-Length": content.length });
       // In parts, so that a slow client shows progress. A stall ends in the caller, which closes the connection.
       for (let at = 0; at < content.length; at += WRITE_BYTES) await write(content.subarray(at, at + WRITE_BYTES));
-      return await end();
+      await end();
+      return null;
     }
     res.writeHead(200, { ...answer.headers, "Content-Type": "text/event-stream; charset=utf-8", "X-Accel-Buffering": "no" });
-    try {
-      await write(answer.first);
-      for await (const text of answer.rest) await write(text);
-    } catch (error) {
-      if (signal.aborted || res.writableNeedDrain) return void res.destroy();
-      // The status is already sent. An error event is the only honest ending.
-      res.write(dialect.streamError(toGatewayError(error)));
+    const { rest } = answer;
+    const read = async (): Promise<IteratorResult<string, unknown> | GatewayError> => {
+      try {
+        return await rest.next();
+      } catch (error) {
+        if (signal.aborted) throw error;
+        return toGatewayError(error);
+      }
+    };
+    await write(answer.first);
+    let item = await read();
+    while (!(item instanceof GatewayError) && !item.done) {
+      await write(item.value);
+      item = await read();
     }
+    const broken = item instanceof GatewayError ? item : null;
+    // The status is already sent. An error event is the only honest ending.
+    if (broken) res.write(dialect.streamError(broken));
     await answer.close();
     await end();
+    return broken;
   } finally {
     await answer.close();
   }
@@ -409,7 +617,7 @@ function assertRoute(path: string, req: IncomingMessage, res: ServerResponse): v
  * and refused. So is a repeated header: Node keeps only the first Authorization
  * in req.headers, while a proxy in front may have looked at another one.
  */
-function authenticate(keys: ApiKeys, req: IncomingMessage): void {
+function authenticate(keys: ApiKeys, req: IncomingMessage): ApiKey {
   const names = req.rawHeaders.filter((_, index) => index % 2 === 0).map((name) => name.toLowerCase());
   if (["authorization", "x-api-key"].some((name) => names.indexOf(name) !== names.lastIndexOf(name))) {
     throw new GatewayError(401, "invalid_api_key", "Authorization or X-API-Key is present more than once. Send one credential.");
@@ -418,10 +626,10 @@ function authenticate(keys: ApiKeys, req: IncomingMessage): void {
   const bearer = authorization === undefined ? undefined : (/^Bearer +(\S+)$/i.exec(authorization)?.[1] ?? "");
   const presented = [...new Set([bearer, header].filter((value) => value !== undefined))];
   const [secret] = presented;
-  if (presented.length !== 1 || typeof secret !== "string" || secret === "" || keys.authenticate(secret) === null) {
-    const message = presented.length > 1 ? "Authorization and X-API-Key contain different credentials. Send one." : "The API key is missing, unknown, disabled or revoked.";
-    throw new GatewayError(401, "invalid_api_key", message);
-  }
+  if (presented.length > 1) throw new GatewayError(401, "invalid_api_key", "Authorization and X-API-Key contain different credentials. Send one.");
+  const key = typeof secret === "string" && secret !== "" ? keys.authenticate(secret) : null;
+  if (key === null) throw unknownKey();
+  return key;
 }
 
 /** Returns whether the client asked for the Anthropic beta variant. */
@@ -439,14 +647,13 @@ function assertProtocolOptions(dialect: Dialect, req: IncomingMessage, search: s
 }
 
 async function readBody(req: IncomingMessage, limit: number, onSize: (size: number) => void): Promise<string> {
-  const tooLarge = () => new GatewayError(413, "request_too_large", `The request body is larger than ${limit} bytes.`);
-  if (Number(req.headers["content-length"] ?? 0) > limit) throw tooLarge();
+  if (Number(req.headers["content-length"] ?? 0) > limit) throw requestTooLarge(limit);
   const chunks: Buffer[] = [];
   let size = 0;
   // Keep the socket usable after an early exit so the error can be delivered.
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += (chunk as Buffer).length;
-    if (size > limit) throw tooLarge();
+    if (size > limit) throw requestTooLarge(limit);
     onSize(size);
     chunks.push(chunk as Buffer);
   }
@@ -488,9 +695,9 @@ function toGatewayError(error: unknown): GatewayError {
   if (error instanceof GatewayError) return error;
   if (error instanceof AppError && error.status === 400) return new GatewayError(400, error.code, error.message);
   const { code, message } = error instanceof AppError || error instanceof EgressError ? error : unexpected(error);
-  if (TRANSPORT_CODES.has(code)) return new GatewayError(code.endsWith("timeout") ? 504 : 502, code, message);
-  // Configuration problems are for the administrator; the console shows the details.
-  return new GatewayError(503, "provider_unavailable", "The provider of this model is not usable at the moment. Ask the administrator to check it.", { headers: NO_RETRY });
+  if (TRANSPORT_CODES.has(code)) return new GatewayError(code.endsWith("timeout") ? 504 : 502, code, message, { kind: "transient" });
+  // A cancellation, or a defect of this server, is no reason to ask somebody else.
+  return providerUnavailable(code === "aborted" || code === "internal_error" ? "terminal" : "candidate");
 }
 
 function unexpected(error: unknown): EgressError {

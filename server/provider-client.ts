@@ -3,8 +3,8 @@ import type { Readable } from "node:stream";
 import type { Dispatcher } from "undici";
 import type { CredentialGuard } from "./credential-guard.ts";
 import { toEgressError, type Egress } from "./egress.ts";
-import { GatewayError, invalidResponse, NO_RETRY, responseTooLarge } from "./inference/errors.ts";
-import { assertJsonLimits, isObject, parseJsonObject } from "./inference/json.ts";
+import { GatewayError, invalidResponse, NO_RETRY, responseTooLarge, type FailureKind } from "./inference/errors.ts";
+import { assertJsonLimits, isObject, parseJsonObject, type JsonObject } from "./inference/json.ts";
 import { closeBody } from "./inference/sse.ts";
 import { outboundHeaders } from "./outbound-headers.ts";
 import type { ProviderTarget } from "./providers.ts";
@@ -73,8 +73,38 @@ export async function readBounded(body: Readable, limit: number, onSize: (size: 
 }
 
 const STATUS_BY_CODE: Record<string, number> = {
-  invalid_request_error: 400, not_found_error: 404, request_too_large: 413, rate_limit_error: 429, rate_limit_exceeded: 429, overloaded_error: 529, timeout_error: 504,
+  invalid_request_error: 400, not_found_error: 404, request_too_large: 413, rate_limit_error: 429, rate_limit_exceeded: 429, insufficient_quota: 429, overloaded_error: 529, timeout_error: 504,
 };
+
+/** Other statuses mean that the request itself, or this server's access, was refused. */
+const TRANSIENT_STATUS: ReadonlySet<unknown> = new Set([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529]);
+/** Refusals by policy, permission or billing. They count whatever the status is. */
+const REFUSALS: ReadonlySet<unknown> = new Set([
+  "authentication_error", "permission_error", "permission_denied", "insufficient_permissions", "invalid_api_key", "billing_error", "insufficient_quota",
+  "content_policy_violation", "content_filter", "image_content_policy_violation", "policy_violation", "cyber_policy", "invalid_prompt", "safety_error",
+]);
+/** The same for the detail that Anthropic adds to an error whose type is that of a temporary one. */
+const REFUSAL_DETAILS: ReadonlySet<unknown> = new Set(["enforced_spend_limit_reached"]);
+/** Errors inside a body or stream have no status of their own. An unknown label is not taken for a temporary problem. */
+const TRANSIENT_LABELS: ReadonlySet<unknown> = new Set([
+  "rate_limit_error", "rate_limit_exceeded", "overloaded_error", "overloaded", "timeout_error", "timeout", "api_error", "server_error", "internal_error", "internal_server_error", "service_unavailable", "slow_down",
+]);
+const REQUEST_LABELS: ReadonlySet<unknown> = new Set(["invalid_request_error", "not_found_error", "request_too_large", "model_not_found", "context_length_exceeded"]);
+
+/** Judges the provider's own words, which are never shown because of this. */
+function isRefusal({ type, code, details }: JsonObject): boolean {
+  return REFUSALS.has(type) || REFUSALS.has(code) || (isObject(details) && REFUSAL_DETAILS.has(details.error_code));
+}
+
+function failureKind(status: number | null, error: JsonObject): FailureKind {
+  if (isRefusal(error)) return "terminal";
+  const labels = [error.type, error.code];
+  if (status !== null) return TRANSIENT_STATUS.has(status) ? "transient" : "terminal";
+  if (labels.some((label) => REQUEST_LABELS.has(label))) return "terminal";
+  if (labels.some((label) => TRANSIENT_LABELS.has(label) || TRANSIENT_STATUS.has(label))) return "transient";
+  // An error without any label says nothing about the request.
+  return labels.every((label) => label === undefined || label === null || label === "error") ? "transient" : "terminal";
+}
 
 /**
  * An error object from a provider body or stream. Pass null when no HTTP
@@ -90,7 +120,7 @@ export function providerFailure(status: number | null, value: unknown, headers: 
   const message = typeof error.message === "string" && error.message !== "" ? error.message.replace(/\p{Cc}+/gu, " ") : "The provider reported an error without details.";
   const detail = isObject(error.details) ? label(error.details.error_code) : null;
   const param = typeof error.param === "string" && /^[\w.[\]-]{1,200}$/.test(error.param) ? error.param : null;
-  return new GatewayError(status ?? known ?? 502, code, message, { param, headers, details: detail === null ? null : { error_code: detail }, untrusted: true });
+  return new GatewayError(status ?? known ?? 502, code, message, { param, headers: isRefusal(error) ? { ...headers, ...NO_RETRY } : headers, details: detail === null ? null : { error_code: detail }, untrusted: true, kind: failureKind(status, error) });
 }
 
 /** Describes a response that is not a success. Consumes the body. */
@@ -98,7 +128,7 @@ export async function failureOf(response: ProviderResponse): Promise<GatewayErro
   const { statusCode: status, body } = response;
   if (status >= 300 && status < 400) {
     await closeBody(body);
-    return new GatewayError(502, "provider_redirect", "The provider answered with a redirect, which is never followed. Check the configured base URL.", { headers: NO_RETRY });
+    return new GatewayError(502, "provider_redirect", "The provider answered with a redirect, which is never followed. Check the configured base URL.", { headers: NO_RETRY, kind: "candidate" });
   }
   if (status === 401 || status === 403 || status === 407) {
     await closeBody(body);
@@ -116,7 +146,7 @@ export async function failureOf(response: ProviderResponse): Promise<GatewayErro
   }
   const valid = status >= 400 && status <= 599 ? status : 502;
   const detail = content?.error ?? (typeof content?.message === "string" ? content : null);
-  if (detail === null) return new GatewayError(valid, "provider_error", `The provider answered with status ${status}.`, { headers: passedHeaders(response), untrusted: true });
+  if (detail === null) return new GatewayError(valid, "provider_error", `The provider answered with status ${status}.`, { headers: passedHeaders(response), untrusted: true, kind: failureKind(valid, {}) });
   return providerFailure(valid, detail, passedHeaders(response));
 }
 
@@ -151,5 +181,6 @@ export function visibleError(error: GatewayError, guard: CredentialGuard): Gatew
     param: error.param !== null && intact(error.param) ? error.param : null,
     headers: safeHeaders(error.headers, guard),
     details: error.details && intact(error.details.error_code) ? error.details : null,
+    kind: error.kind,
   });
 }

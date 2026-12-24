@@ -5,7 +5,7 @@ import { AppError } from "./errors.ts";
 import { describeHeaders, parseManagedHeaders, type HeaderOwner, type ManagedHeaderValue } from "./outbound-headers.ts";
 import type { SecretStore } from "./secret-store.ts";
 import { assertReachable, parseUpstreamUrl, type UpstreamUrl } from "./upstream-url.ts";
-import { PROVIDER_FORMATS, PROVIDER_LIMITS, type ModelMapping, type Protocol, type Provider } from "../shared/provider-types.ts";
+import { isModelAlias, PROVIDER_FORMATS, PROVIDER_LIMITS, type ModelMapping, type Protocol, type Provider } from "../shared/provider-types.ts";
 
 /** A provider with decrypted credentials. Never serialize it or put it in a log. */
 export interface ProviderTarget extends HeaderOwner {
@@ -14,17 +14,12 @@ export interface ProviderTarget extends HeaderOwner {
 }
 
 export interface ResolvedModel {
+  modelId: string;
   target: ProviderTarget;
   upstreamModel: string;
 }
 
 type Row = Record<string, SQLOutputValue>;
-
-const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/;
-
-export function isModelAlias(value: unknown): value is string {
-  return typeof value === "string" && ALIAS.test(value);
-}
 
 export class Providers {
   private readonly db: DatabaseSync;
@@ -54,15 +49,22 @@ export class Providers {
 
   resolveAlias(alias: string): ResolvedModel | null {
     const row = this.db
-      .prepare("SELECT p.*, m.upstream_model FROM provider_models m JOIN providers p ON p.id = m.provider_id WHERE m.alias = ? AND p.enabled = 1")
+      .prepare("SELECT p.*, m.id AS model_id, m.upstream_model FROM provider_models m JOIN providers p ON p.id = m.provider_id WHERE m.alias = ? AND p.enabled = 1")
       .get(alias);
-    return row ? { target: this.open(row), upstreamModel: String(row.upstream_model) } : null;
+    return row ? this.openModel(row) : null;
   }
 
-  /** What clients may use, without any provider detail. */
+  /** For a row with the columns of a provider, "model_id" and "upstream_model". Decrypts the credentials. */
+  openModel(row: Row): ResolvedModel {
+    return { modelId: String(row.model_id), target: this.open(row), upstreamModel: String(row.upstream_model) };
+  }
+
+  /** What clients may use, direct models and Combos alike, without any provider detail. */
   publicModels(): { alias: string; createdAt: number }[] {
     return this.db
-      .prepare("SELECT m.alias, m.created_at AS createdAt FROM provider_models m JOIN providers p ON p.id = m.provider_id WHERE p.enabled = 1 ORDER BY m.alias")
+      .prepare(`SELECT m.alias AS alias, m.created_at AS createdAt FROM provider_models m JOIN providers p ON p.id = m.provider_id WHERE p.enabled = 1
+          UNION ALL SELECT alias, created_at FROM combos WHERE enabled = 1 ORDER BY alias`,
+      )
       .all() as unknown as { alias: string; createdAt: number }[];
   }
 
@@ -120,15 +122,18 @@ export class Providers {
     if (this.db.prepare("DELETE FROM providers WHERE id = ?").run(id).changes === 0) throw notFound();
   }
 
-  /** Replaces the selection. An entry without an alias keeps its current one, or gets a derived one. */
+  /**
+   * Replaces the selection. An entry without an alias keeps its current one, or
+   * gets a derived one. A model that stays keeps its ID, whatever its alias.
+   */
   setModels(id: string, input: unknown): Provider {
     const wanted = parseModels(input);
     return transaction(this.db, () => {
       const row = this.row(id);
       const current = new Map(
-        this.db.prepare("SELECT upstream_model, alias, created_at FROM provider_models WHERE provider_id = ?").all(id).map((model) => [String(model.upstream_model), model]),
+        this.db.prepare("SELECT id, upstream_model, alias FROM provider_models WHERE provider_id = ?").all(id).map((model) => [String(model.upstream_model), model]),
       );
-      const taken = new Set(this.db.prepare("SELECT alias FROM provider_models WHERE provider_id <> ?").all(id).map((model) => String(model.alias)));
+      const taken = new Set(this.db.prepare("SELECT alias FROM provider_models WHERE provider_id <> ? UNION ALL SELECT alias FROM combos").all(id).map((model) => String(model.alias)));
       const chosen = new Map<string, string>();
       const claim = (model: string, alias: string) => {
         if (taken.has(alias)) throw new AppError(409, "alias_taken", `The public name "${alias}" is already in use.`);
@@ -142,9 +147,15 @@ export class Providers {
         const base = slug(model, "model");
         claim(model, taken.has(base) ? slug(`${slug(String(row.name), "provider").toLowerCase()}/${base}`, "model") : base);
       }
-      this.db.prepare("DELETE FROM provider_models WHERE provider_id = ?").run(id);
-      const insert = this.db.prepare("INSERT INTO provider_models (alias, provider_id, upstream_model, created_at) VALUES (?, ?, ?, ?)");
-      for (const [model, alias] of chosen) insert.run(alias, id, model, current.get(model)?.created_at ?? this.now());
+      const remove = this.db.prepare("DELETE FROM provider_models WHERE id = ?");
+      for (const [model, row] of current) if (!chosen.has(model)) remove.run(row.id!);
+      const rename = this.db.prepare("UPDATE provider_models SET alias = ? WHERE id = ?");
+      const renamed = [...chosen].flatMap(([model, alias]) => (current.has(model) && current.get(model)!.alias !== alias ? [{ alias, id: String(current.get(model)!.id) }] : []));
+      // Two steps, because names can be swapped. No public name starts with "~".
+      for (const { id: modelId } of renamed) rename.run(`~${modelId}`, modelId);
+      for (const { alias, id: modelId } of renamed) rename.run(alias, modelId);
+      const insert = this.db.prepare("INSERT INTO provider_models (id, alias, provider_id, upstream_model, created_at) VALUES (?, ?, ?, ?, ?)");
+      for (const [model, alias] of chosen) if (!current.has(model)) insert.run(randomUUID(), alias, id, model, this.now());
       return this.get(id);
     });
   }

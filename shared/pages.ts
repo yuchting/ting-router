@@ -14,6 +14,8 @@ export const PAGES: readonly PageInfo[] = [
   { path: "/keys", label: "API keys", built: true },
   { path: "/providers", label: "Providers", built: true },
   { path: "/models", label: "Models", built: true },
+  { path: "/combos", label: "Combos", built: true },
+  { path: "/modifiers", label: "Context modifiers", built: true },
   { path: "/usage", label: "Usage", built: false },
   { path: "/logs", label: "Logs", built: false },
   { path: "/settings", label: "Settings", built: true },

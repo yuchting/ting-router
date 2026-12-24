@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import diagnostics from "node:diagnostics_channel";
 import { readFileSync } from "node:fs";
 import https from "node:https";
 import net, { type AddressInfo, type Socket } from "node:net";
@@ -48,10 +49,17 @@ export interface TunnelProxy extends ProxyLog {
   close(): Promise<void>;
 }
 
+type Behavior = "normal" | "refuse" | "silent" | "mute";
+
 interface TunnelOptions {
   credential?: { username: string; password: string };
-  /** Accepts the connection but refuses or ignores every target. */
-  behavior?: "normal" | "refuse" | "silent";
+  /**
+   * Accepts the connection but refuses or ignores every target. "mute" does not
+   * even answer the first message of SOCKS5. A function chooses per connection, from 1.
+   */
+  behavior?: Behavior | ((connection: number) => Behavior);
+  /** Called when this proxy has received a message that it will not answer. */
+  onSilence?: () => void;
 }
 
 /** Every host name resolves to loopback here, as a remote proxy resolves names on its own. */
@@ -110,12 +118,16 @@ export function startConnectProxy(certificate: Certificate, { credential, behavi
 }
 
 /** A minimal SOCKS5 server (RFC 1928 and 1929) for tests. */
-export function startSocksProxy({ credential, behavior = "normal" }: TunnelOptions = {}): Promise<TunnelProxy> {
+export function startSocksProxy({ credential, behavior: choose = "normal", onSilence }: TunnelOptions = {}): Promise<TunnelProxy> {
   const log: ProxyLog = { targets: [], credentials: [], connections: 0 };
+  let accepted = 0;
   const server = net.createServer((socket) => {
+    accepted += 1;
     let buffer = Buffer.alloc(0);
     let step: "greeting" | "auth" | "request" = "greeting";
+    const behavior = typeof choose === "function" ? choose(accepted) : choose;
     const onData = (chunk: Buffer) => {
+      if (behavior === "mute") return onSilence?.();
       buffer = Buffer.concat([buffer, chunk]);
       if (step === "greeting" && buffer.length >= 2 && buffer.length >= 2 + buffer[1]!) {
         const methods = [...buffer.subarray(2, 2 + buffer[1]!)];
@@ -145,7 +157,7 @@ export function startSocksProxy({ credential, behavior = "normal" }: TunnelOptio
       log.targets.push(`${host}:${port}`);
       socket.off("data", onData);
       const reply = (code: number) => Buffer.from([5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
-      if (behavior === "silent") return;
+      if (behavior === "silent") return onSilence?.();
       if (behavior === "refuse") return void socket.end(reply(2));
       const upstream = dial(host, port);
       upstream.once("connect", () => {
@@ -157,4 +169,24 @@ export function startSocksProxy({ credential, behavior = "normal" }: TunnelOptio
     socket.on("data", onData);
   });
   return listen(server, "socks5", log);
+}
+
+export interface WatchedSocket {
+  /** Whether its "close" event has occurred. The property of the socket is set earlier. */
+  closed: boolean;
+  /** For each socket that was opened before this one: whether it was completely closed at that moment. */
+  earlierClosed: boolean[];
+}
+
+/** Records the sockets that this process opens to a port, in order, until stop() is called. */
+export function watchSockets(port: number): { sockets: WatchedSocket[]; stop(): void } {
+  const sockets: WatchedSocket[] = [];
+  const onSocket = (message: unknown) => {
+    const { socket } = message as { socket: Socket };
+    const entry = { closed: false, earlierClosed: sockets.map(({ closed }) => closed) };
+    socket.once("close", () => (entry.closed = true));
+    socket.once("connect", () => void (socket.remotePort === port && sockets.push(entry)));
+  };
+  diagnostics.subscribe("net.client.socket", onSocket);
+  return { sockets, stop: () => void diagnostics.unsubscribe("net.client.socket", onSocket) };
 }

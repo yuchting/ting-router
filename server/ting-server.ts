@@ -4,14 +4,19 @@ import { LOGIN_PATH, PAGES, type PageContext } from "../shared/pages.ts";
 import { createAdminApi, publicUrlState, type Services } from "./admin-api.ts";
 import { AdminAuth } from "./admin-auth.ts";
 import { ApiKeys } from "./api-keys.ts";
+import { Combos } from "./combos.ts";
 import type { Config } from "./config.ts";
 import { Egress } from "./egress.ts";
 import { createBoundary, sendError, type RequestContext } from "./http-boundary.ts";
 import { createInference, type InferenceLimits } from "./inference/gateway.ts";
+import type { InferenceHooks } from "./inference/telemetry.ts";
+import { AVAILABLE_RULES, type ModifierRule } from "./modifier-rules.ts";
+import { Modifiers } from "./modifiers.ts";
 import { Providers } from "./providers.ts";
 import { PublicUrlSetting } from "./public-url.ts";
 import { sendRecoveryPage } from "./recovery-page.ts";
 import { SecretStore } from "./secret-store.ts";
+import { SessionBindings } from "./session-bindings.ts";
 import { presentedSessions } from "./session-cookie.ts";
 import { classifyTransport, type Ingress } from "./transport.ts";
 
@@ -27,6 +32,10 @@ export interface TingServerOptions {
   /** Tests add synthetic endpoints here. server/main.ts never does. */
   extraRoutes?: ((context: RequestContext) => Promise<boolean>) | undefined;
   inferenceLimits?: Partial<InferenceLimits> | undefined;
+  inferenceHooks?: InferenceHooks | undefined;
+  /** Tests add rules here. This release has none of its own. */
+  modifierRules?: readonly ModifierRule[] | undefined;
+  sessionLimits?: { perKey: number; total: number } | undefined;
 }
 
 const PAGE_PATHS = new Set([LOGIN_PATH, ...PAGES.map((page) => page.path)]);
@@ -40,19 +49,23 @@ export interface TingServers {
   closeEgress(): Promise<void>;
 }
 
-export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits }: TingServerOptions): TingServers {
+export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits }: TingServerOptions): TingServers {
   const secrets = new SecretStore(db, config.keyFile);
+  const providers = new Providers(db, secrets, config.privateUpstreams);
   const services: Services = {
     port: config.port,
     auth: new AdminAuth(db),
     keys: new ApiKeys(db),
     publicUrl: new PublicUrlSetting(db),
     secrets,
-    providers: new Providers(db, secrets, config.privateUpstreams),
+    providers,
     egress: new Egress(db, secrets, config.privateUpstreams),
+    combos: new Combos(db, providers),
+    modifiers: new Modifiers(db, modifierRules),
+    sessions: new SessionBindings(db, sessionLimits),
   };
   const api = createAdminApi(services);
-  const inference = createInference(services, inferenceLimits);
+  const inference = createInference(services, { limits: inferenceLimits, rules: modifierRules, hooks: inferenceHooks });
   const transportOf = (req: IncomingMessage, ingress: Ingress) => classifyTransport(req, ingress, services.publicUrl.get(), config.port);
 
   const app = async (context: RequestContext, ingress: Ingress): Promise<void> => {

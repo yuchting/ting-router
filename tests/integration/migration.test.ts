@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
-import { copyFileSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
 import { AdminAuth } from "../../server/admin-auth.ts";
+import { Combos } from "../../server/combos.ts";
+import { Modifiers } from "../../server/modifiers.ts";
+import { Providers } from "../../server/providers.ts";
+import { SessionBindings } from "../../server/session-bindings.ts";
 import { ApiKeys } from "../../server/api-keys.ts";
 import { backupDatabase, restoreDatabase } from "../../server/backup.ts";
 import { openDatabase, RESTORED_TABLES } from "../../server/database.ts";
 import { PublicUrlSetting } from "../../server/public-url.ts";
 import { SecretStore } from "../../server/secret-store.ts";
-import { createPhase1Database, PHASE_1, SCHEMA_2 } from "../support/phase1-database.ts";
+import { createPhase1Database, PHASE_1, SCHEMA_2, SCHEMA_3 } from "../support/phase1-database.ts";
 import { tempDir } from "../support/temp.ts";
 
 const ACCEPT = { acceptCredentialRollback: true };
@@ -29,19 +33,21 @@ async function assertPhase1Data(db: DatabaseSync): Promise<void> {
   assert.ok((await new AdminAuth(db).login(PHASE_1.password)).token);
 }
 
+const [M1, M2, C, P, R] = ["1", "2", "c", "a", "9"].map((digit) => `${digit.repeat(8)}-0000-4000-8000-000000000000`) as [string, string, string, string, string];
+
 /** Has the form of an encrypted value. */
 const SEALED = `x'01${"00".repeat(40)}'`;
 
 const addProvider = (db: DatabaseSync, secret: Uint8Array | null = null) => {
   db.prepare("INSERT INTO providers VALUES ('p1', 'one', 1, 'openai-chat', 'https://api.example.com/v1', ?, NULL, 1, 1)").run(secret);
-  db.exec("INSERT INTO provider_models VALUES ('fast', 'p1', 'model-a', 1), ('slow', 'p1', 'model-b', 1)");
+  db.exec(`INSERT INTO provider_models VALUES ('${M1}', 'fast', 'p1', 'model-a', 1), ('${M2}', 'slow', 'p1', 'model-b', 1)`);
 };
 
 test("a phase 1 database is upgraded in place and keeps its data", async () => {
   await createPhase1Database(file);
   const db = openDatabase(file);
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 3);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 4);
     assert.equal(new AdminAuth(db).findSession([PHASE_1.session]), PHASE_1.session, "an in-place upgrade keeps sessions");
     await assertPhase1Data(db);
     addProvider(db);
@@ -176,5 +182,133 @@ test("restore rejects provider content the application could not have written", 
     raw.exec(sql);
     raw.close();
     await assert.rejects(restoreDatabase(path, file, ACCEPT), /content is invalid/, sql);
+  }
+});
+
+/** A database as phase 2 left it, with a provider, two models, keys and an admin session. */
+async function createPhase2Database(path: string): Promise<void> {
+  await createPhase1Database(path);
+  const raw = new DatabaseSync(path);
+  raw.exec(SCHEMA_2);
+  raw.exec(SCHEMA_3);
+  raw.exec("PRAGMA user_version = 3");
+  raw.exec("INSERT INTO providers VALUES ('p1', 'one', 1, 'openai-chat', 'https://api.example.com/v1', NULL, NULL, 1, 1)");
+  raw.exec("INSERT INTO provider_models VALUES ('fast', 'p1', 'model-a', 5), ('slow', 'p1', 'model-b', 6)");
+  raw.close();
+}
+
+test("a phase 2 database is upgraded: models get stable IDs, keys and the sign-in stay", async () => {
+  await createPhase2Database(file);
+  const read = (db: DatabaseSync) => db.prepare("SELECT id, alias, provider_id, upstream_model, created_at FROM provider_models ORDER BY alias").all().map((row) => ({ ...row }));
+  let db = openDatabase(file);
+  const upgraded = read(db);
+  assert.deepEqual(upgraded.map(({ alias, provider_id, upstream_model, created_at }) => ({ alias, provider_id, upstream_model, created_at })), [
+    { alias: "fast", provider_id: "p1", upstream_model: "model-a", created_at: 5 }, { alias: "slow", provider_id: "p1", upstream_model: "model-b", created_at: 6 },
+  ]);
+  for (const { id } of upgraded) assert.match(String(id), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.notEqual(upgraded[0]!.id, upgraded[1]!.id);
+  assert.equal(new AdminAuth(db).findSession([PHASE_1.session]), PHASE_1.session);
+  await assertPhase1Data(db);
+  db.close();
+  db = openDatabase(file);
+  assert.deepEqual(read(db), upgraded, "a second start changes nothing");
+  db.close();
+});
+
+test("Combos, profiles and pinned sessions are in backups; a phase 2 backup removes them, and the safety copy brings them back", async () => {
+  const phase2 = join(dir.path, "phase2.db");
+  const saved = join(dir.path, "phase3.db");
+  await createPhase2Database(phase2);
+  await createPhase2Database(file);
+  const db = openDatabase(file);
+  try {
+    const signIn = new AdminAuth(db).findSession([PHASE_1.session]);
+    assert.ok(signIn);
+    const combos = new Combos(db, new Providers(db, new SecretStore(db, join(dir.path, "provider.key")), new Set()));
+    const modifiers = new Modifiers(db);
+    const sessions = new SessionBindings(db);
+    const profile = modifiers.create({ name: "Pinned" });
+    const [fast] = combos.selectable();
+    const combo = combos.create({ alias: "best", candidates: [fast!.id], profileId: profile.id });
+    const session = { source: "ting" as const, digest: Buffer.alloc(32, 7) };
+    assert.deepEqual(sessions.resolve("k1", combo.id, "best", session), { profileId: profile.id, revision: 1, rules: [], binding: "new" });
+    await backupDatabase(file, saved);
+
+    const { previous } = await restoreDatabase(phase2, file, ACCEPT);
+    assert.deepEqual([combos.list(), modifiers.list(), db.prepare("SELECT count(*) n FROM session_bindings").get()?.n], [[], [], 0]);
+    await assertPhase1Data(db);
+    for (const backup of [saved, previous!]) {
+      await restoreDatabase(backup, file, ACCEPT);
+      assert.deepEqual(combos.list(), [{ ...combo, sessions: 1 }]);
+      assert.equal(sessions.resolve("k1", combo.id, "best", session).binding, "existing");
+      assert.equal(new AdminAuth(db).findSession([PHASE_1.session]), null, "admin sign-ins never return");
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("a backup in which a model and a Combo share a name is refused", async () => {
+  const path = join(dir.path, "shared.db");
+  const db = openDatabase(file);
+  addProvider(db);
+  db.close();
+  await backupDatabase(file, path);
+  const raw = new DatabaseSync(path);
+  const trigger = String(raw.prepare("SELECT sql FROM sqlite_schema WHERE name = 'combo_alias_added'").get()?.sql);
+  raw.exec(`DROP TRIGGER combo_alias_added; INSERT INTO combos VALUES ('${C}', 'fast', 1, NULL, 1, 1); INSERT INTO combo_candidates VALUES ('${C}', 0, '${M1}'); ${trigger}`);
+  raw.close();
+  await assert.rejects(restoreDatabase(path, file, ACCEPT), /public name used twice/);
+});
+
+test("damaged Combos, profiles and sessions are refused at startup, by backup and by restore, and nothing is changed", async () => {
+  const live = join(dir.path, "live.db");
+  await createPhase1Database(live);
+  const db = openDatabase(live);
+  addProvider(db);
+  const rules = `'[{"type":"from-a-later-release","version":3,"options":{}}]'`;
+  const combo = (id = C, alias = "best", profile = `'${P}'`) => `INSERT INTO combos VALUES ('${id}', '${alias}', 1, ${profile}, 1, 1);`;
+  const profile = (id = P, name = "P") => `INSERT INTO modifier_profiles VALUES ('${id}', '${name}', 'active', 1, 1);`;
+  const revision = (number: number, text = rules, id = P) => `INSERT INTO modifier_revisions VALUES ('${id}', ${number}, ${text}, 1);`;
+  const candidate = (position: number, model = M1, id = C) => `INSERT INTO combo_candidates VALUES ('${id}', ${position}, '${model}');`;
+  const session = (source = "ting", key = "k1") => `INSERT INTO session_bindings VALUES ('${key}', '${C}', randomblob(32), '${source}', '${P}', 1, 1, 1);`;
+  const numbers = (from: number, to: number) => `WITH RECURSIVE n(i) AS (SELECT ${from} UNION ALL SELECT i + 1 FROM n WHERE i < ${to})`;
+  const uuid = "printf('%08x-0000-4000-8000-000000000001', i)";
+  // Valid: a removed model, and a rule that this release does not have.
+  db.exec(profile() + revision(1) + revision(2, "'[]'") + combo() + candidate(0) + candidate(1, R) + session());
+  db.close();
+  openDatabase(live).close();
+  const good = join(dir.path, "good.db");
+  await backupDatabase(live, good);
+  await restoreDatabase(good, file, ACCEPT);
+  const restored = openDatabase(file);
+  assert.deepEqual(["combo_candidates", "modifier_revisions", "session_bindings"].map((table) => restored.prepare(`SELECT count(*) n FROM ${table}`).get()?.n), [2, 2, 1]);
+  restored.close();
+
+  const damage: [string, RegExp][] = [
+    [`UPDATE provider_models SET id = 'm1' WHERE alias = 'slow'`, /model ID/], [combo("c", "other") + candidate(0, M1, "c"), /Combo ID/], [combo(R, "bad alias") + candidate(0, M1, R), /Combo name/], [combo(R, "empty"), /Combo candidates/],
+    [candidate(3, M2), /Combo candidates/], [candidate(2, "../x"), /candidate ID/], [`${numbers(2, 16)} INSERT INTO combo_candidates SELECT '${C}', i, ${uuid} FROM n`, /Combo candidates/], [`${numbers(1, 200)} INSERT INTO combos SELECT ${uuid}, 'c' || i, 1, NULL, 1, 1 FROM n`, /number of Combos/],
+    [profile("p", "Q") + revision(1, "'[]'", "p"), /profile ID/], [profile(R, " Q") + revision(1, "'[]'", R), /profile name/], [profile(R, "") + revision(1, "'[]'", R), /profile name/], [profile(R, "x".repeat(81)) + revision(1, "'[]'", R), /profile name/],
+    [profile(R, "Q"), /revisions/], [profile(R, "Q") + revision(2, "'[]'", R), /revisions/], [revision(4), /revisions/], [`${numbers(3, 501)} INSERT INTO modifier_revisions SELECT '${P}', i, '[]', 1 FROM n`, /revisions/],
+    [`${numbers(1, 200)} INSERT INTO modifier_profiles SELECT ${uuid}, 'p' || i, 'active', 1, 1 FROM n`, /number of context modifier profiles/],
+    ...[`'[{"type":1}]'`, `'{}'`, `'[{"type":"a","version":0}]'`, `'[{"type":"a","version":1,"extra":1}]'`, `'"' || printf('%.20000c', 'x') || '"'`, `'[' || printf('%.33s', '') || '${Array.from({ length: 33 }, () => '{"type":"a","version":1}').join(",")}]'`].map((text): [string, RegExp] => [revision(3, text), /rules/]),
+    [session("other"), /source/], [session("ting", "k2"), /revoked/], ["UPDATE api_keys SET status = 'revoked'", /revoked/],
+    [`${numbers(1, 100_000)} INSERT INTO session_bindings SELECT 'k1', '${C}', randomblob(32), 'ting', NULL, NULL, 1, 1 FROM n`, /number of sessions/],
+  ];
+  const before = readFileSync(file);
+  for (const [index, [sql, message]] of damage.entries()) {
+    const path = join(dir.path, `damaged-${index}.db`);
+    copyFileSync(good, path);
+    const raw = new DatabaseSync(path);
+    raw.exec(sql);
+    raw.close();
+    const bytes = readFileSync(path);
+    assert.throws(() => openDatabase(path), message, sql.slice(0, 200));
+    await assert.rejects(backupDatabase(path, join(dir.path, "copy.db")), message);
+    await assert.rejects(restoreDatabase(path, file, ACCEPT), message);
+    // Not even a new database is created for it.
+    await assert.rejects(restoreDatabase(path, join(dir.path, "new.db"), ACCEPT), message);
+    assert.ok(readFileSync(path).equals(bytes) && readFileSync(file).equals(before), sql.slice(0, 200));
+    assert.deepEqual([existsSync(join(dir.path, "copy.db")), existsSync(join(dir.path, "new.db"))], [false, false]);
   }
 });

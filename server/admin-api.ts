@@ -1,14 +1,18 @@
 import type { AdminAuth } from "./admin-auth.ts";
 import type { ApiKeys } from "./api-keys.ts";
+import { routeCombos } from "./combo-api.ts";
+import type { Combos } from "./combos.ts";
 import type { Egress } from "./egress.ts";
 import { AppError } from "./errors.ts";
 import { sendError, sendJson, type RequestContext } from "./http-boundary.ts";
+import type { Modifiers } from "./modifiers.ts";
 import { routeProviders } from "./provider-api.ts";
 import type { Providers } from "./providers.ts";
 import type { PublicUrlSetting } from "./public-url.ts";
 import { AttemptLimiter } from "./rate-limit.ts";
 import { readJsonObject, requireString, requireOrigin } from "./request-guards.ts";
 import type { SecretStore } from "./secret-store.ts";
+import type { SessionBindings } from "./session-bindings.ts";
 import { clearedCookies, presentedSessions, sessionCookie } from "./session-cookie.ts";
 import type { Transport } from "./transport.ts";
 import type { PublicUrlState } from "../shared/api-types.ts";
@@ -21,6 +25,9 @@ export interface Services {
   secrets: SecretStore;
   providers: Providers;
   egress: Egress;
+  combos: Combos;
+  modifiers: Modifiers;
+  sessions: SessionBindings;
 }
 
 const LIMITS = { perClient: 10, overall: 60, refillMs: 30_000, maxClients: 1_000 };
@@ -141,7 +148,9 @@ async function route(services: Services, limiter: AttemptLimiter, context: Reque
     return sendJson(res, 200, { key: keys.update(id, { name, ...(enabled === undefined ? {} : { enabled }) }) });
   }
   if (id && method === "DELETE") return sendJson(res, 200, { key: keys.revoke(id) });
-  if (await routeProviders(services, context, () => assertSession(auth, session))) return;
+  const recheck = () => assertSession(auth, session);
+  if (await routeProviders(services, context, recheck)) return;
+  if (await routeCombos(services, context, recheck)) return;
   throw notFound();
 }
 

@@ -24,7 +24,7 @@ Names in the list come from the provider and are treated as untrusted. Names wit
 | Incomplete | Status 200, but the answer was cut off or filtered. The address, key, and model name were accepted. Whether the model can finish an answer is not confirmed. Reasoning models often end here, because the test allows only 16 output tokens. |
 | Failed | Everything else, including status 200 with an error or a failed status inside |
 
-**Headers.** Extra headers are either a *default* (a protocol header from the client wins) or an *override*. The page lists every header that is sent, with entered values hidden. Headers for authentication, framing, forwarding, cookies, and client identity cannot be set. ting-router always identifies itself as `User-Agent: ting-router`.
+**Headers.** Extra headers are either a *default* (a protocol header from the client wins) or an *override*. The page lists every header that is sent, with entered values hidden. Headers for authentication, framing, forwarding, cookies, client identity, and `X-Ting-` headers cannot be set. ting-router always identifies itself as `User-Agent: ting-router`.
 
 **Changing the host.** Credentials are bound to the scheme, host, and port they were entered for. When you change any of these in the base URL, the form asks for each stored value: enter it for the new host, or remove it. Stored values are never shown, filled in, or sent to the new host. The address, name, format, key, and headers are saved in one transaction. If any part is refused, nothing changes. Models and their public names stay, so check that the new host offers the same models. A change of the path alone keeps the credentials.
 
@@ -83,7 +83,7 @@ Send an API key from the console as `Authorization: Bearer` or `X-API-Key`. Two 
 
 The request is forwarded with only the model name changed, and the answer with only the public name put back. Unknown fields, numbers, stream event names, and event order are kept. SSE comments are shortened, and SSE `id` and `retry` fields are dropped.
 
-A stream is forwarded once the provider has sent a valid beginning: `message_start`, `response.created` (or `queued`, `in_progress`), or a chunk with a choice. Heartbeats and unknown events before that wait, so that an early failure still becomes a normal error response. The end is checked as well: a stop reason, a final event that matches its status, and no open tool call. A stream that violates this ends with an error instead of a completion marker.
+A stream is forwarded once the provider has sent a valid beginning: `message_start`, `response.created` (or `queued`, `in_progress`), or a chunk whose choice has a `delta` or a finish reason. Heartbeats and unknown events before that wait, so that an early failure still becomes a normal error response. The end is checked as well: a stop reason, a final event that matches its status, and no open tool call. A stream that violates this ends with an error instead of a completion marker. A single Responses answer that is still `queued` or `in_progress` is refused as well. An answer that reports its own failure, such as `response.failed`, is passed on as it is, without secrets.
 
 Refused, because this server cannot honor them:
 
@@ -154,7 +154,7 @@ In streams, the check also finds a credential that is split across the deltas of
 
 ### Not available
 
-WebSocket, `/v1/messages/count_tokens`, stored responses, batches, files, embeddings, automatic retries, and fallback to another provider.
+WebSocket, `/v1/messages/count_tokens`, stored responses, batches, files, embeddings, and automatic retries with the same provider. A direct model uses one provider only; [Combos](combos.md) can fall back to another one.
 
 ### Limits
 
@@ -180,7 +180,8 @@ WebSocket, `/v1/messages/count_tokens`, stored responses, batches, files, embedd
 
 | What | Reserved | Until |
 | --- | --- | --- |
-| Request | 8 bytes per byte, 192 per JSON value | the provider has answered: the complete response, or the first event of a stream |
+| Request | 8 bytes per byte, 192 per JSON value | the provider has answered: the complete response, or the first event of a stream. A Combo reserves this once for all its attempts. |
+| Copy of a request that a context modifier changed | the same. While a rule runs, also the largest result it can have. | the same |
 | Response that is not streamed | the same, then the size of the finished answer | the client has received it |
 | Stream event | 12 bytes per character, 192 per JSON value | it was processed and its output taken; the JSON values only while it is processed |
 | Text and tool arguments kept in a stream | 12 bytes per character, 512 per remembered item | the stream ends |
@@ -192,4 +193,4 @@ When the allowance is used up, new requests get status 503 `server_busy` with `r
 
 These numbers decide what is admitted. They are estimates on the high side of measurements with Node 24, not a limit on the memory of the process. Garbage that is not collected yet, the base memory of Node, and network buffers come on top, and the garbage collector decides when memory is returned. Error responses of providers (at most 64 KiB) and the model list and test in the console (at most 4 MiB and 1 MiB) have the structure limit but are not part of the allowance. Give the process at least 2 GB, or start Node with a larger `--max-old-space-size` if it handles many large requests.
 
-If a provider fails before the first event, the client gets a normal error response. If it fails later, the stream ends with an error event of the client's protocol and without a completion marker. Failures that a repetition cannot fix carry `x-should-retry: false`, so that the official SDKs do not cause extra cost. Request and response bodies are not stored or logged.
+If a provider fails before the first event, the client gets a normal error response. If it fails later, the stream ends with an error event of the client's protocol and without a completion marker. Failures that a repetition cannot fix, including an exhausted quota or spend limit, carry `x-should-retry: false`, so that the official SDKs do not cause extra cost. Request and response bodies are not stored or logged.

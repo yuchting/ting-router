@@ -43,7 +43,7 @@ const RESERVED = new Set([
   "connection", "keep-alive", "te", "trailer", "upgrade", "http2-settings", "expect", "accept", "accept-encoding", "forwarded", "via", "x-real-ip", "origin", "referer",
   "user-agent", "x-app", "originator",
 ]);
-const RESERVED_PREFIXES = ["proxy-", "x-forwarded-", "x-stainless-", "sec-"];
+const RESERVED_PREFIXES = ["proxy-", "x-forwarded-", "x-stainless-", "x-ting-", "sec-"];
 
 const NAME = /^[a-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
 const VALUE = /^[\x20-\x7e]+$/;

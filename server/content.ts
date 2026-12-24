@@ -1,0 +1,60 @@
+import type { DatabaseSync } from "node:sqlite";
+import { SESSION_SOURCES } from "./inference/downstream-session.ts";
+import { readDescriptors } from "./modifier-rules.ts";
+import { COMBO_LIMITS, isProfileName, MODIFIER_LIMITS, SESSION_LIMITS } from "../shared/combo-types.ts";
+import { isModelAlias } from "../shared/provider-types.ts";
+
+/** The form that randomUUID() and the migration write, and the only one that the admin API creates. */
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+export function check(what: string, valid: () => boolean): void {
+  let ok = false;
+  try {
+    ok = valid();
+  } catch {
+    // Parsers throw on invalid values.
+  }
+  if (!ok) throw new Error(`The database content is invalid: ${what}.`);
+}
+
+/**
+ * What the application guarantees about models, Combos, profiles and sessions
+ * beyond the SQL schema. It reads everything, so it runs when a database is
+ * opened, upgraded, backed up or restored, and never for a request.
+ *
+ * Two things are valid although they look damaged: a candidate whose model was
+ * removed, and a rule that this release does not have. No rule is run here.
+ */
+export function assertRoutingContent(db: DatabaseSync): void {
+  const none = (sql: string, ...values: (string | number)[]) => db.prepare(`${sql} LIMIT 1`).get(...values) === undefined;
+  const count = (table: string) => Number(db.prepare(`SELECT count(*) AS total FROM ${table}`).get()?.total);
+
+  for (const { id } of db.prepare("SELECT id FROM provider_models").iterate()) check("model ID", () => UUID.test(String(id)));
+
+  check("number of Combos", () => count("combos") <= COMBO_LIMITS.combos);
+  for (const { id, alias } of db.prepare("SELECT id, alias FROM combos").iterate()) {
+    check("Combo ID", () => UUID.test(String(id)));
+    check("Combo name", () => isModelAlias(alias));
+  }
+  check("public name used twice", () => none("SELECT 1 FROM combos JOIN provider_models USING (alias)"));
+  const candidates = db.prepare("SELECT count(x.position) AS total, max(x.position) AS last FROM combos c LEFT JOIN combo_candidates x ON x.combo_id = c.id GROUP BY c.id");
+  for (const { total, last } of candidates.iterate()) check("Combo candidates", () => Number(total) >= 1 && Number(total) <= COMBO_LIMITS.candidates && Number(last) === Number(total) - 1);
+  for (const { model_id: id } of db.prepare("SELECT model_id FROM combo_candidates").iterate()) check("Combo candidate ID", () => UUID.test(String(id)));
+
+  check("number of context modifier profiles", () => count("modifier_profiles") <= MODIFIER_LIMITS.profiles);
+  for (const { id, name } of db.prepare("SELECT id, name FROM modifier_profiles").iterate()) {
+    check("context modifier profile ID", () => UUID.test(String(id)));
+    check("context modifier profile name", () => isProfileName(String(name)));
+  }
+  // The schema makes them unique and at least 1, so the highest one shows whether any is missing.
+  const revisions = db.prepare("SELECT count(r.revision) AS total, max(r.revision) AS last FROM modifier_profiles p LEFT JOIN modifier_revisions r ON r.profile_id = p.id GROUP BY p.id");
+  for (const { total, last } of revisions.iterate()) check("context modifier revisions", () => Number(total) >= 1 && Number(total) <= MODIFIER_LIMITS.revisions && last === total);
+  // The size first, so that nothing large is read or parsed.
+  check("context modifier rules", () => none("SELECT 1 FROM modifier_revisions WHERE length(rules) > ?", MODIFIER_LIMITS.rulesBytes));
+  for (const { rules } of db.prepare("SELECT rules FROM modifier_revisions").iterate()) check("context modifier rules", () => readDescriptors(JSON.parse(String(rules))).length >= 0);
+
+  // Foreign keys already tie each session to a key, a Combo and a revision that exist.
+  check("source of a session", () => none(`SELECT 1 FROM session_bindings WHERE source NOT IN (${SESSION_SOURCES.map(() => "?").join(", ")})`, ...SESSION_SOURCES));
+  check("session of a revoked API key", () => none("SELECT 1 FROM session_bindings b JOIN api_keys k ON k.id = b.key_id WHERE k.status = 'revoked'"));
+  check("number of sessions", () => count("session_bindings") <= SESSION_LIMITS.total && none("SELECT 1 FROM session_bindings GROUP BY key_id HAVING count(*) > ?", SESSION_LIMITS.perKey));
+}

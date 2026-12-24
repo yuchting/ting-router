@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { transaction } from "./database.ts";
 import { AppError } from "./errors.ts";
+import { purgeArchived } from "./modifiers.ts";
 import { digest, randomToken } from "./secrets.ts";
 import { KEY_LIMITS, type ApiKey } from "../shared/api-types.ts";
 
@@ -49,7 +50,8 @@ export class ApiKeys {
   }
 
   /**
-   * Permanent. The oldest revoked entries beyond the history limit are deleted;
+   * Permanent, so the sessions pinned for the key can never be used again and
+   * are deleted, and with them the archived profiles that only they used. The oldest revoked entries beyond the history limit go too;
    * an unknown digest is refused exactly like a revoked one.
    */
   revoke(id: string): ApiKey {
@@ -57,6 +59,8 @@ export class ApiKeys {
       const key = this.get(id);
       if (key.status === "revoked") return key;
       this.db.prepare("UPDATE api_keys SET status = 'revoked', updated_at = ? WHERE id = ?").run(this.now(), id);
+      this.db.prepare("DELETE FROM session_bindings WHERE key_id = ?").run(id);
+      purgeArchived(this.db);
       this.db
         .prepare(
           `DELETE FROM api_keys WHERE id IN (

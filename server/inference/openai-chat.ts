@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
-  assertNotEmpty, compactTexts, count, finishCalls, readTexts, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
-  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreToolChoice, type CoreTurn, type CoreUsage, type Dialect, type StreamDecoder, type StreamMonitor,
+  assertNotEmpty, checkContent, checkFunction, checkToolChoice, compactTexts, count, errorIn, finishCalls, readTexts, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
+  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreToolChoice, type CoreTurn, type CoreUsage, type Dialect, type Ending, type StreamDecoder, type StreamMonitor,
 } from "./core.ts";
 import type { JsonWork, StreamState } from "./budget.ts";
 import { incompleteStream, invalidParameter, invalidResponse, unsupportedOutput, unsupportedParameter, type GatewayError } from "./errors.ts";
@@ -20,6 +20,7 @@ export const openaiChat: Dialect = {
   modelsEndpoint: "/models",
 
   checkNative: (body) => refuseFields(body),
+  checkInput,
   isResult: (body) => Array.isArray(body.choices),
   createMonitor,
   decodeRequest,
@@ -69,6 +70,13 @@ export const openaiChat: Dialect = {
         }
       }
     };
+  },
+
+  endingOf(body) {
+    const choices = body.choices as unknown[];
+    if (errorIn(body) !== null || choices.some(hasFailed)) return "failed";
+    const isFinished = (choice: unknown) => isObject(choice) && isObject(choice.message) && isReason(choice.finish_reason);
+    return choices.length > 0 && choices.every(isFinished) ? endingFor(choices.map((choice) => (choice as JsonObject).finish_reason)) : "missing";
   },
 
   assess(body) {
@@ -121,9 +129,28 @@ function decodeUsage(value: unknown): CoreUsage | null {
   return usageOf(count(value.prompt_tokens), count(value.completion_tokens), { cacheRead: count(input.cached_tokens), reasoning: count(output.reasoning_tokens) });
 }
 
+const COMPLETE_REASONS: ReadonlySet<unknown> = new Set(["stop", "tool_calls", "function_call"]);
+const CUT_REASONS: ReadonlySet<unknown> = new Set(["length", "content_filter"]);
+
+/** Some servers send an empty reason until the last chunk. */
+function isReason(value: unknown): value is string {
+  return typeof value === "string" && value !== "";
+}
+
+/** Some servers report the failure of a choice in place of its content. */
+function hasFailed(choice: unknown): boolean {
+  return isObject(choice) && (errorIn(choice) !== null || choice.finish_reason === "error");
+}
+
+function endingFor(reasons: Iterable<unknown>): Ending {
+  const all = [...reasons];
+  if (all.some((reason) => CUT_REASONS.has(reason))) return "incomplete";
+  return all.every((reason) => COMPLETE_REASONS.has(reason)) ? "completed" : "unknown";
+}
+
 function createMonitor(state: StreamState): StreamMonitor {
-  /** Every choice seen so far, and whether it has a finish reason. */
-  const choices = new Map<unknown, boolean>();
+  /** Every choice that has begun, and its finish reason. */
+  const choices = new Map<unknown, string | null>();
   let unfinished = 0;
   const isFinished = () => choices.size > 0 && unfinished === 0;
   return {
@@ -136,24 +163,61 @@ function createMonitor(state: StreamState): StreamMonitor {
       if (value.error !== undefined && value.error !== null) throw providerFailure(null, value.error);
       for (const choice of Array.isArray(value.choices) ? (value.choices as unknown[]) : []) {
         if (!isObject(choice)) throw invalidResponse();
+        if (hasFailed(choice)) throw providerFailure(null, choice.error);
         const index = choice.index ?? 0;
+        const reason = choice.finish_reason ?? null;
+        if (reason !== null && typeof reason !== "string") throw invalidResponse();
+        // Without either, it carries only an extension, such as a filter result.
+        if (!isObject(choice.delta) && !isReason(reason)) continue;
         if (!choices.has(index)) {
           state.entry();
-          choices.set(index, false);
+          choices.set(index, null);
           unfinished += 1;
         }
-        // Some servers send an empty reason until the last chunk.
-        if (typeof choice.finish_reason !== "string" || choice.finish_reason === "" || choices.get(index)) continue;
-        choices.set(index, true);
+        if (!isReason(reason) || choices.get(index) !== null) continue;
+        choices.set(index, reason);
         unfinished -= 1;
       }
       return choices.size > 0 ? "open" : "waiting";
     },
+    ending: () => endingFor(choices.values()),
     end() {
       if (!isFinished()) throw incompleteStream();
       return DONE;
     },
   };
+}
+
+function checkInput(body: JsonObject): void {
+  const fields = new Fields(body, "");
+  const messages = fields.sections("messages");
+  if (messages.length === 0) throw invalidParameter("messages", "must be a non-empty list");
+  for (const message of messages) {
+    const role = message.string("role");
+    const content = checkContent(message, "content", ["text"]);
+    if (content === undefined && ["system", "developer", "user"].includes(role)) throw message.invalid("content", "is required");
+    if (role === "tool") message.string("tool_call_id");
+    for (const call of message.sections("tool_calls")) {
+      call.string("id");
+      if ((call.optionalString("type") ?? "function") !== "function") continue;
+      const target = new Fields(call.take("function"), call.at("function"));
+      target.string("name");
+      target.string("arguments");
+    }
+  }
+  for (const tool of fields.sections("tools")) {
+    if (tool.optionalString("type") === "function") checkFunction(new Fields(tool.take("function"), tool.at("function")), "parameters");
+  }
+  checkToolChoice(fields);
+  decodeStop(fields);
+  for (const name of ["max_completion_tokens", "max_tokens"]) fields.number(name, MAX_TOKENS);
+  fields.number("temperature", { min: 0, max: 2 });
+  fields.number("top_p", { min: 0, max: 1 });
+  for (const name of ["frequency_penalty", "presence_penalty"]) fields.number(name, { min: -2, max: 2 });
+  fields.number("n", { min: 1, max: 1_000, integer: true });
+  for (const name of ["parallel_tool_calls", "logprobs", "store"]) fields.boolean(name);
+  fields.section("response_format");
+  fields.section("stream_options")?.boolean("include_usage");
 }
 
 function decodeRequest(body: JsonObject): CoreRequest {
@@ -360,6 +424,7 @@ class ChatDecoder implements StreamDecoder {
     const events: CoreEvent[] = [];
     for (const entry of Array.isArray(chunk.choices) ? (chunk.choices as unknown[]) : []) {
       if (!isObject(entry) || (entry.index ?? 0) !== 0) throw unsupportedOutput("more than one choice");
+      if (hasFailed(entry)) throw providerFailure(null, entry.error);
       if (entry.delta !== undefined && entry.delta !== null) events.push(...this.delta(new Fields(entry.delta, "delta", "output")));
       if (entry.finish_reason !== undefined && entry.finish_reason !== null && entry.finish_reason !== "") this.finish = decodeFinish(entry.finish_reason);
     }

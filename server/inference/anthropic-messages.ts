@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import {
-  assertNotEmpty, compactTexts, count, finishCalls, readText, readTexts, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
-  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type StreamDecoder, type StreamMonitor, type TextBlock, type ToolCall, type ToolResult,
+  assertNotEmpty, checkContent, checkFunction, compactTexts, count, errorIn, finishCalls, readText, readTexts, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
+  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type StreamDecoder, type StreamMonitor, type TextBlock, type ToolCall, type ToolResult,
 } from "./core.ts";
 import type { JsonWork, StreamState } from "./budget.ts";
-import { incompleteStream, invalidParameter, invalidResponse, unsupportedOutput, type GatewayError } from "./errors.ts";
+import { incompleteStream, invalidForProvider, invalidParameter, invalidResponse, unsupportedOutput, type GatewayError } from "./errors.ts";
 import { Fields, isEmpty, isObject, type JsonObject } from "./json.ts";
 import { providerFailure } from "../provider-client.ts";
 
@@ -24,6 +24,7 @@ export const anthropicMessages: Dialect = {
   modelsEndpoint: "/v1/models",
 
   checkNative: (body) => refuseFields(body),
+  checkInput,
   isResult: (body) => Array.isArray(body.content),
   createMonitor,
   decodeRequest,
@@ -43,6 +44,11 @@ export const anthropicMessages: Dialect = {
 
   createDecoder: (state) => new MessagesDecoder(state),
   createEncoder: (model) => createEncoder(model),
+
+  endingOf(body) {
+    if (errorIn(body) !== null) return "failed";
+    return isReason(body.stop_reason) ? endingFor(body.stop_reason) : "missing";
+  },
 
   assess(body) {
     if (body.error !== undefined && body.error !== null) throw providerFailure(null, body.error);
@@ -83,9 +89,20 @@ function decodeUsage(value: JsonObject): CoreUsage | null {
 
 const CONTENT_EVENTS = new Set<unknown>(["content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]);
 
+const COMPLETE_REASONS: ReadonlySet<string> = new Set(["end_turn", "stop_sequence", "tool_use"]);
+const CUT_REASONS: ReadonlySet<string> = new Set(["max_tokens", "model_context_window_exceeded", "refusal", "pause_turn", "schema_enforcement_failed"]);
+
+function isReason(value: unknown): value is string {
+  return typeof value === "string" && value !== "";
+}
+
+function endingFor(reason: string): Ending {
+  return COMPLETE_REASONS.has(reason) ? "completed" : CUT_REASONS.has(reason) ? "incomplete" : "unknown";
+}
+
 function createMonitor(state: StreamState): StreamMonitor {
   let started = false;
-  let stopped = false;
+  let stopReason = "";
   const openBlocks = new Set<unknown>();
   return {
     step(_message, value) {
@@ -104,17 +121,54 @@ function createMonitor(state: StreamState): StreamMonitor {
       } else if (type === "content_block_stop") {
         openBlocks.delete(index);
       } else if (type === "message_delta") {
-        stopped ||= isObject(value.delta) && typeof value.delta.stop_reason === "string";
+        if (isObject(value.delta) && isReason(value.delta.stop_reason)) stopReason = value.delta.stop_reason;
       } else if (type === "message_stop") {
-        if (!stopped || openBlocks.size > 0) throw incompleteStream();
+        if (stopReason === "" || openBlocks.size > 0) throw incompleteStream();
         return "done";
       }
       return started ? "open" : "waiting";
     },
+    ending: () => endingFor(stopReason),
     end() {
       throw incompleteStream();
     },
   };
+}
+
+function checkInput(body: JsonObject): void {
+  const fields = new Fields(body, "");
+  // Zero is valid: it fills the prompt cache without an answer.
+  if (fields.number("max_tokens", { min: 0, max: 100_000_000, integer: true }) === undefined) throw invalidParameter("max_tokens", "is required");
+  checkContent(fields, "system", ["text"]);
+  const messages = fields.sections("messages");
+  if (messages.length === 0) throw invalidParameter("messages", "must be a non-empty list");
+  for (const message of messages) {
+    message.string("role");
+    const content = checkContent(message, "content", ["text"]);
+    if (content === undefined) throw message.invalid("content", "is required");
+    for (const block of content === "list" ? message.sections("content") : []) {
+      const type = block.string("type");
+      if (type === "tool_use") {
+        block.string("id");
+        block.string("name");
+        block.section("input");
+      } else if (type === "tool_result") {
+        block.string("tool_use_id");
+        checkContent(block, "content", ["text"]);
+      }
+    }
+  }
+  for (const tool of fields.sections("tools")) {
+    if ((tool.optionalString("type") ?? "custom") !== "custom") continue;
+    checkFunction(tool, "input_schema");
+    if (tool.take("input_schema") === undefined) throw tool.invalid("input_schema", "is required");
+  }
+  const choice = fields.section("tool_choice");
+  if (choice?.string("type") === "tool") choice.string("name");
+  if (!fields.list("stop_sequences").every((entry) => typeof entry === "string")) throw fields.invalid("stop_sequences", "must contain strings");
+  fields.number("temperature", { min: 0, max: 1 });
+  fields.number("top_p", { min: 0, max: 1 });
+  for (const name of ["thinking", "metadata"]) fields.section(name);
 }
 
 function decodeRequest(body: JsonObject): CoreRequest {
@@ -212,7 +266,7 @@ function decodeTool(tool: Fields): CoreTool {
 }
 
 function encodeRequest(request: CoreRequest, model: string, json: JsonWork): JsonObject {
-  if ((request.temperature ?? 0) > 1) throw invalidParameter("temperature", "must be at most 1 for the provider of this model");
+  if ((request.temperature ?? 0) > 1) throw invalidForProvider("temperature", "must be at most 1 for the provider of this model");
   const messages: { role: string; content: JsonObject[] }[] = [];
   for (const turn of request.turns) {
     const role = turn.role === "assistant" ? "assistant" : "user";
@@ -245,10 +299,10 @@ function encodeToolChoice({ toolChoice, parallelTools, tools }: CoreRequest): Js
 
 function encodeBlock(block: TextBlock | ToolCall | ToolResult, json: JsonWork): JsonObject {
   if (block.type === "text") return block;
-  if (!/^[A-Za-z0-9_-]+$/.test(block.id)) throw invalidParameter("tool call ID", "may contain only letters, digits, '_' and '-' for the provider of this model");
+  if (!/^[A-Za-z0-9_-]+$/.test(block.id)) throw invalidForProvider("tool call ID", "may contain only letters, digits, '_' and '-' for the provider of this model");
   if (block.type === "tool_result") return { type: "tool_result", tool_use_id: block.id, content: compactTexts(block.texts, "text") };
   const input = block.arguments.trim() === "" ? {} : json.parse(block.arguments);
-  if (!input) throw invalidParameter("tool call arguments", "must be a JSON object");
+  if (!input) throw invalidForProvider("tool call arguments", "must be a JSON object");
   return { type: "tool_use", id: block.id, name: block.name, input };
 }
 

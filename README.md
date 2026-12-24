@@ -2,7 +2,7 @@
 
 A self-hosted AI router with an admin console whose public address can change at runtime.
 
-**Status: early release.** You can connect API providers and use their models through OpenAI- and Anthropic-compatible endpoints. Each model uses one provider. Fallback, usage reports, and logs are not built yet; the console marks those pages "Planned".
+**Status: early release.** You can connect API providers and use their models through OpenAI- and Anthropic-compatible endpoints. A Combo tries several models in a fixed order under one name. Usage reports and logs are not built yet; the console marks those pages "Planned".
 
 ## Requirements
 
@@ -22,7 +22,7 @@ npm start
 | `TING_HOST` | `0.0.0.0` | Listen address. Use `::` for IPv6. |
 | `TING_PORT` | `9175` | Listen port |
 | `TING_TLS_PROXY_PORT` | not set | Extra listener on `127.0.0.1` for a TLS reverse proxy, for example `9176` |
-| `TING_DATA_DIR` | `./data` | Directory of the SQLite database |
+| `TING_DATA_DIR` | `./data` | Directory of the SQLite database `ting.db`. A relative path counts from the directory in which the command is started. |
 | `TING_KEY_FILE` | `provider.key` in the data directory | Key that encrypts provider credentials |
 | `TING_PRIVATE_UPSTREAMS` | not set | Exact origins of providers on plain HTTP or non-public addresses, for example `http://127.0.0.1:11434` |
 
@@ -122,14 +122,17 @@ Browsers treat every application on one origin as the same site. Another applica
 1. On the Providers page, add a provider with its API format, base URL, and API key.
 2. Discover its models or add names manually, select the ones you want, and save.
 3. Create a key on the API keys page and connect a client. The Endpoint page shows the base URLs.
+4. Optional: create a Combo to fall back to another model when one is temporarily unavailable.
 
 OpenAI clients use `<public URL>/v1`; Anthropic clients use `<public URL>`. A client can use a provider of another format for text and function tools. Everything that cannot be translated exactly is refused with an error.
+
+[Combos and context modifiers](docs/combos.md) describes when the next model is used, and how client sessions keep their context modifier revision. This release has no context modifier rules yet.
 
 [Providers and inference](docs/providers.md) describes the exact compatibility, the outgoing proxy, address restrictions, credential storage, and limits.
 
 ## API keys
 
-At most 1,000 active or disabled keys can exist; revoked keys do not count. When the limit is reached, revoke an old key before creating its replacement. The 200 most recently revoked keys stay listed; older entries are deleted. A deleted entry is refused exactly like a revoked one.
+At most 1,000 active or disabled keys can exist; revoked keys do not count. When the limit is reached, revoke an old key before creating its replacement. The 200 most recently revoked keys stay listed; older entries are deleted. A deleted entry is refused exactly like a revoked one. Revoking a key also deletes the [sessions](docs/combos.md#stored-sessions) pinned for it.
 
 ## Backup and restore
 
@@ -140,13 +143,13 @@ npm run admin -- backup /path/to/ting-backup.db
 npm run admin -- restore /path/to/ting-backup.db --accept-credential-rollback
 ```
 
-Both work while the server runs. Backups contain settings, the password hash, and key digests, so store them privately. They omit sessions and bootstrap tokens. Provider credentials in them are encrypted, and **the key file is not included**: keep a separate copy of `provider.key`. See [Stored credentials](docs/providers.md#stored-credentials).
+Both work while the server runs. Backups contain settings, the password hash, key digests, Combos, context modifier profiles, and pinned client sessions, so store them privately. They omit admin sign-ins and bootstrap tokens. Provider credentials in them are encrypted, and **the key file is not included**: keep a separate copy of `provider.key`. See [Stored credentials](docs/providers.md#stored-credentials).
 
-Backups from the foundation release can be restored. The database is upgraded at the first start, after which older releases refuse it; make a backup before you upgrade.
+Backups from earlier releases can be restored. The database is upgraded at the first start, after which older releases refuse it; make a backup before you upgrade.
 
 **Restore rolls credentials back to the time of the backup.** API keys revoked or disabled since then work again, keys created since then stop working, and an older admin password returns. The flag confirms that you accept this. If you changed the password or revoked keys because they leaked, change the password and revoke those keys again immediately after the restore. To avoid any gap, stop the server, restore, and start it with `TING_HOST=127.0.0.1` and no TLS proxy port until that is done.
 
-**Restore also replaces the provider and proxy settings.** A running server uses the restored settings for its next request.
+**Restore also replaces the provider and proxy settings, Combos, and context modifier profiles.** A running server uses the restored settings for its next request. Client sessions that began after the backup are treated as new ones; those in the backup keep their context modifier revision.
 
 - A backup from the foundation release contains neither providers nor a proxy. After such a restore no proxy is configured, so every provider you add is contacted **directly**, even if a proxy was in use before.
 - A newer backup brings back the proxy, or its absence, as it was then.
@@ -161,14 +164,14 @@ The command prints the route in use afterwards and warns when it changed. If you
 
 How restore protects current data:
 
-- The backup is checked first: application ID, schema version, every table and index, SQLite integrity and constraints, foreign keys, password hash format, key digests, the public URL, provider addresses and model names, and the form and consistency of proxy settings. A rejected file changes nothing.
+- The backup is checked first: application ID, schema version, every table and index, SQLite integrity and constraints, foreign keys, password hash format, key digests, the public URL, provider addresses and model names, Combos and context modifier rules, and the form and consistency of proxy settings. A rejected file changes nothing.
 - Restore then takes SQLite's write lock, saves the current data as `ting.db.before-restore-<time>`, and replaces the contents in one transaction. Other writers, including a running server, wait until it finishes, so no confirmed change can fall between the saved copy and the replacement. The server gives up on a write after 5 seconds and reports an error.
-- All sessions and bootstrap tokens are removed.
+- All admin sign-ins and bootstrap tokens are removed.
 - The data directory is created if it does not exist.
 
 Delete the saved copy when you no longer need it; it contains the replaced password hash and key digests.
 
-The server also checks its own database at startup and refuses one with a foreign, changed, or damaged structure. To recover, move `ting.db`, `ting.db-wal`, and `ting.db-shm` away together, then restore a backup.
+The server also checks its own database at startup and refuses one with a foreign, changed, or damaged structure, or with invalid Combos, context modifier profiles, or pinned sessions. It prints the full path of the database that it opened. CLI commands print no path; they use the same variable, so check it if they seem to act on other data. To recover, move `ting.db`, `ting.db-wal`, and `ting.db-shm` away together, then restore a backup.
 
 ## Security notes
 
@@ -176,7 +179,7 @@ The server also checks its own database at startup and refuses one with a foreig
 - Sessions end after 12 hours, or 2 hours without use. A password change ends all others.
 - Inference API keys never grant admin access, and admin sessions never grant inference.
 - Provider credentials are encrypted at rest and never returned to the browser. A provider that repeats one of them in an error or, word for word, in an answer does not get it through to the client. This is a safety net with [exact limits](docs/providers.md#what-providers-send-back), not a filter for untrusted content.
-- Provider requests contain no client credentials, cookies, or addresses. Request and response bodies are not stored.
+- Provider requests contain no client credentials, cookies, or addresses. Request and response bodies are not stored, and neither are the session IDs of clients, only their digests.
 - Sign-in attempts are limited per network address and overall. Behind a proxy all visitors share one address, so an attacker can delay sign-in on the public address. `/setup` has separate limits.
 
 ## Development
@@ -185,7 +188,7 @@ The server also checks its own database at startup and refuses one with a foreig
 
 The browser tests use `TING_TEST_CHROME` if set, then the revision pinned by `playwright-core`, then `/usr/bin/google-chrome`. To install the pinned one without root access, run `npx playwright-core install chromium`. With `CI` set, the system Chrome is never used. `npm run test:tools` checks the browser and `openssl`.
 
-`server/` is the Node server that owns the mount path, authentication, and API. `app/` and `components/` are the Next.js console. `shared/mount.ts` is the only place that parses public URLs and prefixes. `server/egress.ts` is the only place that opens outgoing connections. `server/credential-guard.ts` keeps provider credentials out of errors and answers. `server/inference/` holds one file per protocol: same-protocol traffic is passed through, and `core.ts` defines the small subset used to translate between protocols.
+`server/` is the Node server that owns the mount path, authentication, and API. `app/` and `components/` are the Next.js console. `shared/mount.ts` is the only place that parses public URLs and prefixes. `server/egress.ts` is the only place that opens outgoing connections. `server/credential-guard.ts` keeps provider credentials out of errors and answers. `server/inference/` holds one file per protocol: same-protocol traffic is passed through, `core.ts` defines the small subset used to translate between protocols, and `combo.ts` decides whether another model is tried. `server/modifier-rules.ts` defines what a context modifier rule is.
 
 Next.js is built with `assetPrefix: "."`, so assets load relative to the current page. This requires every console page to be exactly one path segment below the mount root; use query parameters for detail views, as `keys?status=revoked` does. Navigation uses full page loads instead of client-side transitions.
 

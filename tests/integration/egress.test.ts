@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import http from "node:http";
 import https from "node:https";
+import net, { type AddressInfo } from "node:net";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -12,7 +14,7 @@ import { openDatabase } from "../../server/database.ts";
 import { Egress } from "../../server/egress.ts";
 import { SecretStore } from "../../server/secret-store.ts";
 import { parseUpstreamUrl } from "../../server/upstream-url.ts";
-import { createCertificate, startConnectProxy, startSocksProxy, trust, type TunnelProxy } from "../support/egress-fixtures.ts";
+import { createCertificate, startConnectProxy, startSocksProxy, trust, watchSockets, type TunnelProxy } from "../support/egress-fixtures.ts";
 import { listenLoopback, type Listening } from "../support/proxy.ts";
 import { tempDir } from "../support/temp.ts";
 import type { TlsClientInput } from "../support/tls-client.ts";
@@ -237,6 +239,66 @@ test("an abort is reported as such", async () => {
   const pending = egress.request({ url: parseUpstreamUrl(named()), method: "GET", headers: {}, signal: controller.signal });
   controller.abort();
   await assert.rejects(pending, code("aborted"));
+});
+
+/** A promise and the function that fulfills it. */
+const signalOf = () => {
+  let fire = () => {};
+  const fired = new Promise<void>((resolve) => (fire = resolve));
+  return { fire: () => fire(), fired };
+};
+
+test("SOCKS5: an aborted request has closed its socket when it fails, at every stage of the connection", async () => {
+  // Accepts connections and never speaks TLS.
+  const reached = signalOf();
+  const deaf = net.createServer((socket) => void socket.on("error", () => undefined).once("data", reached.fire)).listen(0, "127.0.0.1");
+  await once(deaf, "listening");
+  try {
+    const stages = [["greeting", "mute", named()], ["request", "silent", named()], ["TLS", "normal", `https://origin.example:${(deaf.address() as AddressInfo).port}/v1`]] as const;
+    for (const [stage, behavior, url] of stages) {
+      const silence = signalOf();
+      const proxy = await use(startSocksProxy({ behavior, onSilence: silence.fire }));
+      const watched = watchSockets(Number(new URL(proxy.url).port));
+      const controller = new AbortController();
+      const pending = egress.request({ url: parseUpstreamUrl(url), method: "GET", headers: {}, signal: controller.signal });
+      await (stage === "TLS" ? reached.fired : silence.fired);
+      assert.deepEqual(watched.sockets.map(({ closed }) => closed), [false], stage);
+      // Looked at in the very step in which the caller learns of the failure, before anything else can run.
+      const outcome = pending.then(() => assert.fail(stage), (error: { code: string }) => [error.code, ...watched.sockets.map(({ closed }) => closed)]);
+      controller.abort();
+      assert.deepEqual(await outcome, ["aborted", true], stage);
+      watched.stop();
+    }
+    assert.equal(connections, 0, "nothing went out directly");
+  } finally {
+    deaf.close();
+  }
+});
+
+test("SOCKS5: a handshake without an answer ends in time and leaves no socket", async () => {
+  for (const behavior of ["mute", "silent", "refuse"] as const) {
+    const proxy = await use(startSocksProxy({ behavior }));
+    const watched = watchSockets(Number(new URL(proxy.url).port));
+    await assert.rejects(get(egress, named()), code("proxy_failed"), behavior);
+    assert.deepEqual(watched.sockets.map(({ closed }) => closed), [true], behavior);
+    watched.stop();
+  }
+  assert.equal(connections, 0);
+});
+
+test("SOCKS5: aborting one request does not disturb others to the same origin", async () => {
+  const silence = signalOf();
+  await use(startSocksProxy({ behavior: (connection) => (connection === 1 ? "silent" : "normal"), onSilence: silence.fire }));
+  const controller = new AbortController();
+  const aborted = egress.request({ url: parseUpstreamUrl(named()), method: "GET", headers: {}, signal: controller.signal });
+  await silence.fired;
+  const running = get(egress, named("/stream"));
+  controller.abort();
+  const later = get(egress, named());
+  await assert.rejects(aborted, code("aborted"));
+  assert.deepEqual([(await running).status, (await get(egress, named())).status], [200, 200]);
+  // It may have been given the pending connection, which then ends by its own time limit.
+  assert.ok((await later.catch((error: { code: string }) => error.code)) !== "aborted");
 });
 
 test("certificates are verified in a process whose own defaults accept any of them", async () => {

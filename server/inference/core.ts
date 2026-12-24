@@ -1,6 +1,6 @@
 import type { JsonWork, StreamState } from "./budget.ts";
 import { invalidResponse, unsupportedOutput, unsupportedParameter, type GatewayError } from "./errors.ts";
-import { Fields, isEmpty, type JsonObject } from "./json.ts";
+import { Fields, isEmpty, isObject, type JsonObject } from "./json.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
 
 // The small common subset used only to translate between two different
@@ -79,9 +79,21 @@ export interface StreamDecoder {
  */
 export type StreamPhase = "waiting" | "open" | "done";
 
+/**
+ * How an answer ended in substance, whatever its framing.
+ *
+ * - incomplete: regular, but cut off by a limit, a filter or a pause.
+ * - failed, canceled: the provider says so itself, inside a regular answer.
+ * - unknown: regular, for a reason that this release does not know.
+ */
+export type Ending = "completed" | "incomplete" | "failed" | "canceled" | "unknown";
+
 /** Watches a same-protocol stream without changing it. */
 export interface StreamMonitor {
+  /** Throws for an event that the protocol does not allow at this point, and for a failure that can still be reported in another way. */
   step(message: StreamMessage, value: JsonObject | null): StreamPhase;
+  /** Valid once step() returned "done" or end() returned. */
+  ending(): Ending;
   /** Returns what is missing at the end, or throws if the answer is incomplete. */
   end(): string;
 }
@@ -93,6 +105,11 @@ export interface Dialect {
   modelsEndpoint: string;
   /** Refuses fields that would need state or routing this server does not offer. */
   checkNative(body: JsonObject): void;
+  /**
+   * Checks the form of the fields that every provider of this protocol knows.
+   * Fields, item types and tool types that it does not know are left alone.
+   */
+  checkInput(body: JsonObject): void;
   isResult(body: JsonObject): boolean;
   createMonitor(state: StreamState): StreamMonitor;
   decodeRequest(body: JsonObject): CoreRequest;
@@ -104,6 +121,11 @@ export interface Dialect {
   createEncoder(model: string, clientBody: JsonObject, state: StreamState): (event: CoreEvent) => string;
   errorBody(error: GatewayError): JsonObject;
   streamError(error: GatewayError): string;
+  /**
+   * How a body that passed isResult() ended. "missing": it does not say.
+   * "invalid": it says that it did not end, which makes it no answer at all.
+   */
+  endingOf(body: JsonObject): Ending | "missing" | "invalid";
   /** Judges a body that passed isResult(). Throws when it reports a failure or is not a finished answer. */
   assess(body: JsonObject): "complete" | "incomplete";
   /** A small real request for the console's model test. */
@@ -115,6 +137,32 @@ const ROUTING_FIELDS = ["models", "provider", "route", "fallbacks", "base_url", 
 
 export function refuseFields(body: JsonObject, extra: readonly string[] = []): void {
   for (const field of [...ROUTING_FIELDS, ...extra]) if (body[field] !== undefined && body[field] !== null) throw unsupportedParameter(field);
+}
+
+/** Text, or a list of typed parts. Parts of the given types need a text. */
+export function checkContent(owner: Fields, name: string, textTypes: readonly string[]): "text" | "list" | undefined {
+  const value = owner.take(name);
+  if (value === undefined) return undefined;
+  if (typeof value === "string") return "text";
+  if (!Array.isArray(value)) throw owner.invalid(name, "must be a string or a list");
+  for (const part of owner.sections(name)) if (textTypes.includes(part.string("type"))) part.string("text");
+  return "list";
+}
+
+export function checkFunction(tool: Fields, schema: string): void {
+  tool.string("name");
+  tool.optionalString("description");
+  tool.section(schema);
+  tool.boolean("strict");
+}
+
+/** A name such as "auto", or an object. Some servers know more names. */
+export function checkToolChoice(fields: Fields): void {
+  if (typeof fields.take("tool_choice") !== "string") fields.section("tool_choice");
+}
+
+export function errorIn(holder: unknown): unknown {
+  return isObject(holder) ? (holder.error ?? null) : null;
 }
 
 export function sseMessage(value: JsonObject | string, event?: string): string {

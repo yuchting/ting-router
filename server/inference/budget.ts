@@ -22,6 +22,11 @@ const RETAINED_COST = 12;
 const HELD_COST = 4;
 const ENTRY_COST = 512;
 
+/** A request body in all its forms, as open() in gateway.ts reserves them for the original. */
+export function bodyCost(bytes: number, values: number): number {
+  return bytes * (BODY_COST + PARSED_COST) + values * VALUE_COST;
+}
+
 /** Longest tool call ID. Some servers put signed state into it. */
 const MAX_ID_CHARS = 8_192;
 

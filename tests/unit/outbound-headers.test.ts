@@ -47,7 +47,7 @@ test("managed headers are normalized, bounded, and cannot name protected headers
   assert.deepEqual(parseManagedHeaders([{ name: "X-Team", mode: "default" }], [{ name: "x-team", mode: "override", value: "kept" }]), [{ name: "x-team", mode: "default", value: "kept" }]);
   for (const name of [
     "Authorization", "X-API-Key", "Cookie", "Set-Cookie", "Host", "Content-Length", "Content-Type", "Content-Encoding", "Transfer-Encoding", "Connection", "Keep-Alive", "Proxy-Authorization",
-    "Proxy-Connection", "TE", "Trailer", "Upgrade", "Expect", "Accept", "Accept-Encoding", "Forwarded", "Via", "X-Forwarded-For", "X-Real-IP", "User-Agent", "X-App", "Originator", "X-Stainless-Lang", "Origin", "Referer",
+    "Proxy-Connection", "TE", "Trailer", "Upgrade", "Expect", "Accept", "Accept-Encoding", "Forwarded", "Via", "X-Forwarded-For", "X-Real-IP", "User-Agent", "X-App", "Originator", "X-Stainless-Lang", "X-Ting-Session-Id", "Origin", "Referer",
   ]) {
     assert.throws(() => parseManagedHeaders([{ name, mode: "override", value: "x" }], []), code("reserved_header"), name);
   }

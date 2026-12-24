@@ -6,6 +6,8 @@ import { AdminAuth, INITIAL_PASSWORD } from "../../server/admin-auth.ts";
 import { openDatabase } from "../../server/database.ts";
 import type { RequestContext } from "../../server/http-boundary.ts";
 import type { InferenceLimits } from "../../server/inference/gateway.ts";
+import type { InferenceHooks } from "../../server/inference/telemetry.ts";
+import type { ModifierRule } from "../../server/modifier-rules.ts";
 import { PublicUrlSetting } from "../../server/public-url.ts";
 import { createTingServer, type Renderer } from "../../server/ting-server.ts";
 import { listenLoopback } from "./proxy.ts";
@@ -34,16 +36,21 @@ export interface TestInstance {
   stop(): Promise<void>;
 }
 
-export async function startTing(options: {
+export interface StartOptions {
   renderer?: Renderer;
   extraRoutes?: (context: RequestContext) => Promise<boolean>;
   bootstrapped?: boolean;
   /** Exact origins of local fixtures that providers may use. */
   privateUpstreams?: ReadonlySet<string>;
   limits?: Partial<InferenceLimits>;
+  hooks?: InferenceHooks;
+  rules?: readonly ModifierRule[];
+  sessionLimits?: { perKey: number; total: number };
   /** Pretends every connection comes from this address, without an external listener. */
   peerAddress?: string;
-} = {}): Promise<TestInstance> {
+}
+
+export async function startTing(options: StartOptions = {}): Promise<TestInstance> {
   const dir = tempDir();
   const port = await freePort();
   const db = openDatabase(join(dir.path, "ting.db"));
@@ -57,6 +64,7 @@ export async function startTing(options: {
   };
   const servers = createTingServer({
     config: { host: "127.0.0.1", port, tlsProxyPort: null, dataDir: dir.path, keyFile: join(dir.path, "provider.key"), privateUpstreams: options.privateUpstreams ?? new Set() }, db, renderer, extraRoutes: options.extraRoutes, inferenceLimits: options.limits,
+    inferenceHooks: options.hooks, modifierRules: options.rules, sessionLimits: options.sessionLimits,
   });
   if (options.peerAddress) {
     for (const server of [servers.direct, servers.tlsProxy]) {

@@ -1,5 +1,7 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { isIP } from "node:net";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { connect, isIP, type Socket } from "node:net";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { checkServerIdentity } from "node:tls";
 import { SocksClient } from "socks";
 import { Agent, buildConnector, Pool, ProxyAgent, type Dispatcher } from "undici";
@@ -60,6 +62,12 @@ interface Transport {
   forPrivate: Dispatcher;
 }
 
+/**
+ * With a promise for the "close" event of each. The property "closed" of a
+ * socket is of no use here: Node sets it before the operating system's socket is closed.
+ */
+type OpenedSockets = Map<Socket, Promise<void>>;
+
 type Row = Record<string, SQLOutputValue>;
 
 /**
@@ -77,6 +85,8 @@ export class Egress {
   private readonly privateOrigins: ReadonlySet<string>;
   private readonly options: EgressOptions;
   private transport: Transport | null = null;
+  /** For each running request, the sockets that were opened to a SOCKS proxy for it. */
+  private readonly opened = new AsyncLocalStorage<OpenedSockets>();
 
   constructor(db: DatabaseSync, secrets: SecretStore, privateOrigins: ReadonlySet<string>, options: EgressOptions = {}) {
     this.db = db;
@@ -141,12 +151,15 @@ export class Egress {
   /** Redirects are returned, never followed. */
   async request({ url, method, headers, body, signal, headersTimeoutMs, idleTimeoutMs }: EgressRequest): Promise<Dispatcher.ResponseData> {
     let viaProxy = false;
+    const opened: OpenedSockets = new Map();
     try {
       assertReachable(url, this.privateOrigins);
       const transport = this.currentTransport();
       viaProxy = transport.viaProxy;
       const { pathname } = new URL(url.href);
-      const response = await (this.privateOrigins.has(url.origin) ? transport.forPrivate : transport.forPublic).request({
+      const dispatcher = this.privateOrigins.has(url.origin) ? transport.forPrivate : transport.forPublic;
+      // undici connects within the call that sends the request, so the connector sees this map.
+      const response = await this.opened.run(opened, () => dispatcher.request({
         origin: url.origin,
         path: pathname + (url.search ?? ""),
         method,
@@ -155,9 +168,10 @@ export class Egress {
         signal,
         headersTimeout: headersTimeoutMs ?? DEFAULT_IDLE_MS,
         bodyTimeout: idleTimeoutMs ?? DEFAULT_IDLE_MS,
-      });
+      }));
       return response;
     } catch (error) {
+      await closed(opened);
       throw toEgressError(error, viaProxy);
     }
   }
@@ -224,27 +238,45 @@ export class Egress {
     return { fingerprint, viaProxy: true, forPublic: agent, forPrivate: agent };
   }
 
-  /** Host names are sent to the proxy unresolved. */
+  /**
+   * Host names are sent to the proxy unresolved. The socket is opened here and
+   * returned at once, before the handshake: undici then destroys it when the
+   * request is aborted, unless another request can use the connection.
+   */
   private socksAgent(proxy: ProxyUrl, credential: Credential | null): Dispatcher {
     const timeout = this.connectTimeout;
     const secure = buildConnector({ ...VERIFIED_TLS, timeout, allowH2: false });
     return new Agent({
       allowH2: false,
-      connect: (options, callback) => {
+      connect: (options, callback): Socket => {
         const port = Number(options.port || (options.protocol === "https:" ? 443 : 80));
-        SocksClient.createConnection({
-          command: "connect",
-          proxy: { host: proxy.hostname, port: proxy.port, type: 5, ...(credential ? { userId: credential.username, password: credential.password } : {}) },
-          destination: { host: options.hostname, port },
-          timeout,
-        }).then(
-          ({ socket }) => {
+        const socket = connect({ host: proxy.hostname, port: proxy.port });
+        this.opened.getStore()?.set(socket, new Promise((resolve) => socket.once("close", () => resolve())));
+        const timer = setTimeout(() => socket.destroy(), timeout);
+        const tunnel = new Promise<void>((resolve, reject) => {
+          // Every error is followed by "close".
+          socket.on("error", () => undefined).once("close", reject).once("connect", resolve);
+        }).then(() =>
+          SocksClient.createConnection({
+            command: "connect",
+            proxy: { host: proxy.hostname, port: proxy.port, type: 5, ...(credential ? { userId: credential.username, password: credential.password } : {}) },
+            destination: { host: options.hostname, port },
+            timeout,
+            existing_socket: socket,
+          }),
+        );
+        tunnel.finally(() => clearTimeout(timer)).then(
+          () => {
             if (options.protocol === "https:") secure({ ...options, httpSocket: socket }, callback);
             else callback(null, socket.setNoDelay(true));
           },
-          // The original error object carries the proxy password.
-          () => callback(new EgressError("proxy_failed", PROXY_FAILED), null),
+          () => {
+            socket.destroy();
+            // The original error object carries the proxy password.
+            callback(new EgressError("proxy_failed", PROXY_FAILED), null);
+          },
         );
+        return socket;
       },
     });
   }
@@ -285,6 +317,18 @@ export class Egress {
     if (row.credential === null) return null;
     return JSON.parse(this.secrets.open(row.credential as Uint8Array, context(parseProxyUrl(row.proxy_url)))) as Credential;
   }
+}
+
+/**
+ * Waits until the sockets of a failed request are closed, so that nothing of it
+ * is left when another request starts. One that is not being closed now serves
+ * another request, or is idle after a completed handshake.
+ */
+async function closed(sockets: OpenedSockets): Promise<void> {
+  if (sockets.size === 0) return;
+  // undici decides about an unused connection in a microtask after the abort.
+  await nextTurn();
+  await Promise.all([...sockets].map(([socket, closing]) => (socket.destroyed ? closing : undefined)));
 }
 
 function context(proxy: ProxyUrl): string {

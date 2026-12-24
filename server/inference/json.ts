@@ -126,10 +126,27 @@ export class Fields {
     return value;
   }
 
+  optionalString(name: string): string | undefined {
+    const value = this.take(name);
+    if (value !== undefined && typeof value !== "string") throw this.invalid(name, "must be a string");
+    return value;
+  }
+
+  /** An optional field that holds an object. */
+  section(name: string): Fields | undefined {
+    const value = this.take(name);
+    return value === undefined ? undefined : new Fields(value, this.at(name), this.source);
+  }
+
   boolean(name: string): boolean | undefined {
     const value = this.take(name);
     if (value !== undefined && typeof value !== "boolean") throw this.invalid(name, "must be a boolean");
     return value;
+  }
+
+  /** An optional list of objects. */
+  sections(name: string): Fields[] {
+    return this.list(name).map((entry, index) => new Fields(entry, `${this.at(name)}[${index}]`, this.source));
   }
 
   list(name: string): unknown[] {

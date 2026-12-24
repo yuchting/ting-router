@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # The browser revision is pinned by playwright-core in the lockfile.
+      # "npm run check" verifies both tools and prints their versions.
+      - name: Provide openssl and the test browser
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends openssl
+          npx --no-install playwright-core install --with-deps chromium
+      - run: npm run check

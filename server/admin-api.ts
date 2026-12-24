@@ -1,0 +1,147 @@
+import type { AdminAuth } from "./admin-auth.ts";
+import type { ApiKeys } from "./api-keys.ts";
+import { AppError } from "./errors.ts";
+import { sendError, sendJson, type RequestContext } from "./http-boundary.ts";
+import type { PublicUrlSetting } from "./public-url.ts";
+import { AttemptLimiter } from "./rate-limit.ts";
+import { readJsonObject, requireString, requireOrigin } from "./request-guards.ts";
+import { clearedCookies, presentedSessions, sessionCookie } from "./session-cookie.ts";
+import type { Transport } from "./transport.ts";
+import type { PublicUrlState } from "../shared/api-types.ts";
+
+export interface Services {
+  port: number;
+  auth: AdminAuth;
+  keys: ApiKeys;
+  publicUrl: PublicUrlSetting;
+}
+
+const LIMITS = { perClient: 10, overall: 60, refillMs: 30_000, maxClients: 1_000 };
+const RECOVERY_PATHS = new Set(["/api/session", "/api/bootstrap", "/api/login", "/api/logout", "/api/public-url"]);
+
+export function publicUrlState(services: Services): PublicUrlState {
+  const configured = services.publicUrl.get()?.href ?? null;
+  return { configured, effective: configured ?? `http://127.0.0.1:${services.port}` };
+}
+
+/** Admin operations, shared by the mounted app and the smaller recovery surface. */
+export function createAdminApi(services: Services) {
+  // Separate limits: noise on the public mount cannot lock the owner out of /setup.
+  const limiters = { app: new AttemptLimiter(LIMITS), recovery: new AttemptLimiter(LIMITS) };
+
+  return async (context: RequestContext, transport: Transport): Promise<void> => {
+    try {
+      await route(services, limiters[context.surface], context, transport);
+    } catch (error) {
+      if (!(error instanceof AppError)) throw error;
+      if (error.status === 413) context.res.setHeader("Connection", "close");
+      sendError(context.res, error.status, error.code, error.message);
+    }
+  };
+}
+
+async function route(services: Services, limiter: AttemptLimiter, context: RequestContext, transport: Transport): Promise<void> {
+  if (!transport.trusted) {
+    throw new AppError(403, "insecure_transport", "Admin access needs the HTTPS public URL or an SSH tunnel to this server.");
+  }
+  const { origin } = transport;
+  const { req, res, path, basePath, surface } = context;
+  const { auth, keys, publicUrl } = services;
+  if (surface === "recovery" && !RECOVERY_PATHS.has(path)) throw notFound();
+
+  const method = req.method ?? "";
+  if (method !== "GET") requireOrigin(req, origin);
+  const presented = presentedSessions(req);
+  const client = req.socket.remoteAddress ?? "unknown";
+  const limitAttempts = () => {
+    const wait = limiter.take(client);
+    if (wait === 0) return;
+    res.setHeader("Retry-After", Math.ceil(wait / 1000));
+    throw new AppError(429, "too_many_attempts", "Too many attempts. Wait a moment and try again.");
+  };
+
+  switch (`${method} ${path}`) {
+    case "GET /api/session":
+      return sendJson(res, 200, { initialized: auth.isInitialized(), authenticated: auth.findSession(presented) !== null });
+
+    case "POST /api/bootstrap": {
+      const body = await readJsonObject(req);
+      const input = {
+        token: requireString(body, "token"),
+        initialPassword: requireString(body, "initialPassword"),
+        newPassword: requireString(body, "newPassword"),
+      };
+      limitAttempts();
+      await auth.bootstrap(input);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    case "POST /api/login": {
+      const password = requireString(await readJsonObject(req), "password");
+      limitAttempts();
+      const { token } = await auth.login(password, presented);
+      limiter.reset(client);
+      res.setHeader("Set-Cookie", sessionCookie(token, basePath, origin));
+      return sendJson(res, 200, { ok: true });
+    }
+  }
+
+  const session = auth.findSession(presented);
+  if (session === null) throw new AppError(401, "unauthenticated", "Sign in to continue.");
+
+  switch (`${method} ${path}`) {
+    case "POST /api/logout":
+      for (const token of presented) auth.logout(token);
+      res.setHeader("Set-Cookie", clearedCookies(basePath));
+      return sendJson(res, 200, { ok: true });
+
+    case "POST /api/password": {
+      const body = await readJsonObject(req);
+      const current = requireString(body, "currentPassword");
+      const next = requireString(body, "newPassword");
+      limitAttempts();
+      const { token } = await auth.changePassword(session, current, next);
+      res.setHeader("Set-Cookie", sessionCookie(token, basePath, origin));
+      return sendJson(res, 200, { ok: true });
+    }
+
+    case "GET /api/public-url":
+      return sendJson(res, 200, publicUrlState(services));
+
+    case "PUT /api/public-url": {
+      const body = await readJsonObject(req);
+      assertSession(auth, session);
+      const { changed } = publicUrl.set(body.url === null ? null : requireString(body, "url"));
+      if (changed) res.setHeader("Set-Cookie", clearedCookies(basePath));
+      return sendJson(res, 200, { ...publicUrlState(services), changed });
+    }
+
+    case "GET /api/keys":
+      return sendJson(res, 200, { keys: keys.list() });
+
+    case "POST /api/keys": {
+      const body = await readJsonObject(req);
+      assertSession(auth, session);
+      return sendJson(res, 201, keys.create(body.name));
+    }
+  }
+
+  const id = /^\/api\/keys\/([\w-]{1,64})$/.exec(path)?.[1];
+  if (id && method === "PATCH") {
+    const { name, enabled } = await readJsonObject(req);
+    if (enabled !== undefined && typeof enabled !== "boolean") throw new AppError(400, "invalid_field", '"enabled" must be a boolean.');
+    assertSession(auth, session);
+    return sendJson(res, 200, { key: keys.update(id, { name, ...(enabled === undefined ? {} : { enabled }) }) });
+  }
+  if (id && method === "DELETE") return sendJson(res, 200, { key: keys.revoke(id) });
+  throw notFound();
+}
+
+/** The session may have been revoked while a slow body was still arriving. */
+function assertSession(auth: AdminAuth, session: string): void {
+  if (auth.findSession([session]) === null) throw new AppError(401, "unauthenticated", "Sign in to continue.");
+}
+
+function notFound(): AppError {
+  return new AppError(404, "not_found", "Not found.");
+}

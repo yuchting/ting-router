@@ -46,3 +46,11 @@ next-env.d.ts
 .eslintcache
 .turbo
 .swc
+
+# runtime data and backups
+/data/
+*.db
+*.db-*
+
+# local planning notes
+DEV_TODO.md

@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+@layer base {
+  :focus-visible {
+    outline: 3px solid var(--color-sky-500);
+    outline-offset: 2px;
+  }
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+}

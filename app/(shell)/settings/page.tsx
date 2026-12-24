@@ -1,0 +1,15 @@
+import { PasswordForm } from "../../../components/password-form.tsx";
+import { PublicUrlForm } from "../../../components/public-url-form.tsx";
+import { Card, PageTitle } from "../../../components/ui.tsx";
+import { pageContext } from "../../page-context.ts";
+
+export default async function SettingsPage() {
+  const { publicUrl } = await pageContext();
+  return (
+    <>
+      <PageTitle>Settings</PageTitle>
+      <Card title="Public address"><PublicUrlForm configured={publicUrl.configured} /></Card>
+      <Card title="Admin password"><PasswordForm /></Card>
+    </>
+  );
+}

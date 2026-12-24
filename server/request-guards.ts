@@ -1,0 +1,47 @@
+import type { IncomingMessage } from "node:http";
+import { AppError } from "./errors.ts";
+
+const MAX_BODY_BYTES = 16 * 1024;
+
+/**
+ * Rejects state changes that do not come from the one browser origin belonging
+ * to the transport in use.
+ */
+export function requireOrigin(req: IncomingMessage, expected: string): void {
+  const site = req.headers["sec-fetch-site"];
+  if (req.headers.origin !== expected || (site !== undefined && site !== "same-origin")) {
+    throw new AppError(403, "origin_rejected", "This address is not the configured public URL. Open the configured URL, or use /setup over an SSH tunnel.");
+  }
+}
+
+export async function readJsonObject(req: IncomingMessage): Promise<Record<string, unknown>> {
+  if (req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
+    throw new AppError(415, "unsupported_media_type", "Send application/json.");
+  }
+  const tooLarge = new AppError(413, "body_too_large", "The request body is too large.");
+  if (Number(req.headers["content-length"] ?? 0) > MAX_BODY_BYTES) throw tooLarge;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  // Keep the socket usable after an early exit so the error can be delivered.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += (chunk as Buffer).length;
+    if (size > MAX_BODY_BYTES) throw tooLarge;
+    chunks.push(chunk as Buffer);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new AppError(400, "invalid_json", "The request body is not valid JSON.");
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new AppError(400, "invalid_json", "Send a JSON object.");
+  }
+  return value as Record<string, unknown>;
+}
+
+export function requireString(body: Record<string, unknown>, name: string): string {
+  const value = body[name];
+  if (typeof value !== "string") throw new AppError(400, "invalid_field", `"${name}" must be a string.`);
+  return value;
+}

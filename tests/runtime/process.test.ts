@@ -1,0 +1,201 @@
+import assert from "node:assert/strict";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { INITIAL_PASSWORD } from "../../server/admin-auth.ts";
+import { tempDir } from "../support/temp.ts";
+import { Client, freePort, PASSWORD } from "../support/ting.ts";
+
+const run = promisify(execFile);
+const root = fileURLToPath(new URL("../..", import.meta.url));
+let dir: ReturnType<typeof tempDir>;
+let env: NodeJS.ProcessEnv;
+let origin: string;
+let child: ChildProcess | undefined;
+let output = "";
+
+const cli = async (...args: string[]) => (await run(process.execPath, ["server/cli.ts", ...args], { cwd: root, env })).stdout.trim();
+
+async function start(cwd = root): Promise<void> {
+  child = spawn(process.execPath, ["server/main.ts"], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+  child.stdout!.on("data", (data) => (output += data));
+  child.stderr!.on("data", (data) => (output += data));
+  for (let i = 0; i < 200; i++) {
+    assert.equal(child.exitCode, null, output);
+    if (await fetch(`${origin}/setup`).then((r) => r.ok, () => false)) return;
+    await delay(50);
+  }
+  assert.fail(`server did not start: ${output}`);
+}
+
+async function stop(): Promise<void> {
+  if (!child || child.exitCode !== null) return;
+  const exit = once(child, "exit");
+  child.kill("SIGTERM");
+  assert.deepEqual(await exit, [0, null]);
+  child = undefined;
+}
+
+beforeEach(async () => {
+  dir = tempDir();
+  const port = await freePort();
+  origin = `http://127.0.0.1:${port}`;
+  env = { PATH: process.env.PATH, NODE_ENV: "production", TING_HOST: "127.0.0.1", TING_PORT: String(port), TING_DATA_DIR: dir.path };
+  output = "";
+});
+afterEach(async () => {
+  await stop();
+  dir.remove();
+});
+
+test("the production process bootstraps, persists, recovers, and has no fixtures", async () => {
+  await start();
+  const client = new Client(origin);
+  const token = await cli("bootstrap-token");
+  assert.equal((await client.send("POST", "/api/bootstrap", { token, initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
+  assert.equal((await client.login()).status, 200);
+  assert.match((await client.send("GET", "/keys")).text, /<h1/);
+  const { key } = (await client.send("POST", "/api/keys", { name: "persisted" })).json;
+  const backup = join(dir.path, "backup.db");
+  await cli("backup", backup);
+  assert.equal((await client.send("DELETE", `/api/keys/${key.id}`)).status, 200);
+
+  await stop();
+  await start();
+  assert.equal((await client.send("GET", "/api/keys")).json.keys[0].status, "revoked", "sessions and keys survive a restart");
+  await assert.rejects(cli("bootstrap-token"), /already set/);
+
+  // Local operator commands act on the running server.
+  await cli("set-public-url", "https://example.com/ting");
+  assert.equal((await client.send("GET", "/keys")).status, 404);
+  assert.equal((await new Client(`${origin}/ting`).send("GET", "/keys")).headers.get("location"), "/ting/login");
+  await assert.rejects(cli("restore", backup), /--accept-credential-rollback/);
+  await assert.rejects(cli("restore", backup, "--yes"), /Usage/);
+  assert.equal((await new Client(`${origin}/ting`).login()).status, 200, "a refused restore changes nothing");
+  await cli("restore", backup, "--accept-credential-rollback");
+  assert.equal((await client.login()).status, 200);
+  assert.equal((await client.send("GET", "/api/keys")).json.keys[0].status, "active");
+  await cli("set-public-url", "https://example.com/ting");
+  await cli("reset-public-url");
+  assert.equal((await client.login()).status, 200);
+  assert.equal(output.includes(token), false);
+  assert.equal(output.includes(PASSWORD), false);
+  assert.equal(existsSync(backup), true);
+});
+
+test("the production process has no fixture routes at root or under a prefix", async () => {
+  await cli("set-public-url", origin);
+  await start();
+  // Same routes, methods and bodies that tests/support/fixture-routes.ts answers in test processes.
+  const message = { model: "fixture", stream: true, messages: [{ role: "user", content: "hi" }] };
+  const requests: [method: string, path: string, body?: unknown][] = [
+    ["GET", "/fixture/slow-stream"],
+    ["GET", "/fixture/echo?a=1"],
+    ...["POST", "PUT", "PATCH", "DELETE"].map((method): [string, string, unknown] => [method, "/fixture/echo?a=1", { text: "x" }]),
+    ["POST", "/v1/chat/completions", message],
+    ["POST", "/v1/messages", { ...message, max_tokens: 8 }],
+    ["GET", "/v1/models"],
+  ];
+  const token = await cli("bootstrap-token");
+  const input = { token, initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
+  assert.equal((await new Client(origin).send("POST", "/api/bootstrap", input)).status, 200);
+  for (const mount of ["", "/ting"]) {
+    await cli("set-public-url", origin + mount);
+    const client = new Client(origin + mount);
+    await client.login();
+    const { secret } = (await client.send("POST", "/api/keys", { name: "sdk" })).json;
+    for (const [method, path, body] of requests) {
+      for (const headers of [{ authorization: `Bearer ${secret}` }, { "x-api-key": secret, "anthropic-version": "2023-06-01" }]) {
+        const response = await client.send(method, path, body, headers as Record<string, string>);
+        assert.equal(response.status, 404, `${method} ${mount}${path}`);
+        assert.equal(response.json.error.code, "not_found");
+      }
+    }
+  }
+});
+
+test("the TLS proxy listener serves admin access only with the proxy header", async () => {
+  const port = await freePort();
+  env.TING_TLS_PROXY_PORT = String(port);
+  await cli("set-public-url", "https://example.com/ting");
+  await start();
+  const ingress = `http://127.0.0.1:${port}/ting`;
+  const secure = new Client(ingress, "https://example.com", { "x-forwarded-proto": "https" });
+  const input = { token: await cli("bootstrap-token"), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
+  assert.equal((await secure.send("POST", "/api/bootstrap", input)).status, 200);
+  assert.equal((await secure.login()).status, 200);
+  assert.match((await secure.send("GET", "/keys")).text, /<h1/);
+  const plain = new Client(ingress, "https://example.com");
+  assert.equal((await plain.login()).json.error.code, "insecure_transport");
+  const page = (await plain.send("GET", "/login")).text;
+  assert.match(page, /Secure connection required/);
+  assert.doesNotMatch(page, /<input/);
+});
+
+/** Copies the server without a usable build; the real build stays untouched. */
+function installWithoutBuild(): string {
+  const app = join(dir.path, "app");
+  mkdirSync(app);
+  for (const name of ["server", "shared", "package.json", "next.config.ts"]) cpSync(join(root, name), join(app, name), { recursive: true });
+  symlinkSync(join(root, "node_modules"), join(app, "node_modules"));
+  return app;
+}
+
+for (const [name, damage] of [
+  ["missing", () => undefined],
+  ["damaged", (app: string) => {
+    mkdirSync(join(app, ".next"));
+    writeFileSync(join(app, ".next", "BUILD_ID"), readFileSync(join(root, ".next", "BUILD_ID")));
+  }],
+] as const) {
+  test(`/setup and CLI recovery work with a ${name} frontend build`, async () => {
+    const input = { token: await cli("bootstrap-token"), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
+    await cli("set-public-url", "https://typo.example/wrong");
+    const app = installWithoutBuild();
+    damage(app);
+    await start(app);
+    assert.match(output, /frontend could not start/);
+    const recovery = new Client(`${origin}/setup`);
+    assert.match((await recovery.send("GET", "")).text, /<form id="login"/);
+    assert.equal((await recovery.send("POST", "/api/bootstrap", input)).status, 200);
+    assert.equal((await recovery.login()).status, 200);
+    assert.equal((await recovery.send("PUT", "/api/public-url", { url: `${origin}/ting` })).status, 200);
+    const page = await new Client(`${origin}/ting`).send("GET", "/login");
+    assert.equal(page.status, 503);
+    assert.match(page.text, /\/setup/);
+    await cli("reset-public-url");
+    assert.equal((await new Client(origin).send("GET", "/login")).status, 503);
+  });
+}
+
+test("an upgrade request cannot bypass the boundary", async () => {
+  await start();
+  await fetch(`${origin}/login`);
+  const response = await new Promise<string>((resolve, reject) => {
+    void import("node:net").then(({ connect }) => {
+      const socket = connect(Number(new URL(origin).port), "127.0.0.1", () => {
+        socket.write("GET /_next/webpack-hmr HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+      });
+      socket.setTimeout(3_000, () => reject(new Error("no response")));
+      socket.once("data", (data) => {
+        socket.destroy();
+        resolve(String(data));
+      });
+      socket.once("error", reject);
+    });
+  });
+  assert.match(response, /^HTTP\/1\.1 404 /);
+});
+
+test("invalid commands and configuration exit with a clear error", async () => {
+  await assert.rejects(cli("nonsense"), /Usage/);
+  await assert.rejects(cli("set-public-url", "http://example.com"), /HTTPS/);
+  await assert.rejects(cli("restore", join(dir.path, "missing.db"), "--accept-credential-rollback"), /missing\.db|unable to open/);
+  env.TING_PORT = "99999";
+  await assert.rejects(cli("reset-public-url"), /TING_PORT/);
+});

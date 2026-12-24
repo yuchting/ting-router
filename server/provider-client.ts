@@ -3,7 +3,7 @@ import type { Readable } from "node:stream";
 import type { Dispatcher } from "undici";
 import type { CredentialGuard } from "./credential-guard.ts";
 import { toEgressError, type Egress } from "./egress.ts";
-import { GatewayError, invalidResponse, NO_RETRY, responseTooLarge, type FailureKind } from "./inference/errors.ts";
+import { GatewayError, invalidResponse, NO_RETRY, responseTooLarge, type FailureKind, type ProviderCategory } from "./inference/errors.ts";
 import { assertJsonLimits, isObject, parseJsonObject, type JsonObject } from "./inference/json.ts";
 import { closeBody } from "./inference/sse.ts";
 import { outboundHeaders } from "./outbound-headers.ts";
@@ -106,6 +106,33 @@ function failureKind(status: number | null, error: JsonObject): FailureKind {
   return labels.every((label) => label === undefined || label === null || label === "error") ? "transient" : "terminal";
 }
 
+const QUOTA_LABELS: ReadonlySet<unknown> = new Set(["insufficient_quota", "billing_error", "enforced_spend_limit_reached"]);
+const ACCESS_LABELS: ReadonlySet<unknown> = new Set(["authentication_error", "permission_error", "permission_denied", "insufficient_permissions", "invalid_api_key"]);
+
+/** What records say about a provider's error. The provider's own label can be any text, so it only selects one of these. */
+function categoryOf(status: number | null, error: JsonObject): ProviderCategory {
+  const labels = [error.type, error.code, isObject(error.details) ? error.details.error_code : null];
+  const has = (...names: string[]) => labels.some((label) => names.includes(label as string));
+  if (labels.some((label) => QUOTA_LABELS.has(label))) return "provider_quota_exhausted";
+  if (labels.some((label) => ACCESS_LABELS.has(label))) return "provider_auth_failed";
+  if (isRefusal(error)) return "provider_policy_refusal";
+  if (has("rate_limit_error", "rate_limit_exceeded", "slow_down")) return "provider_rate_limited";
+  if (has("overloaded_error", "overloaded")) return "provider_overloaded";
+  if (has("timeout_error", "timeout")) return "provider_timeout";
+  if (has("context_length_exceeded", "request_too_large")) return "provider_request_too_large";
+  if (has("not_found_error", "model_not_found")) return "provider_not_found";
+  switch (status) {
+    case 404: return "provider_not_found";
+    case 408: case 504: return "provider_timeout";
+    case 413: return "provider_request_too_large";
+    case 429: return "provider_rate_limited";
+    case 529: return "provider_overloaded";
+  }
+  if (has("invalid_request_error") || (status !== null && status >= 400 && status < 500)) return "provider_request_rejected";
+  if (status !== null || has("api_error", "server_error", "internal_error", "internal_server_error", "service_unavailable")) return "provider_server_error";
+  return "provider_error";
+}
+
 /**
  * An error object from a provider body or stream. Pass null when no HTTP
  * status describes it. Only a message, a code, a parameter name and the known
@@ -120,11 +147,15 @@ export function providerFailure(status: number | null, value: unknown, headers: 
   const message = typeof error.message === "string" && error.message !== "" ? error.message.replace(/\p{Cc}+/gu, " ") : "The provider reported an error without details.";
   const detail = isObject(error.details) ? label(error.details.error_code) : null;
   const param = typeof error.param === "string" && /^[\w.[\]-]{1,200}$/.test(error.param) ? error.param : null;
-  return new GatewayError(status ?? known ?? 502, code, message, { param, headers: isRefusal(error) ? { ...headers, ...NO_RETRY } : headers, details: detail === null ? null : { error_code: detail }, untrusted: true, kind: failureKind(status, error) });
+  return new GatewayError(status ?? known ?? 502, code, message, { param, headers: isRefusal(error) ? { ...headers, ...NO_RETRY } : headers, details: detail === null ? null : { error_code: detail }, untrusted: true, kind: failureKind(status, error), category: categoryOf(status, error) });
 }
 
-/** Describes a response that is not a success. Consumes the body. */
-export async function failureOf(response: ProviderResponse): Promise<GatewayError> {
+/**
+ * Describes a response that is not a success. Consumes the body. "observe" gets
+ * the same parsed body, if there is a valid one: a provider can bill, and
+ * report, a request that failed. It must not keep or change it.
+ */
+export async function failureOf(response: ProviderResponse, observe: (body: JsonObject) => void = () => undefined): Promise<GatewayError> {
   const { statusCode: status, body } = response;
   if (status >= 300 && status < 400) {
     await closeBody(body);
@@ -144,9 +175,10 @@ export async function failureOf(response: ProviderResponse): Promise<GatewayErro
   } catch {
     await closeBody(body);
   }
+  if (content) observe(content);
   const valid = status >= 400 && status <= 599 ? status : 502;
   const detail = content?.error ?? (typeof content?.message === "string" ? content : null);
-  if (detail === null) return new GatewayError(valid, "provider_error", `The provider answered with status ${status}.`, { headers: passedHeaders(response), untrusted: true, kind: failureKind(valid, {}) });
+  if (detail === null) return new GatewayError(valid, "provider_error", `The provider answered with status ${status}.`, { headers: passedHeaders(response), untrusted: true, kind: failureKind(valid, {}), category: categoryOf(valid, {}) });
   return providerFailure(valid, detail, passedHeaders(response));
 }
 
@@ -182,5 +214,6 @@ export function visibleError(error: GatewayError, guard: CredentialGuard): Gatew
     headers: safeHeaders(error.headers, guard),
     details: error.details && intact(error.details.error_code) ? error.details : null,
     kind: error.kind,
+    category: error.category,
   });
 }

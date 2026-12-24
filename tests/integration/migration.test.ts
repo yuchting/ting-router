@@ -11,9 +11,10 @@ import { SessionBindings } from "../../server/session-bindings.ts";
 import { ApiKeys } from "../../server/api-keys.ts";
 import { backupDatabase, restoreDatabase } from "../../server/backup.ts";
 import { openDatabase, RESTORED_TABLES } from "../../server/database.ts";
+import { Pricing } from "../../server/pricing.ts";
 import { PublicUrlSetting } from "../../server/public-url.ts";
 import { SecretStore } from "../../server/secret-store.ts";
-import { createPhase1Database, PHASE_1, SCHEMA_2, SCHEMA_3 } from "../support/phase1-database.ts";
+import { createPhase1Database, PHASE_1, SCHEMA_2, SCHEMA_3, SCHEMA_4 } from "../support/phase1-database.ts";
 import { tempDir } from "../support/temp.ts";
 
 const ACCEPT = { acceptCredentialRollback: true };
@@ -47,7 +48,7 @@ test("a phase 1 database is upgraded in place and keeps its data", async () => {
   await createPhase1Database(file);
   const db = openDatabase(file);
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 4);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 5);
     assert.equal(new AdminAuth(db).findSession([PHASE_1.session]), PHASE_1.session, "an in-place upgrade keeps sessions");
     await assertPhase1Data(db);
     addProvider(db);
@@ -310,5 +311,42 @@ test("damaged Combos, profiles and sessions are refused at startup, by backup an
     await assert.rejects(restoreDatabase(path, join(dir.path, "new.db"), ACCEPT), message);
     assert.ok(readFileSync(path).equals(bytes) && readFileSync(file).equals(before), sql.slice(0, 200));
     assert.deepEqual([existsSync(join(dir.path, "copy.db")), existsSync(join(dir.path, "new.db"))], [false, false]);
+  }
+});
+
+test("a phase 3 database gets prices and keeps everything; its backups restore, and prices follow the backup", async () => {
+  const phase3 = join(dir.path, "phase3.db");
+  await createPhase2Database(phase3);
+  const raw = new DatabaseSync(phase3);
+  raw.exec(SCHEMA_4);
+  raw.exec("PRAGMA user_version = 4");
+  raw.exec(`INSERT INTO combos VALUES ('${C}', 'best', 1, NULL, 1, 1); INSERT INTO combo_candidates SELECT '${C}', 0, id FROM provider_models WHERE alias = 'fast'; INSERT INTO session_bindings VALUES ('k1', '${C}', randomblob(32), 'ting', NULL, NULL, 1, 1)`);
+  raw.close();
+  copyFileSync(phase3, file);
+  const db = openDatabase(file);
+  try {
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 5);
+    assert.equal(new AdminAuth(db).findSession([PHASE_1.session]), PHASE_1.session);
+    await assertPhase1Data(db);
+    assert.deepEqual(["combos", "combo_candidates", "session_bindings", "provider_models", "price_templates"].map((table) => db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n), [1, 1, 1, 2, 0]);
+    const pricing = new Pricing(db);
+    const price = pricing.create({ providerId: "p1", model: "model-a", rates: { input: "1.25", output: "0" } });
+    const saved = join(dir.path, "saved.db");
+    await backupDatabase(file, saved);
+    pricing.update(price.id, { rates: { input: "2" }, basedOn: 1 });
+    await restoreDatabase(saved, file, ACCEPT);
+    assert.deepEqual(pricing.list(), [price]);
+    await restoreDatabase(phase3, file, ACCEPT);
+    assert.deepEqual([pricing.list(), db.prepare("SELECT count(*) n FROM session_bindings").get()?.n], [[], 1]);
+    for (const sql of ["UPDATE price_templates SET model = ' x'", "UPDATE price_templates SET id = 'x'", "DELETE FROM price_versions"]) {
+      const path = join(dir.path, `damaged-price-${sql.length}.db`);
+      copyFileSync(saved, path);
+      const damaged = new DatabaseSync(path, { enableForeignKeyConstraints: false });
+      damaged.exec(sql);
+      damaged.close();
+      await assert.rejects(restoreDatabase(path, file, ACCEPT), /content is invalid|foreign key/, sql);
+    }
+  } finally {
+    db.close();
   }
 });

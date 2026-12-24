@@ -4,8 +4,10 @@ import { routeCombos } from "./combo-api.ts";
 import type { Combos } from "./combos.ts";
 import type { Egress } from "./egress.ts";
 import { AppError } from "./errors.ts";
+import type { History } from "./history/history.ts";
 import { sendError, sendJson, type RequestContext } from "./http-boundary.ts";
 import type { Modifiers } from "./modifiers.ts";
+import type { Pricing } from "./pricing.ts";
 import { routeProviders } from "./provider-api.ts";
 import type { Providers } from "./providers.ts";
 import type { PublicUrlSetting } from "./public-url.ts";
@@ -15,6 +17,7 @@ import type { SecretStore } from "./secret-store.ts";
 import type { SessionBindings } from "./session-bindings.ts";
 import { clearedCookies, presentedSessions, sessionCookie } from "./session-cookie.ts";
 import type { Transport } from "./transport.ts";
+import { routeUsage } from "./usage-api.ts";
 import type { PublicUrlState } from "../shared/api-types.ts";
 
 export interface Services {
@@ -28,6 +31,8 @@ export interface Services {
   combos: Combos;
   modifiers: Modifiers;
   sessions: SessionBindings;
+  pricing: Pricing;
+  history: History;
 }
 
 const LIMITS = { perClient: 10, overall: 60, refillMs: 30_000, maxClients: 1_000 };
@@ -44,14 +49,25 @@ export function createAdminApi(services: Services) {
   const limiters = { app: new AttemptLimiter(LIMITS), recovery: new AttemptLimiter(LIMITS) };
 
   return async (context: RequestContext, transport: Transport): Promise<void> => {
+    const method = context.req.method ?? "";
+    /** Which part of the console is concerned. Paths of the API consist of fixed names and IDs. */
+    const area = /^\/api\/([a-z-]{1,32})(?:\/|$)/.exec(context.path)?.[1] ?? "unknown";
     try {
       await route(services, limiters[context.surface], context, transport);
+      if (area === "login") services.history.log("admin.signed_in");
+      else if (method !== "GET") services.history.log("admin.changed", { method, area });
     } catch (error) {
       if (!(error instanceof AppError)) throw error;
+      // Only what passed the attempt limit or a sign-in, so that nobody else can fill the log.
+      if (["invalid_credentials", "bootstrap_rejected"].includes(error.code) || (method !== "GET" && auditable(services, context, transport, error))) services.history.log("admin.refused", { method, area, code: error.code });
       if (error.status === 413) context.res.setHeader("Connection", "close");
       sendError(context.res, error.status, error.code, error.message);
     }
   };
+}
+
+function auditable({ auth }: Services, { req }: RequestContext, transport: Transport, error: AppError): boolean {
+  return transport.trusted && error.code !== "too_many_attempts" && auth.findSession(presentedSessions(req)) !== null;
 }
 
 async function route(services: Services, limiter: AttemptLimiter, context: RequestContext, transport: Transport): Promise<void> {
@@ -151,6 +167,7 @@ async function route(services: Services, limiter: AttemptLimiter, context: Reque
   const recheck = () => assertSession(auth, session);
   if (await routeProviders(services, context, recheck)) return;
   if (await routeCombos(services, context, recheck)) return;
+  if (await routeUsage(services, context, recheck)) return;
   throw notFound();
 }
 

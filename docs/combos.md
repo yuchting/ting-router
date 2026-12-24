@@ -171,15 +171,9 @@ These limits and those of Combos, profiles, revisions, and rules are also checke
 
 If a deleted session continues later, it is treated as new and gets the current revision. The time of the last use is recorded about once a day.
 
-## Records for later releases
+## What is recorded
 
-This release records no usage. The server has internal hooks for it, defined in `server/inference/telemetry.ts`:
-
-1. `ready` when the answer of an attempt has a valid beginning. It says nothing about the end.
-2. `attempt` exactly once for each model whose turn came, with its final outcome.
-3. `request` exactly once, after all attempts.
-
-They are linked by a trace ID, and attempts are numbered by their position in the Combo.
+Each request is recorded once, with one attempt for each model whose turn came. See [Usage, prices and logs](usage.md). A trace ID links them, and attempts are numbered by their position in the Combo. That an answer has begun, or has status 200, does not count as success.
 
 | Outcome | Attempt | Request |
 | --- | --- | --- |
@@ -190,3 +184,4 @@ They are linked by a trace ID, and attempts are numbered by their position in th
 | `canceled` | The client left or stopped reading, or the answer was canceled at the provider | The client left, or an answer that says it was canceled was delivered |
 | `interrupted` | - | The answer had begun and broke off, or the client stopped reading |
 | `skipped` | The model was not available | - |
+| `denied` | - | Refused before its content was read, for example without a valid key |

@@ -459,7 +459,7 @@ test("both record levels describe order and outcome without content, and a broke
   assert.deepEqual([direct!.route, direct!.attempts, direct!.session, direct!.modifier], [{ kind: "model", id: setup.modelId("b") }, 1, null, null]);
   assert.notEqual(combo!.traceId, direct!.traceId);
   assert.deepEqual(attempts.map(({ traceId, position, modelId, outcome, failure }) => [traceId === combo!.traceId, position, modelId, outcome, failure]), [
-    [true, 0, setup.modelId("a"), "failed", { kind: "transient", status: 503, code: "provider_error" }], [true, 1, setup.modelId("b"), "completed", null], [false, 0, setup.modelId("b"), "completed", null],
+    [true, 0, setup.modelId("a"), "failed", { kind: "transient", status: 503, code: "provider_server_error" }], [true, 1, setup.modelId("b"), "completed", null], [false, 0, setup.modelId("b"), "completed", null],
   ]);
   assert.doesNotMatch(JSON.stringify([attempts, requests]), /private|sk-synthetic|tr_/);
 });

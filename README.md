@@ -2,7 +2,7 @@
 
 A self-hosted AI router with an admin console whose public address can change at runtime.
 
-**Status: early release.** You can connect API providers and use their models through OpenAI- and Anthropic-compatible endpoints. A Combo tries several models in a fixed order under one name. Usage reports and logs are not built yet; the console marks those pages "Planned".
+**Status: early release.** You can connect API providers and use their models through OpenAI- and Anthropic-compatible endpoints. A Combo tries several models in a fixed order under one name. The console shows usage, costs at prices that you enter, and a log of events.
 
 ## Requirements
 
@@ -22,7 +22,8 @@ npm start
 | `TING_HOST` | `0.0.0.0` | Listen address. Use `::` for IPv6. |
 | `TING_PORT` | `9175` | Listen port |
 | `TING_TLS_PROXY_PORT` | not set | Extra listener on `127.0.0.1` for a TLS reverse proxy, for example `9176` |
-| `TING_DATA_DIR` | `./data` | Directory of the SQLite database `ting.db`. A relative path counts from the directory in which the command is started. |
+| `TING_DATA_DIR` | `./data` | Directory of the SQLite databases `ting.db` and `history.db`. A relative path counts from the directory in which the command is started. |
+| `TING_HISTORY_DIR` | the data directory | Directory of `history.db`. On a file system of its own, usage and logs [cannot use up the space](docs/usage.md#disk-space) of `ting.db`. |
 | `TING_KEY_FILE` | `provider.key` in the data directory | Key that encrypts provider credentials |
 | `TING_PRIVATE_UPSTREAMS` | not set | Exact origins of providers on plain HTTP or non-public addresses, for example `http://127.0.0.1:11434` |
 
@@ -67,7 +68,7 @@ The initial password is `123456`. It never signs anyone in: it is accepted once,
 
 To initialize over trusted TLS instead of a tunnel, first run `npm run admin -- set-public-url https://example.com/ting`, set `TING_TLS_PROXY_PORT`, configure the proxy, then open that address. The token, the initial password, and a new password are still required.
 
-Run CLI commands as the same user and with the same `TING_DATA_DIR` as the server.
+Run CLI commands as the same user and with the same `TING_DATA_DIR` and `TING_HISTORY_DIR` as the server.
 
 ## Public base URL and reverse proxy
 
@@ -130,6 +131,14 @@ OpenAI clients use `<public URL>/v1`; Anthropic clients use `<public URL>`. A cl
 
 [Providers and inference](docs/providers.md) describes the exact compatibility, the outgoing proxy, address restrictions, credential storage, and limits.
 
+## Usage, prices and logs
+
+The Usage page counts requests, attempts, and tokens. Costs need prices, which you enter on the System pricing page. Unknown counts and prices are shown as unknown, never as zero. The Console log page lists events without any content.
+
+**Detail logs are off by default.** When an admin turns them on in the settings, shortened texts of prompts and answers are stored for 7 days or a chosen period. Known forms of credentials are removed, but no filter recognizes everything that is private.
+
+[Usage, prices and logs](docs/usage.md) describes what is recorded, how costs are calculated, and the limits.
+
 ## API keys
 
 At most 1,000 active or disabled keys can exist; revoked keys do not count. When the limit is reached, revoke an old key before creating its replacement. The 200 most recently revoked keys stay listed; older entries are deleted. A deleted entry is refused exactly like a revoked one. Revoking a key also deletes the [sessions](docs/combos.md#stored-sessions) pinned for it.
@@ -143,13 +152,15 @@ npm run admin -- backup /path/to/ting-backup.db
 npm run admin -- restore /path/to/ting-backup.db --accept-credential-rollback
 ```
 
-Both work while the server runs. Backups contain settings, the password hash, key digests, Combos, context modifier profiles, and pinned client sessions, so store them privately. They omit admin sign-ins and bootstrap tokens. Provider credentials in them are encrypted, and **the key file is not included**: keep a separate copy of `provider.key`. See [Stored credentials](docs/providers.md#stored-credentials).
+Both work while the server runs. Backups contain settings, the password hash, key digests, Combos, context modifier profiles, pinned client sessions, and prices, so store them privately. They omit admin sign-ins and bootstrap tokens. Provider credentials in them are encrypted, and **the key file is not included**: keep a separate copy of `provider.key`. See [Stored credentials](docs/providers.md#stored-credentials).
+
+**Usage and logs are in a separate file, `history.db`.** The commands above neither save nor change it, so a restore loses no usage record. `backup-usage` and `restore-usage` do that for the usage records; see [Backup of usage records](docs/usage.md#backup-of-usage-records). Detail logs and the console log are in no backup.
 
 Backups from earlier releases can be restored. The database is upgraded at the first start, after which older releases refuse it; make a backup before you upgrade.
 
 **Restore rolls credentials back to the time of the backup.** API keys revoked or disabled since then work again, keys created since then stop working, and an older admin password returns. The flag confirms that you accept this. If you changed the password or revoked keys because they leaked, change the password and revoke those keys again immediately after the restore. To avoid any gap, stop the server, restore, and start it with `TING_HOST=127.0.0.1` and no TLS proxy port until that is done.
 
-**Restore also replaces the provider and proxy settings, Combos, and context modifier profiles.** A running server uses the restored settings for its next request. Client sessions that began after the backup are treated as new ones; those in the backup keep their context modifier revision.
+**Restore also replaces the provider and proxy settings, Combos, context modifier profiles, and prices.** Costs that are recorded already do not change. A running server uses the restored settings for its next request. Client sessions that began after the backup are treated as new ones; those in the backup keep their context modifier revision.
 
 - A backup from the foundation release contains neither providers nor a proxy. After such a restore no proxy is configured, so every provider you add is contacted **directly**, even if a proxy was in use before.
 - A newer backup brings back the proxy, or its absence, as it was then.
@@ -179,7 +190,7 @@ The server also checks its own database at startup and refuses one with a foreig
 - Sessions end after 12 hours, or 2 hours without use. A password change ends all others.
 - Inference API keys never grant admin access, and admin sessions never grant inference.
 - Provider credentials are encrypted at rest and never returned to the browser. A provider that repeats one of them in an error or, word for word, in an answer does not get it through to the client. This is a safety net with [exact limits](docs/providers.md#what-providers-send-back), not a filter for untrusted content.
-- Provider requests contain no client credentials, cookies, or addresses. Request and response bodies are not stored, and neither are the session IDs of clients, only their digests.
+- Provider requests contain no client credentials, cookies, or addresses. The session IDs of clients are not stored, only their digests. Request and response bodies are not stored unless detail logs are turned on, and then only [shortened and with known credentials removed](docs/usage.md#detail-logs).
 - Sign-in attempts are limited per network address and overall. Behind a proxy all visitors share one address, so an attacker can delay sign-in on the public address. `/setup` has separate limits.
 
 ## Development
@@ -188,7 +199,7 @@ The server also checks its own database at startup and refuses one with a foreig
 
 The browser tests use `TING_TEST_CHROME` if set, then the revision pinned by `playwright-core`, then `/usr/bin/google-chrome`. To install the pinned one without root access, run `npx playwright-core install chromium`. With `CI` set, the system Chrome is never used. `npm run test:tools` checks the browser and `openssl`.
 
-`server/` is the Node server that owns the mount path, authentication, and API. `app/` and `components/` are the Next.js console. `shared/mount.ts` is the only place that parses public URLs and prefixes. `server/egress.ts` is the only place that opens outgoing connections. `server/credential-guard.ts` keeps provider credentials out of errors and answers. `server/inference/` holds one file per protocol: same-protocol traffic is passed through, `core.ts` defines the small subset used to translate between protocols, and `combo.ts` decides whether another model is tried. `server/modifier-rules.ts` defines what a context modifier rule is.
+`server/` is the Node server that owns the mount path, authentication, and API. `app/` and `components/` are the Next.js console. `shared/mount.ts` is the only place that parses public URLs and prefixes. `server/egress.ts` is the only place that opens outgoing connections. `server/credential-guard.ts` keeps provider credentials out of errors and answers. `server/inference/` holds one file per protocol: same-protocol traffic is passed through, `core.ts` defines the small subset used to translate between protocols, and `combo.ts` decides whether another model is tried. `server/modifier-rules.ts` defines what a context modifier rule is. `server/inference/usage.ts` reads token counts from provider answers and `server/cost.ts` prices them. `server/history/` stores usage and logs in threads of its own; `redact.ts` there decides what a detail log may contain.
 
 Next.js is built with `assetPrefix: "."`, so assets load relative to the current page. This requires every console page to be exactly one path segment below the mount root; use query parameters for detail views, as `keys?status=revoked` does. Navigation uses full page loads instead of client-side transitions.
 

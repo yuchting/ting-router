@@ -27,7 +27,7 @@ export interface InferenceSetup {
 export const providerBase = (origin: string, format: Protocol) => `${origin}/api${format === "anthropic-messages" ? "" : "/v1"}`;
 
 /** A real server with one provider per format. The alias of each is "via-<format>", its model "real-model". */
-export async function startInference(options: Pick<StartOptions, "limits" | "peerAddress" | "hooks" | "rules" | "sessionLimits"> = {}): Promise<InferenceSetup> {
+export async function startInference(options: Pick<StartOptions, "limits" | "peerAddress" | "hooks" | "rules" | "sessionLimits" | "history"> = {}): Promise<InferenceSetup> {
   const upstream = await startUpstream();
   const ting = await startTing({ ...options, bootstrapped: false, privateUpstreams: new Set([upstream.origin]) });
   const keys = new ApiKeys(ting.db);

@@ -1,0 +1,166 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { PRICE_LIMITS, RATE_LABELS, RATE_NAMES, type PriceTemplate, type PriceVersion } from "../shared/pricing-types.ts";
+import type { Provider } from "../shared/provider-types.ts";
+import { Button, Card, DataTable, ErrorText, Field, Select } from "./ui.tsx";
+import { LINK, time } from "./usage-format.ts";
+import { formValue, request, useAction } from "./use-request.ts";
+
+const rate = (value: string | null) => (value === null ? "unknown" : `$${value}`);
+
+export function PricingPanel({ selected, provider, model }: { selected: string | null; provider: string; model: string }) {
+  return selected === null ? <PriceList provider={provider} model={model} /> : <PriceEditor id={selected} />;
+}
+
+function PriceList({ provider, model }: { provider: string; model: string }) {
+  const { busy, error, run } = useAction();
+  const [providers, setProviders] = useState<Provider[]>([]);
+  const [prices, setPrices] = useState<PriceTemplate[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  useEffect(() => {
+    const search = new URLSearchParams({ ...(provider ? { provider } : {}), ...(model ? { model } : {}) }).toString();
+    Promise.all([request<{ providers: Provider[] }>("GET", "providers"), request<{ prices: PriceTemplate[] }>("GET", `pricing?${search}`)]).then(
+      ([known, found]) => {
+        setProviders(known.providers);
+        setPrices(found.prices);
+      },
+      (cause: Error) => setLoadError(cause.message),
+    );
+  }, []);
+  const [chosen, setChosen] = useState("");
+  const options = providers.map(({ id, name }) => <option key={id} value={id}>{name}</option>);
+  return (
+    <>
+      <ErrorText>{loadError}</ErrorText>
+      <Card title="How prices are used">
+        <ul className="list-disc space-y-1 pl-5">
+          <li>A price belongs to a provider and to the model name that this provider bills. Names of Combos and public names have no price.</li>
+          <li>The model name in the provider&apos;s answer is looked up first, then the configured one. Both must match exactly. There is no other fallback.</li>
+          <li>All rates are US dollars per million tokens. A rate that is left empty is unknown, and so is the cost of tokens that need it. Enter 0 for tokens that are free.</li>
+          <li>Each change is a new version. A request keeps the version that was in force when its attempt ended, so earlier costs never change.</li>
+          <li>One rate per kind of token. Tiers by context size, region, service level or batch, and prices of tools are not supported yet.</li>
+        </ul>
+      </Card>
+      <Card title="Add a price">
+        <form
+          method="post"
+          className="space-y-4"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            const input = { providerId: formValue(form, "providerId"), model: formValue(form, "model").trim(), ...readRates(form) };
+            void run(async () => {
+              const { price } = await request<{ price: PriceTemplate }>("POST", "pricing", input);
+              window.location.assign(`./pricing?id=${price.id}`);
+            });
+          }}
+        >
+          <Select label="Provider" name="providerId" required value={chosen} onChange={(event) => setChosen(event.target.value)}>
+            <option value="">Choose a provider</option>
+            {options}
+          </Select>
+          <Field label="Model name at the provider" name="model" list="models" maxLength={256} autoComplete="off" required />
+          <datalist id="models">{providers.find(({ id }) => id === chosen)?.models.map(({ upstreamModel }) => <option key={upstreamModel} value={upstreamModel} />)}</datalist>
+          <RateFields version={null} />
+          <ErrorText>{error}</ErrorText>
+          <Button type="submit" disabled={busy}>Add price</Button>
+        </form>
+      </Card>
+      <Card title="Prices">
+        <form method="get" action="./pricing" className="mb-4 flex items-end gap-4">
+          <Select key={providers.length} label="Show provider" name="provider" defaultValue={provider}><option value="">All</option>{options}</Select>
+          <Field label="Model name contains" name="model" defaultValue={model} maxLength={256} autoComplete="off" />
+          <Button type="submit" quiet>Filter</Button>
+        </form>
+        {prices?.length === 0 && <p>{provider || model ? "No price matches." : "No prices yet. Costs are shown as unknown until you add some."}</p>}
+        {prices !== null && prices.length > 0 && (
+          <DataTable headings={["Provider", "Model", "Version", ...RATE_NAMES.map((name) => RATE_LABELS[name])]}>
+            {prices.map((price) => (
+              <tr key={price.id} className="border-b border-slate-200">
+                <td className="py-2 pr-4">{price.provider}</td>
+                <td className="py-2 pr-4"><a className={LINK} href={`./pricing?id=${price.id}`}>{price.model}</a></td>
+                <td className="py-2 pr-4">{price.current.version}</td>
+                {RATE_NAMES.map((name) => <td key={name} className="py-2 pr-4">{rate(price.current.rates[name])}</td>)}
+              </tr>
+            ))}
+          </DataTable>
+        )}
+        {prices?.length === PRICE_LIMITS.templates && <p>The limit of {PRICE_LIMITS.templates} prices is reached.</p>}
+      </Card>
+    </>
+  );
+}
+
+function PriceEditor({ id }: { id: string }) {
+  const { busy, error, run } = useAction();
+  const [data, setData] = useState<{ price: PriceTemplate; versions: PriceVersion[] } | null>(null);
+  const load = async () => setData(await request("GET", `pricing/${encodeURIComponent(id)}`));
+  useEffect(() => {
+    void run(load);
+  }, []);
+  return (
+    <>
+      <p className="mb-4"><a className="text-teal-800 underline" href="./pricing">All prices</a></p>
+      <ErrorText>{error}</ErrorText>
+      {data && (
+        <>
+          <h2 className="mb-4 text-xl font-semibold break-all">{`${data.price.model} (${data.price.provider})`}</h2>
+          <Card title="Rates">
+            <form
+              // Remounted for a new version, so that the fields show what is stored.
+              key={data.price.current.version}
+              method="post"
+              className="space-y-4"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const input = { ...readRates(event.currentTarget), basedOn: data.price.current.version };
+                void run(async () => {
+                  await request("PUT", `pricing/${data.price.id}`, input);
+                  await load();
+                });
+              }}
+            >
+              <RateFields version={data.price.current} />
+              <p>Saving creates a new version for attempts that end from now on. Costs that are recorded already stay as they are.</p>
+              <Button type="submit" disabled={busy}>Save as a new version</Button>
+            </form>
+          </Card>
+          <Card title="Versions">
+            <div data-testid="versions">
+              <DataTable headings={["Version", "In force from", ...RATE_NAMES.map((name) => RATE_LABELS[name]), "Unreported cache use"]}>
+                {data.versions.map((version) => (
+                  <tr key={version.id} className="border-b border-slate-200">
+                    <td className="py-2 pr-4">{version.version}</td>
+                    <td className="py-2 pr-4">{time(version.createdAt)}</td>
+                    {RATE_NAMES.map((name) => <td key={name} className="py-2 pr-4">{rate(version.rates[name])}</td>)}
+                    <td className="py-2 pr-4">{version.assumeUncached ? "counts as none" : "unknown"}</td>
+                  </tr>
+                ))}
+              </DataTable>
+            </div>
+          </Card>
+        </>
+      )}
+    </>
+  );
+}
+
+function RateFields({ version }: { version: PriceVersion | null }) {
+  return (
+    <fieldset>
+      <legend className="mb-2 font-medium">US dollars per million tokens. Leave a field empty if you do not know the rate.</legend>
+      <div className="grid grid-cols-2 gap-4">
+        {RATE_NAMES.map((name) => <Field key={name} label={RATE_LABELS[name]} name={name} defaultValue={version?.rates[name] ?? ""} inputMode="decimal" placeholder="unknown" autoComplete="off" />)}
+      </div>
+      <label className="mt-4 flex items-start gap-2">
+        <input type="checkbox" name="assumeUncached" defaultChecked={version?.assumeUncached ?? false} className="mt-1" />
+        <span>If this provider does not report cache use, count all input as not cached. Such costs are marked. Otherwise the cost of this input is unknown.</span>
+      </label>
+    </fieldset>
+  );
+}
+
+function readRates(form: HTMLFormElement) {
+  return { rates: Object.fromEntries(RATE_NAMES.map((name) => [name, formValue(form, name).trim() || null])), assumeUncached: formValue(form, "assumeUncached") === "on" };
+}

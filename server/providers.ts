@@ -5,7 +5,7 @@ import { AppError } from "./errors.ts";
 import { describeHeaders, parseManagedHeaders, type HeaderOwner, type ManagedHeaderValue } from "./outbound-headers.ts";
 import type { SecretStore } from "./secret-store.ts";
 import { assertReachable, parseUpstreamUrl, type UpstreamUrl } from "./upstream-url.ts";
-import { isModelAlias, PROVIDER_FORMATS, PROVIDER_LIMITS, type ModelMapping, type Protocol, type Provider } from "../shared/provider-types.ts";
+import { isModelAlias, isUpstreamModel, PROVIDER_FORMATS, PROVIDER_LIMITS, type ModelMapping, type Protocol, type Provider } from "../shared/provider-types.ts";
 
 /** A provider with decrypted credentials. Never serialize it or put it in a log. */
 export interface ProviderTarget extends HeaderOwner {
@@ -267,10 +267,6 @@ function parseModels(input: unknown): Map<string, string | null> {
     wanted.set(model, known ?? alias);
   }
   return wanted;
-}
-
-export function isUpstreamModel(value: string): boolean {
-  return value.length >= 1 && value.length <= 256 && value === value.trim() && !/\p{Cc}/u.test(value);
 }
 
 function slug(text: string, fallback: string): string {

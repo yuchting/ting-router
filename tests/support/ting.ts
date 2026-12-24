@@ -1,9 +1,10 @@
 import http from "node:http";
-import { createServer, type AddressInfo } from "node:net";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { AdminAuth, INITIAL_PASSWORD } from "../../server/admin-auth.ts";
 import { openDatabase } from "../../server/database.ts";
+import type { History, HistoryConfig } from "../../server/history/history.ts";
 import type { RequestContext } from "../../server/http-boundary.ts";
 import type { InferenceLimits } from "../../server/inference/gateway.ts";
 import type { InferenceHooks } from "../../server/inference/telemetry.ts";
@@ -15,12 +16,19 @@ import { tempDir } from "./temp.ts";
 
 export const PASSWORD = "synthetic-password-1";
 
+/**
+ * A free port below the range from which the system takes ports for outgoing
+ * connections. One of those could be in use again before the server listens.
+ */
 export async function freePort(): Promise<number> {
-  const probe = createServer();
-  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
-  const { port } = probe.address() as AddressInfo;
-  await new Promise((resolve) => probe.close(resolve));
-  return port;
+  for (;;) {
+    const port = 12_000 + Math.floor(Math.random() * 20_000);
+    const probe = createServer();
+    const isFree = await new Promise<boolean>((resolve) => probe.once("error", () => resolve(false)).listen(port, "127.0.0.1", () => resolve(true)));
+    if (!isFree) continue;
+    await new Promise((resolve) => probe.close(resolve));
+    return port;
+  }
 }
 
 export interface TestInstance {
@@ -33,6 +41,7 @@ export interface TestInstance {
   db: DatabaseSync;
   auth: AdminAuth;
   publicUrl: PublicUrlSetting;
+  history: History;
   stop(): Promise<void>;
 }
 
@@ -46,6 +55,7 @@ export interface StartOptions {
   hooks?: InferenceHooks;
   rules?: readonly ModifierRule[];
   sessionLimits?: { perKey: number; total: number };
+  history?: HistoryConfig;
   /** Pretends every connection comes from this address, without an external listener. */
   peerAddress?: string;
 }
@@ -63,8 +73,8 @@ export async function startTing(options: StartOptions = {}): Promise<TestInstanc
     asset: async (_req, res) => void res.end("asset"),
   };
   const servers = createTingServer({
-    config: { host: "127.0.0.1", port, tlsProxyPort: null, dataDir: dir.path, keyFile: join(dir.path, "provider.key"), privateUpstreams: options.privateUpstreams ?? new Set() }, db, renderer, extraRoutes: options.extraRoutes, inferenceLimits: options.limits,
-    inferenceHooks: options.hooks, modifierRules: options.rules, sessionLimits: options.sessionLimits,
+    config: { host: "127.0.0.1", port, tlsProxyPort: null, dataDir: dir.path, historyDir: dir.path, keyFile: join(dir.path, "provider.key"), privateUpstreams: options.privateUpstreams ?? new Set() }, db, renderer, extraRoutes: options.extraRoutes, inferenceLimits: options.limits,
+    inferenceHooks: options.hooks, modifierRules: options.rules, sessionLimits: options.sessionLimits, historyConfig: options.history,
   });
   if (options.peerAddress) {
     for (const server of [servers.direct, servers.tlsProxy]) {
@@ -81,9 +91,10 @@ export async function startTing(options: StartOptions = {}): Promise<TestInstanc
     db,
     auth,
     publicUrl: new PublicUrlSetting(db),
+    history: servers.history,
     stop: async () => {
       await Promise.all([direct.close(), tlsProxy.close()]);
-      await servers.closeEgress();
+      await servers.close();
       db.close();
       dir.remove();
     },

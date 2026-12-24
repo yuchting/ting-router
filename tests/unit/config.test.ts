@@ -11,8 +11,9 @@ test("defaults come from the real configuration loader", () => {
 
 test("host and port are configurable, including the IPv6 wildcard", () => {
   assert.deepEqual(loadConfig({ TING_HOST: "::", TING_PORT: "8080", TING_DATA_DIR: "/srv/ting" }), {
-    host: "::", port: 8080, tlsProxyPort: null, dataDir: "/srv/ting", keyFile: "/srv/ting/provider.key", privateUpstreams: new Set(),
+    host: "::", port: 8080, tlsProxyPort: null, dataDir: "/srv/ting", historyDir: "/srv/ting", keyFile: "/srv/ting/provider.key", privateUpstreams: new Set(),
   });
+  assert.equal(loadConfig({ TING_DATA_DIR: "/srv/ting", TING_HISTORY_DIR: "/mnt/history" }).historyDir, "/mnt/history");
   assert.equal(loadConfig({ TING_HOST: "localhost" }).host, "localhost");
 });
 

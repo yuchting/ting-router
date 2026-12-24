@@ -2,8 +2,8 @@ import type { Services } from "./admin-api.ts";
 import { AppError } from "./errors.ts";
 import { sendJson, type RequestContext } from "./http-boundary.ts";
 import { discoverModels, testModel } from "./provider-probe.ts";
-import { isUpstreamModel } from "./providers.ts";
 import { readJsonObject, requireString } from "./request-guards.ts";
+import { isUpstreamModel } from "../shared/provider-types.ts";
 
 const PROVIDER_BYTES = 256 * 1024;
 const MODELS_BYTES = 2 * 1024 * 1024;

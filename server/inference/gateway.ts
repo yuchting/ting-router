@@ -13,7 +13,7 @@ import type { Providers, ResolvedModel } from "../providers.ts";
 import type { SessionBindings } from "../session-bindings.ts";
 import type { Transport } from "../transport.ts";
 import type { ApiKey } from "../../shared/api-types.ts";
-import type { Protocol } from "../../shared/provider-types.ts";
+import { isUpstreamModel, type Protocol } from "../../shared/provider-types.ts";
 import { anthropicMessages } from "./anthropic-messages.ts";
 import { BODY_COST, JsonWork, StreamState, WorkBudget, type Reservation, type StreamLimits } from "./budget.ts";
 import { accountReference } from "./account-state.ts";
@@ -25,7 +25,8 @@ import { isObject, JSON_LIMITS, type JsonObject } from "./json.ts";
 import { openaiChat } from "./openai-chat.ts";
 import { openaiResponses } from "./openai-responses.ts";
 import { closeBody, isComment, readMessages, release } from "./sse.ts";
-import { notify, type AttemptRecord, type Failure, type InferenceHooks, type RequestRecord } from "./telemetry.ts";
+import { notify, type AttemptRecord, type DetailCapture, type Failure, type InferenceHooks, type RequestRecord } from "./telemetry.ts";
+import { UsageMeter } from "./usage.ts";
 
 export const DIALECTS: Record<Protocol, Dialect> = { "openai-chat": openaiChat, "openai-responses": openaiResponses, "anthropic-messages": anthropicMessages };
 
@@ -103,6 +104,52 @@ export interface ClientRequest {
 }
 
 /**
+ * What is learned about one attempt while it runs. It only looks at values
+ * that were parsed anyway, changes none of them, and cannot fail a request.
+ */
+export class Observation {
+  /** Whether a request to the provider was begun. */
+  contacted = false;
+  usage: UsageMeter | null = null;
+  private firstModel: string | null = null;
+  /** The name next to the final counts. Earlier events of a stream can still carry the name that was asked for. */
+  private billedModel: string | null = null;
+  private readonly position: number;
+  readonly capture: DetailCapture | null;
+
+  constructor(position = 0, capture: DetailCapture | null = null) {
+    this.position = position;
+    this.capture = capture;
+  }
+
+  get reportedModel(): string | null {
+    return this.billedModel ?? this.firstModel;
+  }
+
+  begin(provider: Dialect, request: ClientRequest, upstreamModel: string): void {
+    this.contacted = true;
+    this.usage = new UsageMeter(provider.protocol);
+    notify(() => this.capture?.attempt(this.position, { format: provider.protocol, endpoint: provider.endpoint, translated: provider !== request.dialect, upstreamModel }));
+  }
+
+  /**
+   * Call it before the content is judged or changed: a provider can bill, and
+   * report, an answer that then turns out to be unusable.
+   */
+  see(kind: "body" | "event", value: JsonObject | null, guard: CredentialGuard): void {
+    if (!value) return;
+    notify(() => {
+      const isFinal = this.usage?.[kind](value) ?? false;
+      if (!isFinal && this.firstModel !== null) return;
+      const isName = (name: unknown): name is string => typeof name === "string" && isUpstreamModel(name) && !guard.reveals(name);
+      const model = [value, value.response, value.message].map((holder) => (isObject(holder) ? holder.model : null)).find(isName) ?? null;
+      this.firstModel ??= model;
+      if (isFinal && model !== null) this.billedModel = model;
+    });
+  }
+}
+
+/**
  * An answer whose beginning is known to be valid. Nothing was sent to the
  * client yet. Whoever holds it must call close(), whether or not it was
  * delivered: only then are the provider connection and the memory given back.
@@ -119,7 +166,8 @@ export interface AnswerEnd {
 /** An answer on its way to the client, and the one report of how its attempt ended. */
 interface Running {
   answer: Answer;
-  report(end: AnswerEnd): void;
+  /** The error is the one that broke the answer off, if there was one. */
+  report(end: AnswerEnd, error?: GatewayError): void;
 }
 
 /**
@@ -136,21 +184,33 @@ export function createInference({ keys, providers, egress, combos, sessions }: I
    * otherwise by whoever delivers the answer. Its errors say whether another
    * provider may be asked.
    */
-  const run = async (record: RequestRecord, candidate: Pick<AttemptRecord, "position" | "modelId" | "providerId">, model: () => ResolvedModel, request: ClientRequest, client: AbortSignal): Promise<Running> => {
+  const run = async (record: RequestRecord, candidate: Pick<AttemptRecord, "position" | "modelId" | "providerId">, model: () => ResolvedModel, request: ClientRequest, client: AbortSignal, capture: DetailCapture | null): Promise<Running> => {
     const started = performance.now();
+    const startedAt = Date.now();
+    const observed = new Observation(candidate.position, capture);
+    let resolved: ResolvedModel | null = null;
     const attempted = { traceId: record.traceId, ...candidate };
     record.attempts += 1;
     let readyMs: number | null = null;
-    const report = ({ ending, failure }: AnswerEnd) => notify(() => hooks.attempt?.({ ...attempted, outcome: ending, readyMs, failure, durationMs: performance.now() - started }));
+    const report = ({ ending, failure }: AnswerEnd, error?: GatewayError) => {
+      if (error) notify(() => capture?.failed(candidate.position, error.message));
+      notify(() =>
+        hooks.attempt?.({
+          ...attempted, startedAt, outcome: ending, contacted: observed.contacted, format: resolved?.target.format ?? null, upstreamModel: resolved?.upstreamModel ?? null, reportedModel: observed.reportedModel,
+          usage: observed.usage?.result() ?? null, readyMs, failure, durationMs: performance.now() - started,
+        }),
+      );
+    };
     try {
-      const answer = await attempt(egress, model(), request, limits, work);
+      resolved = model();
+      const answer = await attempt(egress, resolved, request, limits, work, observed);
       const beginning = (readyMs = performance.now() - started);
       notify(() => hooks.ready?.({ ...attempted, readyMs: beginning }));
       return { answer, report };
     } catch (error) {
       const failure = toGatewayError(error);
       if (client.aborted) report({ ending: "canceled", failure: null });
-      else report({ ending: failure.code === "provider_canceled" ? "canceled" : "failed", failure: describe(failure) });
+      else report({ ending: failure.category === "provider_canceled" ? "canceled" : "failed", failure: describe(failure) }, failure);
       throw failure;
     }
   };
@@ -160,7 +220,7 @@ export function createInference({ keys, providers, egress, combos, sessions }: I
    * changed body are determined once, before the first attempt. The memory of
    * a changed body belongs to the caller's reservation.
    */
-  const openCombo = async (route: ComboRoute, key: ApiKey, req: IncomingMessage, original: ClientRequest, text: string, memory: Reservation, record: RequestRecord): Promise<Running> => {
+  const openCombo = async (route: ComboRoute, key: ApiKey, req: IncomingMessage, original: ClientRequest, text: string, memory: Reservation, record: RequestRecord, capture: DetailCapture | null): Promise<Running> => {
     const { dialect, model, signal } = original;
     assertPortable(dialect, original.body);
     const session = findSession(req.rawHeaders, dialect.protocol, original.body);
@@ -169,13 +229,20 @@ export function createInference({ keys, providers, egress, combos, sessions }: I
     const { body, audit } = runRules(pinned, rules, { protocol: dialect.protocol, body: original.body }, text, memory, limits);
     record.modifier = { ...binding, rules: audit };
     // A rule must not add what a client may not send either.
-    if (body !== original.body) assertPortable(dialect, body);
+    if (body !== original.body) {
+      notify(() => capture?.modified(body));
+      assertPortable(dialect, body);
+    }
 
     const request: ClientRequest = { ...original, body, combo: { core: memoize(() => dialect.decodeRequest(body)) } };
     return tryInOrder(route, model, limits, signal, {
-      attempt: ({ modelId, providerId, open: openModel }, position, limited) => run(record, { position, modelId, providerId }, openModel, { ...request, signal: limited }, signal),
+      attempt: ({ modelId, providerId, open: openModel }, position, limited) => run(record, { position, modelId, providerId }, openModel, { ...request, signal: limited }, signal, capture),
       skipped: ({ modelId, providerId }, position, error) =>
-        notify(() => hooks.attempt?.({ traceId: record.traceId, position, modelId, providerId, outcome: "skipped", readyMs: null, failure: describe(error), durationMs: 0 })),
+        notify(() =>
+          hooks.attempt?.({
+            traceId: record.traceId, position, modelId, providerId, startedAt: Date.now(), outcome: "skipped", contacted: false, format: null, upstreamModel: null, reportedModel: null, usage: null, readyMs: null, failure: describe(error), durationMs: 0,
+          }),
+        ),
       withdrawn: ({ modelId }) => combos.withdrawn(key.id, route.id, modelId),
     });
   };
@@ -197,6 +264,11 @@ export function createInference({ keys, providers, egress, combos, sessions }: I
       record.keyId = key.id;
       const body = parsed.parse(text);
       if (!body) throw new GatewayError(400, "invalid_json", "The request body is not a valid JSON object.");
+      let capture: DetailCapture | null = null;
+      notify(() => {
+        capture = hooks.capture?.(record.traceId, req.headers, body) ?? null;
+        capture?.original(body, Buffer.byteLength(text));
+      });
       const { model, stream = null } = body;
       if (typeof model !== "string") throw invalidParameter("model", "must be a string");
       if (stream !== null && typeof stream !== "boolean") throw invalidParameter("stream", "must be a boolean");
@@ -207,12 +279,14 @@ export function createInference({ keys, providers, egress, combos, sessions }: I
       if (resolved) {
         const { modelId, target } = resolved;
         record.route = { kind: "model", id: modelId };
-        return await run(record, { position: 0, modelId, providerId: target.id }, () => resolved, request, signal);
+        record.alias = model;
+        return await run(record, { position: 0, modelId, providerId: target.id }, () => resolved, request, signal, capture);
       }
       const combo = combos.resolve(model);
       if (!combo) throw unknownModel(model);
       record.route = { kind: "combo", id: combo.id };
-      return await openCombo(combo, key, req, request, text, modified, record);
+      record.alias = model;
+      return await openCombo(combo, key, req, request, text, modified, record, capture);
     } finally {
       modified.release();
       parsed.release();
@@ -227,9 +301,11 @@ export function createInference({ keys, providers, egress, combos, sessions }: I
       if (!res.writableFinished) canceled.abort();
     });
     let counted = false;
+    // The model list uses no model, and other paths and methods are no requests for one.
+    const isInference = path in ROUTES && req.method === "POST";
     const started = performance.now();
     const record: RequestRecord = {
-      traceId: randomUUID(), protocol: dialect.protocol, stream: false, keyId: null, route: null, session: null, modifier: null, attempts: 0, outcome: "failed", status: null, durationMs: 0,
+      traceId: randomUUID(), startedAt: Date.now(), protocol: dialect.protocol, stream: false, keyId: null, route: null, alias: null, session: null, modifier: null, attempts: 0, outcome: "failed", status: null, code: null, durationMs: 0,
     };
     try {
       // First of all, so that a key is never evaluated on a plaintext connection.
@@ -237,7 +313,7 @@ export function createInference({ keys, providers, egress, combos, sessions }: I
         throw new GatewayError(403, "insecure_transport", "API keys are accepted only over the HTTPS public URL or from this machine. A key sent over plain HTTP should be replaced.", { headers: NO_RETRY });
       }
       assertRoute(path, req, res);
-      authenticate(keys, req);
+      record.keyId = authenticate(keys, req).id;
       if (path === "/v1/models") return sendModels(res, providers, req, search);
       const beta = assertProtocolOptions(dialect, req, search);
 
@@ -254,19 +330,22 @@ export function createInference({ keys, providers, egress, combos, sessions }: I
         throw error;
       }
       const end: AnswerEnd = broken ? { ending: "failed", failure: describe(broken) } : answer.end();
-      report(end);
+      report(end, broken ?? undefined);
       record.outcome = broken ? "interrupted" : end.ending;
+      record.code = end.failure?.code ?? null;
     } catch (error) {
       if (canceled.signal.aborted || res.headersSent) {
         record.outcome = canceled.signal.aborted ? "canceled" : "interrupted";
         return void res.destroy();
       }
       const failure = toGatewayError(error);
+      if (!counted) record.outcome = "denied";
       record.status = failure.status;
+      record.code = failure.category;
       sendFailure(res, dialect, failure);
     } finally {
-      if (counted) {
-        active -= 1;
+      if (counted) active -= 1;
+      if (isInference) {
         record.durationMs = performance.now() - started;
         notify(() => hooks.request?.(record));
       }
@@ -280,7 +359,7 @@ export function createInference({ keys, providers, egress, combos, sessions }: I
  * provider at this point without repeating output. When it throws, the call is
  * already closed. Its errors are safe to show.
  */
-export async function attempt(egress: Egress, { target, upstreamModel }: ResolvedModel, request: ClientRequest, limits: InferenceLimits, work: WorkBudget): Promise<Answer> {
+export async function attempt(egress: Egress, { target, upstreamModel }: ResolvedModel, request: ClientRequest, limits: InferenceLimits, work: WorkBudget, observed = new Observation()): Promise<Answer> {
   const guard = new CredentialGuard(target);
   const state = new StreamState(limits, work);
   const memory = work.reservation();
@@ -297,6 +376,7 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
     const native = provider === request.dialect;
     const body = JSON.stringify(encodeBody(provider, request, upstreamModel, parsedArguments));
     parsedArguments.release();
+    observed.begin(provider, request, upstreamModel);
     response = await callProvider(egress, target, {
       endpoint: provider.endpoint,
       ...(request.beta ? { search: "?beta=true" } : {}),
@@ -307,13 +387,13 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
       headersTimeoutMs: limits.headersTimeoutMs,
       idleTimeoutMs: limits.idleTimeoutMs,
     });
-    if (response.statusCode !== 200) throw await failureOf(response);
+    if (response.statusCode !== 200) throw await failureOf(response, (body) => observed.see("body", body, guard));
     const headers = answerHeaders(response, guard);
     if (!stream) {
-      const { content, end } = await readAnswer(response, provider, request, guard, limits, memory, state.json);
+      const { content, end } = await readAnswer(response, provider, request, guard, limits, memory, state.json, observed);
       return { kind: "json", headers, content, end: () => end, close: async () => giveBack() };
     }
-    const processor = native ? nativeStream(provider, request.model, guard, state) : translatedStream(provider, request, guard, state);
+    const processor = native ? nativeStream(provider, request.model, guard, state, observed) : translatedStream(provider, request, guard, state, observed);
     const rest = relay(response, processor, guard, state);
     // Waiting for the first message turns an early failure into a proper error response.
     const first = await rest.next();
@@ -365,8 +445,9 @@ function assertPortable(dialect: Dialect, body: JsonObject): void {
   dialect.checkInput(body);
 }
 
-function describe({ kind, status, code }: GatewayError): Failure {
-  return { kind, status, code };
+/** For records only. Clients get the error itself. */
+function describe({ kind, status, category }: GatewayError): Failure {
+  return { kind, status, code: category };
 }
 
 function encodeBody(provider: Dialect, { dialect, body, headers, beta, combo }: ClientRequest, upstreamModel: string, json: JsonWork): JsonObject {
@@ -385,13 +466,14 @@ function encodeBody(provider: Dialect, { dialect, body, headers, beta, combo }: 
   }
 }
 
-async function readAnswer(response: ProviderResponse, provider: Dialect, { dialect, model, body: clientBody, combo }: ClientRequest, guard: CredentialGuard, limits: InferenceLimits, memory: Reservation, json: JsonWork): Promise<{ content: Buffer; end: AnswerEnd }> {
+async function readAnswer(response: ProviderResponse, provider: Dialect, { dialect, model, body: clientBody, combo }: ClientRequest, guard: CredentialGuard, limits: InferenceLimits, memory: Reservation, json: JsonWork, observed: Observation): Promise<{ content: Buffer; end: AnswerEnd }> {
   assertPlainEncoding(response);
   const text = await readBounded(response.body, limits.maxResponseBytes, (size) => {
     if (!memory.hold(size * BODY_COST)) throw busy({ billed: true });
   });
   const body = json.parse(text);
   if (!body) throw invalidResponse();
+  observed.see("body", body, guard);
   if (!provider.isResult(body)) {
     if (body.error !== undefined && body.error !== null) throw providerFailure(null, body.error);
     throw invalidResponse();
@@ -412,6 +494,7 @@ async function readAnswer(response: ProviderResponse, provider: Dialect, { diale
   let answer = body;
   if (native) renameModel(body, model);
   else answer = dialect.encodeResult(provider.decodeResult(body, json), model, clientBody, json);
+  notify(() => observed.capture?.answer(answer));
   const content = Buffer.from(JSON.stringify(answer));
   // Only the finished bytes outlive this function.
   json.release();
@@ -441,12 +524,13 @@ interface StreamProcessor {
   outcome(): AnswerEnd;
 }
 
-function nativeStream(dialect: Dialect, model: string, guard: CredentialGuard, state: StreamState): StreamProcessor {
+function nativeStream(dialect: Dialect, model: string, guard: CredentialGuard, state: StreamState, observed: Observation): StreamProcessor {
   const monitor = dialect.createMonitor(state);
   let failure: Failure | null = null;
   return {
     step(message) {
       const value = state.json.parse(message.data);
+      observed.see("event", value, guard);
       const phase = monitor.step(message, value);
       if (phase === "done" && monitor.ending() === "failed") failure = describe(visibleError(providerFailure(null, errorIn(value?.response)), guard));
       const renamed = value !== null && renameModel(value, model);
@@ -460,7 +544,7 @@ function nativeStream(dialect: Dialect, model: string, guard: CredentialGuard, s
   };
 }
 
-function translatedStream(provider: Dialect, { dialect, model, body }: ClientRequest, guard: CredentialGuard, state: StreamState): StreamProcessor {
+function translatedStream(provider: Dialect, { dialect, model, body }: ClientRequest, guard: CredentialGuard, state: StreamState, observed: Observation): StreamProcessor {
   const decoder = provider.createDecoder(state);
   const encode = dialect.createEncoder(model, body, state);
   let started = false;
@@ -473,6 +557,7 @@ function translatedStream(provider: Dialect, { dialect, model, body }: ClientReq
   return {
     step(message) {
       const value = state.json.parse(message.data);
+      observed.see("event", value, guard);
       const events = decoder.step(message, value);
       const hold = guard.inspect(null, "", value);
       started ||= events.length > 0;

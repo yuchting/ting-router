@@ -7,6 +7,8 @@ export interface Config {
   /** Loopback-only listener for a TLS reverse proxy; null when unused. */
   tlsProxyPort: number | null;
   dataDir: string;
+  /** Directory of history.db. On a file system of its own, usage and logs cannot use up the space of the main database. */
+  historyDir: string;
   /** Encrypts provider and proxy credentials. Not part of backups. */
   keyFile: string;
   /** Exact origins that may use plain HTTP or a non-public address. */
@@ -29,6 +31,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     port,
     tlsProxyPort,
     dataDir,
+    historyDir: resolve(env.TING_HISTORY_DIR ?? dataDir),
     keyFile: resolve(env.TING_KEY_FILE ?? join(dataDir, "provider.key")),
     privateUpstreams: parseOrigins("TING_PRIVATE_UPSTREAMS", env.TING_PRIVATE_UPSTREAMS ?? ""),
   };

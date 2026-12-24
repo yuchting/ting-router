@@ -3,12 +3,11 @@ import { basename, dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { check } from "./content.ts";
 import { APPLICATION_ID, EPHEMERAL_TABLES, migrate, openDatabase, pragma, RESTORED_TABLES, validateDatabase } from "./database.ts";
-import { isUpstreamModel } from "./providers.ts";
 import { isSealed } from "./secret-store.ts";
 import { isPasswordHash } from "./secrets.ts";
 import { parseProxyUrl, parseUpstreamUrl } from "./upstream-url.ts";
 import { InvalidPublicUrlError, parsePublicBaseUrl } from "../shared/mount.ts";
-import { isModelAlias } from "../shared/provider-types.ts";
+import { isModelAlias, isUpstreamModel } from "../shared/provider-types.ts";
 
 export interface RestoreOptions {
   /** The operator accepts that revoked keys and an older admin password can become valid again. */
@@ -71,10 +70,8 @@ export async function restoreDatabase(source: string, databasePath: string, opti
 }
 
 /** Copies, verifies, upgrades and strips sign-in state in a private directory before use. */
-async function withSnapshot<T>(source: string, directory: string, use: (path: string) => T | Promise<T>): Promise<T> {
-  const workspace = mkdtempSync(join(directory, ".ting-snapshot-"));
-  try {
-    const path = join(workspace, "snapshot.db");
+function withSnapshot<T>(source: string, directory: string, use: (path: string) => T | Promise<T>): Promise<T> {
+  return inPrivateDirectory(directory, async (path) => {
     const original = new DatabaseSync(source, { readOnly: true, timeout: 5_000 });
     try {
       if (pragma(original, "application_id") !== APPLICATION_ID) throw new Error("The file is not a ting-router database.");
@@ -92,14 +89,22 @@ async function withSnapshot<T>(source: string, directory: string, use: (path: st
     } finally {
       copy.close();
     }
-    return await use(path);
+    return use(path);
+  });
+}
+
+/** Gives a path for one database file, in a directory that is removed afterwards. */
+export async function inPrivateDirectory<T>(parent: string, use: (path: string) => Promise<T>): Promise<T> {
+  const workspace = mkdtempSync(join(parent, ".ting-snapshot-"));
+  try {
+    return await use(join(workspace, "snapshot.db"));
   } finally {
     rmSync(workspace, { recursive: true, force: true });
   }
 }
 
 /** A hard link publishes the finished file atomically and never overwrites. */
-function publish(snapshot: string, destination: string): void {
+export function publish(snapshot: string, destination: string): void {
   if (existsSync(destination)) throw new Error(`Backup destination already exists: ${destination}`);
   linkSync(snapshot, destination);
 }

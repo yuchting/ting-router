@@ -2,10 +2,11 @@ import type { DatabaseSync } from "node:sqlite";
 import { SESSION_SOURCES } from "./inference/downstream-session.ts";
 import { readDescriptors } from "./modifier-rules.ts";
 import { COMBO_LIMITS, isProfileName, MODIFIER_LIMITS, SESSION_LIMITS } from "../shared/combo-types.ts";
-import { isModelAlias } from "../shared/provider-types.ts";
+import { PRICE_LIMITS } from "../shared/pricing-types.ts";
+import { isModelAlias, isUpstreamModel } from "../shared/provider-types.ts";
 
 /** The form that randomUUID() and the migration write, and the only one that the admin API creates. */
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+export const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 export function check(what: string, valid: () => boolean): void {
   let ok = false;
@@ -57,4 +58,16 @@ export function assertRoutingContent(db: DatabaseSync): void {
   check("source of a session", () => none(`SELECT 1 FROM session_bindings WHERE source NOT IN (${SESSION_SOURCES.map(() => "?").join(", ")})`, ...SESSION_SOURCES));
   check("session of a revoked API key", () => none("SELECT 1 FROM session_bindings b JOIN api_keys k ON k.id = b.key_id WHERE k.status = 'revoked'"));
   check("number of sessions", () => count("session_bindings") <= SESSION_LIMITS.total && none("SELECT 1 FROM session_bindings GROUP BY key_id HAVING count(*) > ?", SESSION_LIMITS.perKey));
+}
+
+/** Prices beyond the SQL schema, which already limits every rate. */
+export function assertPriceContent(db: DatabaseSync): void {
+  check("number of prices", () => Number(db.prepare("SELECT count(*) AS total FROM price_templates").get()?.total) <= PRICE_LIMITS.templates);
+  for (const { id, model } of db.prepare("SELECT id, model FROM price_templates").iterate()) {
+    check("price ID", () => UUID.test(String(id)));
+    check("model name of a price", () => isUpstreamModel(String(model)));
+  }
+  const versions = db.prepare("SELECT count(v.version) AS total, max(v.version) AS last FROM price_templates t LEFT JOIN price_versions v ON v.template_id = t.id GROUP BY t.id");
+  for (const { total, last } of versions.iterate()) check("price versions", () => Number(total) >= 1 && Number(total) <= PRICE_LIMITS.versions && last === total);
+  for (const { id } of db.prepare("SELECT id FROM price_versions").iterate()) check("price version ID", () => UUID.test(String(id)));
 }

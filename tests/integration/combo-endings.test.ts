@@ -132,20 +132,20 @@ test("a native response.failed after the start is delivered, and reported as a f
   assert.match(text, /event: response\.failed/);
   assert.doesNotMatch(text, /event: error|response\.completed|sk-synthetic/);
   assert.deepEqual(setup.tried(), ["a"]);
-  assert.deepEqual(await reported(), ["ready 0", "attempt 0 failed server_error", "request failed"]);
+  assert.deepEqual(await reported(), ["ready 0", "attempt 0 failed provider_server_error", "request failed"]);
   setup.replies.a = sse([TOOL_ANSWER[RESPONSES].events[0]!, event("response.failed", { response: { status: "failed", error: { code: keyOf("a"), message: "x" } } })]);
   await (await setup.ask(RESPONSES, { stream: true })).text();
   assert.deepEqual(await reported(), ["ready 0", "attempt 0 failed provider_error", "request failed"]);
   // A completed response that carries an error is no success.
   setup.replies.a = sse([...TOOL_ANSWER[RESPONSES].events.slice(0, 7), event("response.completed", { response: { status: "completed", output: [], error: { code: "server_error", message: "x" } } })]);
   assert.doesNotMatch(await (await setup.ask(RESPONSES, { stream: true })).text(), COMPLETE);
-  assert.deepEqual(await reported(), ["ready 0", "attempt 0 failed server_error", "request interrupted"]);
+  assert.deepEqual(await reported(), ["ready 0", "attempt 0 failed provider_server_error", "request interrupted"]);
 
   // A single answer of a direct model is passed on as it is.
   const direct = { ...minimal(RESPONSES), model: "direct-a" };
   setup.replies.a = json(responsesBody({ status: "failed", error: { code: "server_error", message: "x" } }));
   assert.equal((await setup.post(RESPONSES, direct)).status, 200);
-  assert.deepEqual(await reported(), ["ready 0", "attempt 0 failed server_error", "request failed"]);
+  assert.deepEqual(await reported(), ["ready 0", "attempt 0 failed provider_server_error", "request failed"]);
   setup.replies.a = json(responsesBody({ status: "cancelled" }));
   assert.equal((await setup.post(RESPONSES, direct)).status, 200);
   assert.deepEqual(await reported(), ["ready 0", "attempt 0 canceled", "request canceled"]);
@@ -159,8 +159,8 @@ test("errors after the start, timeouts and clients that leave have one final rep
   await start([CHAT, CHAT], { limits: { idleTimeoutMs: 1_000 } });
   const first = chatChunk({ content: "a" });
   const broken: [string, Reply, string][] = [
-    ["error in a choice", sse([first, choice({ index: 0, delta: {}, finish_reason: "error", error: { code: "server_error", message: "x" } })]), "server_error"],
-    ["error event", sse([first, data({ error: { message: "x", type: "overloaded_error" } })]), "overloaded_error"], ["early end", sse([first]), "provider_stream_incomplete"], ["no more data", sse([first], { end: false }), "timeout"],
+    ["error in a choice", sse([first, choice({ index: 0, delta: {}, finish_reason: "error", error: { code: "server_error", message: "x" } })]), "provider_server_error"],
+    ["error event", sse([first, data({ error: { message: "x", type: "overloaded_error" } })]), "provider_overloaded"], ["early end", sse([first]), "provider_stream_incomplete"], ["no more data", sse([first], { end: false }), "timeout"],
   ];
   for (const [label, reply, code] of broken) {
     setup.reset();

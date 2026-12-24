@@ -21,7 +21,6 @@ export default async function ShellLayout({ children }: { children: ReactNode })
                 >
                   {page.label}
                 </a>
-                {!page.built && <span className="text-xs text-slate-300">Planned</span>}
               </li>
             ))}
           </ul>

@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { assertRoutingContent } from "./content.ts";
+import { assertPriceContent, assertRoutingContent } from "./content.ts";
 
 /** ASCII "TING"; lets restore recognize our files. */
 export const APPLICATION_ID = 0x54494e47;
@@ -154,6 +154,32 @@ const MIGRATIONS = [
   CREATE INDEX session_bindings_by_combo ON session_bindings (combo_id);
   CREATE INDEX session_bindings_by_revision ON session_bindings (profile_id, revision);
   `,
+  // Rates are millionths of a dollar per million tokens. NULL is unknown, 0 is free of charge.
+  `
+  CREATE TABLE price_templates (
+    id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (provider_id, model)
+  ) STRICT;
+  CREATE TABLE price_versions (
+    id TEXT PRIMARY KEY,
+    template_id TEXT NOT NULL REFERENCES price_templates(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    input INTEGER CHECK (input BETWEEN 0 AND 99999999999),
+    cache_read INTEGER CHECK (cache_read BETWEEN 0 AND 99999999999),
+    cache_write INTEGER CHECK (cache_write BETWEEN 0 AND 99999999999),
+    cache_write_5m INTEGER CHECK (cache_write_5m BETWEEN 0 AND 99999999999),
+    cache_write_1h INTEGER CHECK (cache_write_1h BETWEEN 0 AND 99999999999),
+    output INTEGER CHECK (output BETWEEN 0 AND 99999999999),
+    assume_uncached INTEGER NOT NULL CHECK (assume_uncached IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    UNIQUE (template_id, version)
+  ) STRICT;
+  CREATE TRIGGER price_versions_are_immutable BEFORE UPDATE ON price_versions
+    BEGIN SELECT RAISE(ABORT, 'a price version cannot be changed'); END;
+  `,
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length;
@@ -161,17 +187,36 @@ export const LATEST_VERSION = MIGRATIONS.length;
 /** Copied by restore in this order: a table follows every table it references. */
 export const RESTORED_TABLES = [
   "admin", "api_keys", "settings", "providers", "provider_models", "egress", "modifier_profiles", "modifier_revisions", "combos", "combo_candidates", "session_bindings",
+  "price_templates", "price_versions",
 ] as const;
 /** Sign-in state. Never part of a backup and always emptied by restore. */
 export const EPHEMERAL_TABLES = ["sessions", "bootstrap_token"] as const;
 
+/** One kind of database file of this application. */
+export interface DatabaseFormat {
+  name: string;
+  applicationId: number;
+  migrations: readonly string[];
+  /** Runs once when a new file is created, before any transaction. */
+  create?: string;
+  /** Checks the data. Runs whenever a file is opened. */
+  validate(db: DatabaseSync): void;
+}
+
+const MAIN: DatabaseFormat = { name: "ting-router database", applicationId: APPLICATION_ID, migrations: MIGRATIONS, validate: validateContent };
+
 export function openDatabase(path: string): DatabaseSync {
+  return openAs(MAIN, path);
+}
+
+export function openAs(format: DatabaseFormat, path: string): DatabaseSync {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   createPrivateFile(path);
   const db = new DatabaseSync(path, { enableForeignKeyConstraints: true, timeout: 5_000 });
   try {
+    if (format.create && isNew(db)) db.exec(format.create);
     // Validates first, so a file that is not ours is refused before any change.
-    migrate(db);
+    migrateAs(format, db);
     chmodSync(path, 0o600);
     db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     return db;
@@ -196,45 +241,71 @@ function createPrivateFile(path: string): void {
 
 /** Validates ownership, schema and data, applying missing migrations in the same transaction. */
 export function migrate(db: DatabaseSync): void {
+  migrateAs(MAIN, db);
+}
+
+export function migrateAs(format: DatabaseFormat, db: DatabaseSync): void {
+  const { applicationId, migrations } = format;
   transaction(db, () => {
-    const version = ownedVersion(db);
-    if (version < LATEST_VERSION) {
-      assertSchema(db, version);
-      for (const sql of MIGRATIONS.slice(version)) db.exec(sql);
-      db.exec(`PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${LATEST_VERSION};`);
+    const version = ownedVersion(format, db);
+    if (version < migrations.length) {
+      assertSchema(format, db, version);
+      for (const sql of migrations.slice(version)) db.exec(sql);
+      db.exec(`PRAGMA application_id = ${applicationId}; PRAGMA user_version = ${migrations.length};`);
     }
-    validateDatabase(db);
+    assertSchema(format, db, migrations.length);
+    format.validate(db);
   });
+}
+
+/** Checks ownership and structure without changing anything. The file must not need an upgrade. */
+export function assertCurrent(format: DatabaseFormat, db: DatabaseSync): void {
+  const version = ownedVersion(format, db);
+  if (version < format.migrations.length) throw new Error(`Database schema ${version} has to be upgraded first.`);
+  assertSchema(format, db, version);
 }
 
 /** Checks the current schema, SQLite integrity including CHECK constraints, foreign keys, and content. */
 export function validateDatabase(db: DatabaseSync): void {
-  assertSchema(db, LATEST_VERSION);
+  assertSchema(MAIN, db, LATEST_VERSION);
+  validateContent(db);
+}
+
+function validateContent(db: DatabaseSync): void {
+  assertIntegrity(db);
+  assertRoutingContent(db);
+  assertPriceContent(db);
+}
+
+/** Reads the whole file. */
+export function assertIntegrity(db: DatabaseSync): void {
   if (db.prepare("PRAGMA integrity_check").get()?.integrity_check !== "ok") {
     throw new Error("The database failed its integrity check.");
   }
   if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("The database has broken foreign key references.");
-  assertRoutingContent(db);
 }
 
 /** Returns the schema version, or 0 for a new empty file. */
-function ownedVersion(db: DatabaseSync): number {
+function ownedVersion({ name, applicationId, migrations }: DatabaseFormat, db: DatabaseSync): number {
+  if (isNew(db)) return 0;
   const version = pragma(db, "user_version");
-  const applicationId = pragma(db, "application_id");
-  if (applicationId === 0 && version === 0 && schemaOf(db) === "[]") return 0;
-  if (applicationId !== APPLICATION_ID) throw new Error("The file is not a ting-router database.");
-  if (version > LATEST_VERSION) {
-    throw new Error(`Database schema ${version} is newer than this release supports (${LATEST_VERSION}).`);
+  if (pragma(db, "application_id") !== applicationId) throw new Error(`The file is not a ${name}.`);
+  if (version > migrations.length) {
+    throw new Error(`Database schema ${version} is newer than this release supports (${migrations.length}).`);
   }
   if (version < 1) throw new Error(`Database schema version ${version} is unknown.`);
   return version;
 }
 
+function isNew(db: DatabaseSync): boolean {
+  return pragma(db, "application_id") === 0 && pragma(db, "user_version") === 0 && schemaOf(db) === "[]";
+}
+
 /** Compares every table, index, view and trigger with what our migrations create. */
-function assertSchema(db: DatabaseSync, version: number): void {
+function assertSchema({ migrations }: DatabaseFormat, db: DatabaseSync, version: number): void {
   const reference = new DatabaseSync(":memory:");
   try {
-    for (const sql of MIGRATIONS.slice(0, version)) reference.exec(sql);
+    for (const sql of migrations.slice(0, version)) reference.exec(sql);
     if (schemaOf(db) !== schemaOf(reference)) throw new Error(`The database does not match schema version ${version}.`);
   } finally {
     reference.close();

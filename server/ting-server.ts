@@ -1,4 +1,5 @@
 import http, { type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { LOGIN_PATH, PAGES, type PageContext } from "../shared/pages.ts";
 import { createAdminApi, publicUrlState, type Services } from "./admin-api.ts";
@@ -7,11 +8,15 @@ import { ApiKeys } from "./api-keys.ts";
 import { Combos } from "./combos.ts";
 import type { Config } from "./config.ts";
 import { Egress } from "./egress.ts";
+import { HISTORY_FILE } from "./history/format.ts";
+import { History, type HistoryConfig } from "./history/history.ts";
+import { createRecorder } from "./history/recorder.ts";
 import { createBoundary, sendError, type RequestContext } from "./http-boundary.ts";
 import { createInference, type InferenceLimits } from "./inference/gateway.ts";
-import type { InferenceHooks } from "./inference/telemetry.ts";
+import { combineHooks, type InferenceHooks } from "./inference/telemetry.ts";
 import { AVAILABLE_RULES, type ModifierRule } from "./modifier-rules.ts";
 import { Modifiers } from "./modifiers.ts";
+import { Pricing } from "./pricing.ts";
 import { Providers } from "./providers.ts";
 import { PublicUrlSetting } from "./public-url.ts";
 import { sendRecoveryPage } from "./recovery-page.ts";
@@ -36,6 +41,7 @@ export interface TingServerOptions {
   /** Tests add rules here. This release has none of its own. */
   modifierRules?: readonly ModifierRule[] | undefined;
   sessionLimits?: { perKey: number; total: number } | undefined;
+  historyConfig?: HistoryConfig | undefined;
 }
 
 const PAGE_PATHS = new Set([LOGIN_PATH, ...PAGES.map((page) => page.path)]);
@@ -45,13 +51,16 @@ export interface TingServers {
   direct: Server;
   /** For a TLS reverse proxy on this machine. Must listen on loopback only. */
   tlsProxy: Server;
-  /** Ends provider connections. Call it after both servers were closed. */
-  closeEgress(): Promise<void>;
+  history: History;
+  /** Ends provider connections and stores the last history entries. Call it after both servers were closed. */
+  close(): Promise<void>;
 }
 
-export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits }: TingServerOptions): TingServers {
+export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig }: TingServerOptions): TingServers {
   const secrets = new SecretStore(db, config.keyFile);
   const providers = new Providers(db, secrets, config.privateUpstreams);
+  const history = new History(join(config.historyDir, HISTORY_FILE), historyConfig);
+  const pricing = new Pricing(db);
   const services: Services = {
     port: config.port,
     auth: new AdminAuth(db),
@@ -63,9 +72,11 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     combos: new Combos(db, providers),
     modifiers: new Modifiers(db, modifierRules),
     sessions: new SessionBindings(db, sessionLimits),
+    pricing,
+    history,
   };
   const api = createAdminApi(services);
-  const inference = createInference(services, { limits: inferenceLimits, rules: modifierRules, hooks: inferenceHooks });
+  const inference = createInference(services, { limits: inferenceLimits, rules: modifierRules, hooks: combineHooks(createRecorder(db, pricing, history), inferenceHooks ?? {}) });
   const transportOf = (req: IncomingMessage, ingress: Ingress) => classifyTransport(req, ingress, services.publicUrl.get(), config.port);
 
   const app = async (context: RequestContext, ingress: Ingress): Promise<void> => {
@@ -121,5 +132,13 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     server.maxHeadersCount = 0;
     return server;
   };
-  return { direct: createServer("direct"), tlsProxy: createServer("tls-proxy"), closeEgress: () => services.egress.close() };
+  return {
+    direct: createServer("direct"),
+    tlsProxy: createServer("tls-proxy"),
+    history,
+    close: async () => {
+      await services.egress.close();
+      await history.close();
+    },
+  };
 }

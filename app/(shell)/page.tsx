@@ -8,7 +8,7 @@ export default async function OverviewPage() {
     <>
       <PageTitle>Overview</PageTitle>
       <Card title="Getting started">
-        <p>Add a provider, select its models, then connect a client with an API key. A Combo tries several models in order under one name. Usage reports are not available yet.</p>
+        <p>Add a provider, select its models, then connect a client with an API key. A Combo tries several models in order under one name.</p>
         <ul className="mt-4 list-disc space-y-1 pl-5">
           <li>
             Public base URL: <code className="break-all">{publicUrl.effective}</code>
@@ -25,6 +25,9 @@ export default async function OverviewPage() {
           </li>
           <li>
             <a className="text-teal-800 underline" href={relativeHref("/keys")}>Create an API key</a>
+          </li>
+          <li>
+            <a className="text-teal-800 underline" href={relativeHref("/pricing")}>Enter prices</a>, then see the <a className="text-teal-800 underline" href={relativeHref("/usage")}>usage</a>
           </li>
         </ul>
       </Card>

@@ -43,3 +43,16 @@ export function Button({ quiet = false, ...button }: { quiet?: boolean } & Compo
 export function ErrorText({ children }: { children: string | null }) {
   return <p role="alert" className="text-red-800 empty:hidden">{children}</p>;
 }
+
+export function DataTable({ headings, children }: { headings: readonly string[]; children: ReactNode }) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-left">
+        <thead>
+          <tr className="border-b border-slate-300">{headings.map((heading) => <th key={heading} scope="col" className="py-2 pr-4">{heading}</th>)}</tr>
+        </thead>
+        <tbody>{children}</tbody>
+      </table>
+    </div>
+  );
+}

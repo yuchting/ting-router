@@ -15,12 +15,19 @@ export interface ErrorDetails {
  */
 export type FailureKind = "terminal" | "transient" | "candidate";
 
+/** Kinds of errors that a provider reports, for records. The codes of this server's own errors are fixed already. */
+export type ProviderCategory =
+  | "provider_auth_failed" | "provider_error" | "provider_not_found" | "provider_overloaded" | "provider_policy_refusal" | "provider_quota_exhausted" | "provider_rate_limited" | "provider_request_rejected" | "provider_request_too_large"
+  | "provider_server_error" | "provider_timeout";
+
 interface ErrorOptions {
   param?: string | null;
   headers?: Record<string, string>;
   details?: ErrorDetails | null;
   untrusted?: boolean;
   kind?: FailureKind;
+  /** Required for a code that a provider chose. */
+  category?: string;
 }
 
 /**
@@ -39,8 +46,10 @@ export class GatewayError extends Error {
   /** The texts come from a provider. Show them only through visibleError(). */
   readonly untrusted: boolean;
   readonly kind: FailureKind;
+  /** For records: the code, or its fixed category if the code comes from a provider. The client gets the code. */
+  readonly category: string;
 
-  constructor(status: number, code: string, message: string, { param = null, headers = {}, details = null, untrusted = false, kind = "terminal" }: ErrorOptions = {}) {
+  constructor(status: number, code: string, message: string, { param = null, headers = {}, details = null, untrusted = false, kind = "terminal", category }: ErrorOptions = {}) {
     super(message);
     this.status = status;
     this.code = code;
@@ -49,6 +58,7 @@ export class GatewayError extends Error {
     this.details = details;
     this.untrusted = untrusted;
     this.kind = kind;
+    this.category = category ?? code;
   }
 }
 

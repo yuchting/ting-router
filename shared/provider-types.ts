@@ -89,3 +89,8 @@ const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/;
 export function isModelAlias(value: unknown): value is string {
   return typeof value === "string" && ALIAS.test(value);
 }
+
+/** Names that providers give their models. */
+export function isUpstreamModel(value: string): boolean {
+  return value.length >= 1 && value.length <= 256 && value === value.trim() && !/\p{Cc}/u.test(value);
+}

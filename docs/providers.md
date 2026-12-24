@@ -126,7 +126,7 @@ Any of the three client protocols works with any of the three provider formats, 
 
 **Streams from Responses providers** can contain a text several times: in deltas, in closing events, and in the final response. Each text is passed on once. A later copy may repeat or continue it. If it contradicts what was already sent, or contains annotations or log probabilities, the stream ends with an error.
 
-**Usage** is translated, never estimated. If the provider reports none, Chat Completions clients get no usage, Responses clients `null`, and Messages clients `null` counts. In a Messages stream the first event shows zero, and the final counts follow at the end. Responses requires detail counts, so an unknown detail is shown as `0`.
+**Usage** is translated, never estimated. If the provider reports none, Chat Completions clients get no usage, Responses clients `null`, and Messages clients `null` counts. In a Messages stream the first event shows zero, and the final counts follow at the end. Responses requires detail counts, so an unknown detail is shown to the client as `0`. The [usage records](usage.md) are read from the provider's own answer and keep it as unknown.
 
 For OpenAI Chat providers the output limit is sent as `max_tokens`. OpenAI's reasoning models refuse that name; connect them with the Responses format.
 
@@ -193,4 +193,4 @@ When the allowance is used up, new requests get status 503 `server_busy` with `r
 
 These numbers decide what is admitted. They are estimates on the high side of measurements with Node 24, not a limit on the memory of the process. Garbage that is not collected yet, the base memory of Node, and network buffers come on top, and the garbage collector decides when memory is returned. Error responses of providers (at most 64 KiB) and the model list and test in the console (at most 4 MiB and 1 MiB) have the structure limit but are not part of the allowance. Give the process at least 2 GB, or start Node with a larger `--max-old-space-size` if it handles many large requests.
 
-If a provider fails before the first event, the client gets a normal error response. If it fails later, the stream ends with an error event of the client's protocol and without a completion marker. Failures that a repetition cannot fix, including an exhausted quota or spend limit, carry `x-should-retry: false`, so that the official SDKs do not cause extra cost. Request and response bodies are not stored or logged.
+If a provider fails before the first event, the client gets a normal error response. If it fails later, the stream ends with an error event of the client's protocol and without a completion marker. Failures that a repetition cannot fix, including an exhausted quota or spend limit, carry `x-should-retry: false`, so that the official SDKs do not cause extra cost. Request and response bodies are not stored or logged, unless an admin turns on [detail logs](usage.md#detail-logs).

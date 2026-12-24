@@ -5,8 +5,8 @@ import { DIALECTS } from "./inference/gateway.ts";
 import { assertJsonLimits, isObject, parseJson, parseJsonObject } from "./inference/json.ts";
 import { closeBody } from "./inference/sse.ts";
 import { assertPlainEncoding, callProvider, failureOf, providerFailure, readBounded, visibleError, type ProviderResponse } from "./provider-client.ts";
-import { isUpstreamModel, type ProviderTarget } from "./providers.ts";
-import { PROVIDER_LIMITS, type DiscoveryResult, type ModelTestResult } from "../shared/provider-types.ts";
+import type { ProviderTarget } from "./providers.ts";
+import { isUpstreamModel, PROVIDER_LIMITS, type DiscoveryResult, type ModelTestResult } from "../shared/provider-types.ts";
 
 const DISCOVERY_TIMEOUT_MS = 30_000;
 const TEST_TIMEOUT_MS = 120_000;

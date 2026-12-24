@@ -1,0 +1,396 @@
+import { randomUUID } from "node:crypto";
+import {
+  assertNotEmpty, compactTexts, count, finishCalls, readText, readTexts, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
+  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type StreamDecoder, type StreamMonitor, type TextBlock, type ToolCall, type ToolResult,
+} from "./core.ts";
+import type { JsonWork, StreamState } from "./budget.ts";
+import { incompleteStream, invalidParameter, invalidResponse, unsupportedOutput, type GatewayError } from "./errors.ts";
+import { Fields, isEmpty, isObject, type JsonObject } from "./json.ts";
+import { providerFailure } from "../provider-client.ts";
+
+/** This protocol requires an output limit; clients of the others may leave it out. */
+export const DEFAULT_MAX_TOKENS = 8_192;
+
+const FINISH: Record<string, CoreFinish> = { end_turn: "stop", stop_sequence: "stop", max_tokens: "length", model_context_window_exceeded: "length", tool_use: "tool_calls", refusal: "refusal" };
+const FINISH_OUT: Record<CoreFinish, string> = { stop: "end_turn", length: "max_tokens", tool_calls: "tool_use", refusal: "refusal" };
+
+const ERROR_TYPES: Record<number, string> = {
+  401: "authentication_error", 402: "billing_error", 403: "permission_error", 404: "not_found_error", 409: "conflict_error", 413: "request_too_large", 429: "rate_limit_error", 504: "timeout_error", 529: "overloaded_error",
+};
+
+export const anthropicMessages: Dialect = {
+  protocol: "anthropic-messages",
+  endpoint: "/v1/messages",
+  modelsEndpoint: "/v1/models",
+
+  checkNative: (body) => refuseFields(body),
+  isResult: (body) => Array.isArray(body.content),
+  createMonitor,
+  decodeRequest,
+  encodeRequest,
+  decodeResult,
+
+  encodeResult({ blocks, finish, truncated, usage }, model, _clientBody, json) {
+    // A call that was cut off has no valid input. The stop reason tells the client.
+    const content = (truncated ? blocks.slice(0, -1) : blocks).map((block) => {
+      if (block.type === "text") return { type: "text", text: block.text, citations: null };
+      const input = json.parse(block.arguments);
+      if (!input) throw invalidResponse("The provider returned tool arguments that are not a JSON object.");
+      return { type: "tool_use", id: block.id, name: block.name, input };
+    });
+    return { ...messageStart(model), content, stop_reason: FINISH_OUT[finish], usage: encodeUsage(usage) };
+  },
+
+  createDecoder: (state) => new MessagesDecoder(state),
+  createEncoder: (model) => createEncoder(model),
+
+  assess(body) {
+    if (body.error !== undefined && body.error !== null) throw providerFailure(null, body.error);
+    if (typeof body.stop_reason !== "string") throw invalidResponse();
+    return ["end_turn", "stop_sequence", "tool_use"].includes(body.stop_reason) ? "complete" : "incomplete";
+  },
+
+  errorBody,
+  streamError: (error) => sseMessage(errorBody(error), "error"),
+  testBody: (model) => ({ model, max_tokens: 16, messages: [{ role: "user", content: "Reply with the word OK." }] }),
+};
+
+function errorBody({ status, message, details }: GatewayError): JsonObject {
+  const type = ERROR_TYPES[status] ?? (status >= 500 ? "api_error" : "invalid_request_error");
+  return { type: "error", error: { type, message, ...(details ? { details } : {}) } };
+}
+
+function messageStart(model: string): JsonObject {
+  return { id: `msg_${randomUUID().replaceAll("-", "")}`, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, stop_details: null };
+}
+
+/** Input tokens exclude cached ones here. Unknown counts are null. */
+function encodeUsage(usage: CoreUsage | null): JsonObject {
+  if (!usage) return { input_tokens: null, output_tokens: null, cache_read_input_tokens: null, cache_creation_input_tokens: null };
+  const { input, output, cacheRead, cacheWrite } = usage;
+  return {
+    input_tokens: Math.max(0, input - (cacheRead ?? 0) - (cacheWrite ?? 0)),
+    output_tokens: output,
+    cache_read_input_tokens: cacheRead ?? null,
+    cache_creation_input_tokens: cacheWrite ?? null,
+  };
+}
+
+function decodeUsage(value: JsonObject): CoreUsage | null {
+  const [input, cacheRead, cacheWrite] = [count(value.input_tokens), count(value.cache_read_input_tokens), count(value.cache_creation_input_tokens)];
+  return usageOf(input === undefined ? undefined : input + (cacheRead ?? 0) + (cacheWrite ?? 0), count(value.output_tokens), { cacheRead, cacheWrite });
+}
+
+const CONTENT_EVENTS = new Set<unknown>(["content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]);
+
+function createMonitor(state: StreamState): StreamMonitor {
+  let started = false;
+  let stopped = false;
+  const openBlocks = new Set<unknown>();
+  return {
+    step(_message, value) {
+      if (!value) throw invalidResponse();
+      const { type, index } = value;
+      if (type === "error") throw providerFailure(null, value.error);
+      if (type === "message_start") {
+        if (started || !isObject(value.message)) throw invalidResponse();
+        started = true;
+      } else if (CONTENT_EVENTS.has(type) && !started) {
+        throw invalidResponse();
+      } else if (type === "content_block_start") {
+        if (openBlocks.has(index)) throw invalidResponse();
+        state.entry();
+        openBlocks.add(index);
+      } else if (type === "content_block_stop") {
+        openBlocks.delete(index);
+      } else if (type === "message_delta") {
+        stopped ||= isObject(value.delta) && typeof value.delta.stop_reason === "string";
+      } else if (type === "message_stop") {
+        if (!stopped || openBlocks.size > 0) throw incompleteStream();
+        return "done";
+      }
+      return started ? "open" : "waiting";
+    },
+    end() {
+      throw incompleteStream();
+    },
+  };
+}
+
+function decodeRequest(body: JsonObject): CoreRequest {
+  const fields = new Fields(body, "");
+  fields.skip("model");
+  const maxTokens = fields.number("max_tokens", { min: 1, max: 100_000_000, integer: true });
+  if (maxTokens === undefined) throw invalidParameter("max_tokens", "is required");
+  const stop = fields.list("stop_sequences");
+  if (!stop.every((entry): entry is string => typeof entry === "string")) throw fields.invalid("stop_sequences", "must contain strings");
+  const request: CoreRequest = {
+    stream: fields.boolean("stream") ?? false,
+    system: readTexts(fields, "system", ["text"]),
+    turns: fields.list("messages").flatMap((message, index) => decodeMessage(new Fields(message, `messages[${index}]`))),
+    tools: fields.list("tools").map((tool, index) => decodeTool(new Fields(tool, `tools[${index}]`))),
+    maxTokens,
+    temperature: fields.number("temperature", { min: 0, max: 1 }),
+    topP: fields.number("top_p", { min: 0, max: 1 }),
+    ...(stop.length > 0 ? { stop } : {}),
+  };
+  if (request.turns.length === 0) throw invalidParameter("messages", "must not be empty");
+  const choiceValue = fields.take("tool_choice");
+  if (choiceValue !== undefined) {
+    const choice = new Fields(choiceValue, "tool_choice");
+    const type = choice.take("type");
+    if (type === "tool") request.toolChoice = { name: choice.string("name") };
+    else if (type === "auto" || type === "none") request.toolChoice = type;
+    else if (type === "any") request.toolChoice = "required";
+    else throw choice.unsupported("type");
+    const single = choice.boolean("disable_parallel_tool_use");
+    if (single !== undefined) request.parallelTools = !single;
+    choice.finish();
+  }
+  fields.neutral("thinking", (value) => isObject(value) && value.type === "disabled");
+  fields.neutral("metadata", isEmpty);
+  fields.finish();
+  return request;
+}
+
+function decodeMessage(message: Fields): CoreTurn[] {
+  const role = message.take("role");
+  if (role !== "user" && role !== "assistant") throw message.unsupported("role");
+  const content = message.take("content");
+  message.finish();
+  const path = message.at("content");
+  if (typeof content === "string") {
+    if (content === "") throw invalidParameter(path, "must not be empty");
+    return [{ role, blocks: textBlocks([content]) }];
+  }
+  if (!Array.isArray(content) || content.length === 0) throw invalidParameter(path, "must be a non-empty string or list");
+
+  const results: ToolResult[] = [];
+  const texts: TextBlock[] = [];
+  const assistant: (TextBlock | ToolCall)[] = [];
+  for (const [index, entry] of (content as unknown[]).entries()) {
+    const block = new Fields(entry, `${path}[${index}]`);
+    const type = isObject(entry) ? entry.type : undefined;
+    if (type === "text") {
+      const [read] = textBlocks([readText(block, ["text"])]);
+      if (read!.text !== "") (role === "user" ? texts : assistant).push(read!);
+      continue;
+    }
+    block.skip("type");
+    if (type === "tool_use" && role === "assistant") {
+      const input = block.take("input") ?? {};
+      if (!isObject(input)) throw block.invalid("input", "must be an object");
+      block.neutral("caller", (value) => isObject(value) && value.type === "direct");
+      assistant.push({ type: "tool_call", id: block.string("id"), name: block.string("name"), arguments: JSON.stringify(input) });
+    } else if (type === "tool_result" && role === "user") {
+      if (texts.length > 0) throw invalidParameter(block.path, "must come before the text of its message");
+      block.neutral("is_error", (value) => value === false);
+      results.push({ type: "tool_result", id: block.string("tool_use_id"), texts: readTexts(block, "content", ["text"]) });
+    } else {
+      throw block.unsupported("type");
+    }
+    block.finish();
+  }
+  if (role === "assistant") {
+    assertNotEmpty(assistant, message);
+    return [{ role, blocks: assistant }];
+  }
+  assertNotEmpty([...results, ...texts], message);
+  return [...(results.length > 0 ? [{ role: "tool" as const, blocks: results }] : []), ...(texts.length > 0 ? [{ role: "user" as const, blocks: texts }] : [])];
+}
+
+function decodeTool(tool: Fields): CoreTool {
+  tool.neutral("type", (value) => value === "custom");
+  const description = tool.take("description");
+  if (description !== undefined && typeof description !== "string") throw tool.invalid("description", "must be a string");
+  const parameters = tool.take("input_schema");
+  if (!isObject(parameters)) throw tool.invalid("input_schema", "must be an object");
+  const strict = tool.boolean("strict");
+  const result: CoreTool = { name: tool.string("name"), parameters, ...(description === undefined ? {} : { description }), ...(strict === undefined ? {} : { strict }) };
+  tool.finish();
+  return result;
+}
+
+function encodeRequest(request: CoreRequest, model: string, json: JsonWork): JsonObject {
+  if ((request.temperature ?? 0) > 1) throw invalidParameter("temperature", "must be at most 1 for the provider of this model");
+  const messages: { role: string; content: JsonObject[] }[] = [];
+  for (const turn of request.turns) {
+    const role = turn.role === "assistant" ? "assistant" : "user";
+    const content = turn.blocks.map((block) => encodeBlock(block, json));
+    const last = messages.at(-1);
+    // Tool results and the text after them belong to one user message here.
+    if (last?.role === role) last.content.push(...content);
+    else messages.push({ role, content });
+  }
+  return {
+    model,
+    max_tokens: request.maxTokens ?? DEFAULT_MAX_TOKENS,
+    messages,
+    ...(request.system.length > 0 ? { system: textBlocks(request.system) } : {}),
+    ...(request.tools.length > 0 ? { tools: request.tools.map(({ parameters, ...tool }) => ({ ...tool, input_schema: parameters })) } : {}),
+    ...encodeToolChoice(request),
+    ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
+    ...(request.topP === undefined ? {} : { top_p: request.topP }),
+    ...(request.stop === undefined ? {} : { stop_sequences: request.stop }),
+    ...(request.stream ? { stream: true } : {}),
+  };
+}
+
+function encodeToolChoice({ toolChoice, parallelTools, tools }: CoreRequest): JsonObject {
+  if (toolChoice === undefined && (parallelTools !== false || tools.length === 0)) return {};
+  if (toolChoice === "none") return { tool_choice: { type: "none" } };
+  const choice = toolChoice === undefined || toolChoice === "auto" ? { type: "auto" } : toolChoice === "required" ? { type: "any" } : { type: "tool", ...toolChoice };
+  return { tool_choice: { ...choice, ...(parallelTools === false ? { disable_parallel_tool_use: true } : {}) } };
+}
+
+function encodeBlock(block: TextBlock | ToolCall | ToolResult, json: JsonWork): JsonObject {
+  if (block.type === "text") return block;
+  if (!/^[A-Za-z0-9_-]+$/.test(block.id)) throw invalidParameter("tool call ID", "may contain only letters, digits, '_' and '-' for the provider of this model");
+  if (block.type === "tool_result") return { type: "tool_result", tool_use_id: block.id, content: compactTexts(block.texts, "text") };
+  const input = block.arguments.trim() === "" ? {} : json.parse(block.arguments);
+  if (!input) throw invalidParameter("tool call arguments", "must be a JSON object");
+  return { type: "tool_use", id: block.id, name: block.name, input };
+}
+
+function decodeFinish(value: unknown): CoreFinish {
+  const finish = typeof value === "string" && Object.hasOwn(FINISH, value) ? FINISH[value] : undefined;
+  if (!finish) throw unsupportedOutput(`stop_reason ${String(value).slice(0, 40)}`);
+  return finish;
+}
+
+/**
+ * Current models return thinking blocks without readable text unless asked
+ * otherwise. Only blocks with text would be a visible loss.
+ */
+function isBlankThinking(block: JsonObject): boolean {
+  return block.type === "redacted_thinking" || (block.type === "thinking" && isEmpty(block.thinking ?? ""));
+}
+
+function decodeResult(body: JsonObject, json: JsonWork): CoreResult {
+  const content = (body.content as unknown[]).filter((entry) => !isObject(entry) || !isBlankThinking(entry));
+  const blocks = content.map((entry, index): TextBlock | ToolCall => {
+    const block = new Fields(entry, `content[${index}]`, "output");
+    if (isObject(entry) && entry.type === "text") return { type: "text", text: readText(block, ["text"]) };
+    if (block.take("type") !== "tool_use") throw block.unsupported("type");
+    return { type: "tool_call", id: block.string("id"), name: block.string("name"), arguments: JSON.stringify(block.take("input") ?? {}) };
+  });
+  return { ...finishCalls(blocks, decodeFinish(body.stop_reason), json), usage: isObject(body.usage) ? decodeUsage(body.usage) : null };
+}
+
+class MessagesDecoder implements StreamDecoder {
+  private readonly tools: ToolSequence;
+  private started = false;
+  /** Block index of the open tool call, or null inside a text block. */
+  private toolBlock: unknown = null;
+  private usage: JsonObject = {};
+  private finish: CoreFinish | null = null;
+
+  constructor(state: StreamState) {
+    this.tools = new ToolSequence(state);
+  }
+
+  step(_message: unknown, value: JsonObject | null): CoreEvent[] {
+    if (!value) throw invalidResponse();
+    switch (value.type) {
+      case "error":
+        throw providerFailure(null, value.error);
+      case "ping":
+        return [];
+      case "message_start":
+        if (this.started || !isObject(value.message)) throw invalidResponse();
+        this.started = true;
+        this.addUsage(value.message.usage);
+        return [];
+      case "content_block_start":
+        return this.startBlock(value.index, isObject(value.content_block) ? value.content_block : {});
+      case "content_block_delta": {
+        const delta = isObject(value.delta) ? value.delta : {};
+        if (delta.type === "text_delta" && typeof delta.text === "string") return this.tools.text(delta.text);
+        if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+          return this.tools.arguments(value.index === this.toolBlock ? this.tools.current : -1, delta.partial_json);
+        }
+        if (delta.type === "signature_delta" || (delta.type === "thinking_delta" && delta.thinking === "")) return [];
+        throw unsupportedOutput(String(delta.type));
+      }
+      case "content_block_stop":
+        if (value.index !== this.toolBlock) return [];
+        this.toolBlock = null;
+        this.tools.close();
+        return [];
+      case "message_delta":
+        this.addUsage(value.usage);
+        if (isObject(value.delta) && value.delta.stop_reason) this.finish = decodeFinish(value.delta.stop_reason);
+        return [];
+      case "message_stop":
+        // An open tool call at the end of a regular answer means that events are missing.
+        if (!this.started || !this.finish || (this.toolBlock !== null && this.finish !== "length" && this.finish !== "refusal")) throw incompleteStream();
+        return this.tools.finish(this.finish, decodeUsage(this.usage));
+      default:
+        // The protocol asks clients to tolerate new event types. Content only arrives in the ones above.
+        return [];
+    }
+  }
+
+  end(): CoreEvent[] {
+    throw incompleteStream();
+  }
+
+  private startBlock(index: unknown, block: JsonObject): CoreEvent[] {
+    if (this.toolBlock !== null) throw unsupportedOutput("interleaved content blocks");
+    if (!isEmpty(block.citations ?? [])) throw unsupportedOutput("citations");
+    if (block.type === "text") return typeof block.text === "string" ? this.tools.text(block.text) : [];
+    if (isBlankThinking(block)) return [];
+    if (block.type !== "tool_use") throw unsupportedOutput(String(block.type));
+    this.toolBlock = index;
+    const events = this.tools.start(block.id, block.name);
+    // Some servers send the complete input here instead of in deltas.
+    if (block.input && !isEmpty(block.input)) events.push(...this.tools.arguments(this.tools.current, JSON.stringify(block.input)));
+    return events;
+  }
+
+  /** Later counts are cumulative and replace earlier ones. */
+  private addUsage(usage: unknown): void {
+    if (!isObject(usage)) return;
+    for (const name of ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]) this.usage[name] = usage[name] ?? this.usage[name];
+  }
+}
+
+function createEncoder(model: string): (event: CoreEvent) => string {
+  let started = false;
+  let index = -1;
+  let open: "text" | "tool" | null = null;
+  const send = (value: JsonObject & { type: string }) => sseMessage(value, value.type);
+  const start = () => {
+    if (started) return "";
+    started = true;
+    // Counts so far; the final ones follow in message_delta.
+    return send({ type: "message_start", message: { ...messageStart(model), usage: { input_tokens: 0, output_tokens: 0 } } });
+  };
+  const close = () => {
+    if (!open) return "";
+    open = null;
+    return send({ type: "content_block_stop", index });
+  };
+  const openBlock = (kind: "text" | "tool", block: JsonObject) => {
+    const before = start() + close();
+    open = kind;
+    index += 1;
+    return before + send({ type: "content_block_start", index, content_block: block });
+  };
+  return (event) => {
+    switch (event.type) {
+      case "text":
+        return (open === "text" ? "" : openBlock("text", { type: "text", text: "", citations: null })) + send({ type: "content_block_delta", index, delta: { type: "text_delta", text: event.text } });
+      case "tool_start":
+        return openBlock("tool", { type: "tool_use", id: event.id, name: event.name, input: {} });
+      case "tool_arguments":
+        return send({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: event.text } });
+      case "finish":
+        return (
+          start() + close() +
+          send({ type: "message_delta", delta: { stop_reason: FINISH_OUT[event.finish], stop_sequence: null, stop_details: null }, usage: encodeUsage(event.usage) }) +
+          send({ type: "message_stop" })
+        );
+    }
+  };
+}

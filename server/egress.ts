@@ -1,0 +1,331 @@
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import { isIP } from "node:net";
+import { checkServerIdentity } from "node:tls";
+import { SocksClient } from "socks";
+import { Agent, buildConnector, Pool, ProxyAgent, type Dispatcher } from "undici";
+import { transaction } from "./database.ts";
+import { AppError } from "./errors.ts";
+import { USER_AGENT } from "./outbound-headers.ts";
+import type { SecretStore } from "./secret-store.ts";
+import { assertReachable, parseProxyUrl, parseUpstreamUrl, publicLookup, type ProxyUrl, type ResolveAll, type UpstreamUrl } from "./upstream-url.ts";
+import type { EgressState, EgressTestResult } from "../shared/provider-types.ts";
+
+export const DEFAULT_TEST_URL = "https://www.google.com";
+const CONNECT_TIMEOUT_MS = 10_000;
+/**
+ * Stated on every TLS connection, because Node's defaults can be weakened from
+ * outside, for example with NODE_TLS_REJECT_UNAUTHORIZED=0. The trusted
+ * authorities remain Node's own, including NODE_EXTRA_CA_CERTS.
+ */
+const VERIFIED_TLS = { rejectUnauthorized: true, checkServerIdentity, minVersion: "TLSv1.2" } as const;
+const DEFAULT_IDLE_MS = 30_000;
+
+export interface EgressRequest {
+  url: UpstreamUrl;
+  method: "GET" | "POST";
+  headers: Record<string, string>;
+  body?: string;
+  signal: AbortSignal;
+  /** Longest wait for response headers and between two body chunks. */
+  headersTimeoutMs?: number;
+  idleTimeoutMs?: number;
+}
+
+export interface EgressOptions {
+  connectTimeoutMs?: number;
+  resolve?: ResolveAll;
+}
+
+/** A transport failure. The message never contains credentials or addresses. */
+export class EgressError extends Error {
+  override name = "EgressError";
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+interface Credential {
+  username: string;
+  password: string;
+}
+
+interface Transport {
+  /** Identifies the stored settings this transport was built from. */
+  fingerprint: string;
+  viaProxy: boolean;
+  forPublic: Dispatcher;
+  forPrivate: Dispatcher;
+}
+
+type Row = Record<string, SQLOutputValue>;
+
+/**
+ * The only way out of this process. Every provider request, model test and
+ * proxy test uses request(), so one setting covers them all. With a proxy
+ * enabled nothing is dialed directly, whatever fails.
+ *
+ * Direct connections go only to addresses that passed publicLookup(), or to
+ * origins the operator allowed. A proxy resolves names itself: then only names
+ * and literal addresses are checked here, not the address finally reached.
+ */
+export class Egress {
+  private readonly db: DatabaseSync;
+  private readonly secrets: SecretStore;
+  private readonly privateOrigins: ReadonlySet<string>;
+  private readonly options: EgressOptions;
+  private transport: Transport | null = null;
+
+  constructor(db: DatabaseSync, secrets: SecretStore, privateOrigins: ReadonlySet<string>, options: EgressOptions = {}) {
+    this.db = db;
+    this.secrets = secrets;
+    this.privateOrigins = privateOrigins;
+    this.options = options;
+  }
+
+  state(): EgressState {
+    const row = this.row();
+    let credentialReadable = true;
+    try {
+      if (row) this.openCredential(row);
+    } catch {
+      credentialReadable = false;
+    }
+    return {
+      enabled: row?.enabled === 1,
+      proxyUrl: row?.proxy_url ? String(row.proxy_url) : null,
+      hasCredential: Boolean(row?.credential),
+      credentialReadable,
+      credentialRequired: row?.credential_required === 1,
+      testUrl: row ? String(row.test_url) : DEFAULT_TEST_URL,
+    };
+  }
+
+  /** An omitted credential is kept, null removes it. */
+  update(input: Record<string, unknown>): EgressState {
+    const { enabled } = input;
+    if (typeof enabled !== "boolean") throw new AppError(400, "invalid_field", '"enabled" must be a boolean.');
+    const proxy = input.proxyUrl === null && !enabled ? null : parseProxyUrl(input.proxyUrl);
+    const testUrl = parseUpstreamUrl(input.testUrl);
+    assertReachable(testUrl, this.privateOrigins);
+    const credential = input.credential === undefined ? undefined : parseCredential(input.credential);
+    if (credential && !proxy) throw new AppError(422, "invalid_proxy_url", "Enter the proxy address that the credential belongs to.");
+    transaction(this.db, () => {
+      const row = this.row();
+      let sealed = (row?.credential ?? null) as Uint8Array | null;
+      if (credential !== undefined) sealed = credential && proxy ? this.secrets.seal(JSON.stringify(credential), context(proxy)) : null;
+      else if (sealed && row?.proxy_url !== proxy?.href) {
+        throw new AppError(422, "credentials_required", "The proxy address changed. Enter its credential again, or remove it.");
+      }
+      // Only an explicit credential, or an explicit null, ends the blocked state.
+      const required = credential === undefined && row?.credential_required === 1;
+      if (required && (enabled || row.proxy_url !== proxy?.href)) throw new AppError(422, "credentials_required", CREDENTIAL_REQUIRED);
+      this.db
+        .prepare("INSERT OR REPLACE INTO egress (id, enabled, proxy_url, credential, test_url, updated_at, credential_required) VALUES (1, ?, ?, ?, ?, ?, ?)")
+        .run(enabled ? 1 : 0, proxy?.href ?? null, sealed, testUrl.href, Date.now(), required ? 1 : 0);
+    });
+    return this.state();
+  }
+
+  /**
+   * For a permanently lost key file. The proxy stays configured but blocked:
+   * traffic goes neither directly nor to the proxy without its credential,
+   * even if the proxy would accept that. update() ends this state.
+   */
+  discardCredential(): void {
+    this.db.prepare("UPDATE egress SET credential = NULL, credential_required = 1, updated_at = ? WHERE credential IS NOT NULL").run(Date.now());
+  }
+
+  /** Redirects are returned, never followed. */
+  async request({ url, method, headers, body, signal, headersTimeoutMs, idleTimeoutMs }: EgressRequest): Promise<Dispatcher.ResponseData> {
+    let viaProxy = false;
+    try {
+      assertReachable(url, this.privateOrigins);
+      const transport = this.currentTransport();
+      viaProxy = transport.viaProxy;
+      const { pathname } = new URL(url.href);
+      const response = await (this.privateOrigins.has(url.origin) ? transport.forPrivate : transport.forPublic).request({
+        origin: url.origin,
+        path: pathname + (url.search ?? ""),
+        method,
+        headers,
+        body: body ?? null,
+        signal,
+        headersTimeout: headersTimeoutMs ?? DEFAULT_IDLE_MS,
+        bodyTimeout: idleTimeoutMs ?? DEFAULT_IDLE_MS,
+      });
+      return response;
+    } catch (error) {
+      throw toEgressError(error, viaProxy);
+    }
+  }
+
+  /** Requests the configured test URL without any provider or client data. */
+  async probe(signal: AbortSignal): Promise<EgressTestResult> {
+    const { enabled, testUrl } = this.state();
+    const started = performance.now();
+    const result = (status: number | null, error: string | null): EgressTestResult => ({
+      via: enabled ? "proxy" : "direct",
+      status,
+      durationMs: Math.round(performance.now() - started),
+      error,
+    });
+    try {
+      const response = await this.request({
+        url: parseUpstreamUrl(testUrl),
+        method: "GET",
+        headers: { accept: "*/*", "user-agent": USER_AGENT, "accept-encoding": "identity" },
+        signal,
+      });
+      response.body.on("error", () => undefined).destroy();
+      return result(response.statusCode, null);
+    } catch (error) {
+      if (error instanceof EgressError) return result(null, error.message);
+      throw error;
+    }
+  }
+
+  async close(): Promise<void> {
+    const transport = this.transport;
+    this.transport = null;
+    if (transport) await Promise.all([transport.forPublic.destroy(), transport.forPrivate.destroy()]);
+  }
+
+  private currentTransport(): Transport {
+    // Read per request, so CLI changes and restores apply to a running server.
+    const row = this.row();
+    if (row?.enabled === 1 && row.credential_required === 1) throw new AppError(503, "proxy_credential_required", CREDENTIAL_REQUIRED);
+    const fingerprint = row ? JSON.stringify([row.enabled, row.proxy_url, row.credential && Buffer.from(row.credential as Uint8Array).toString("hex")]) : "";
+    if (row?.enabled === 1) this.openCredential(row);
+    if (this.transport?.fingerprint === fingerprint) return this.transport;
+
+    const next = row?.enabled === 1 ? this.proxied(fingerprint, parseProxyUrl(row.proxy_url), this.openCredential(row)) : this.direct(fingerprint);
+    const previous = this.transport;
+    this.transport = next;
+    // Closing waits for requests that are still running.
+    if (previous) void Promise.all([previous.forPublic.close(), previous.forPrivate.close()]).catch(() => undefined);
+    return next;
+  }
+
+  private direct(fingerprint: string): Transport {
+    const connect = { ...VERIFIED_TLS, timeout: this.connectTimeout, allowH2: false };
+    return {
+      fingerprint,
+      viaProxy: false,
+      forPublic: new Agent({ allowH2: false, connect: { ...connect, lookup: publicLookup(this.options.resolve) } }),
+      forPrivate: new Agent({ allowH2: false, connect }),
+    };
+  }
+
+  private proxied(fingerprint: string, proxy: ProxyUrl, credential: Credential | null): Transport {
+    const agent = proxy.kind === "socks5" ? this.socksAgent(proxy, credential) : this.connectAgent(proxy, credential);
+    return { fingerprint, viaProxy: true, forPublic: agent, forPrivate: agent };
+  }
+
+  /** Host names are sent to the proxy unresolved. */
+  private socksAgent(proxy: ProxyUrl, credential: Credential | null): Dispatcher {
+    const timeout = this.connectTimeout;
+    const secure = buildConnector({ ...VERIFIED_TLS, timeout, allowH2: false });
+    return new Agent({
+      allowH2: false,
+      connect: (options, callback) => {
+        const port = Number(options.port || (options.protocol === "https:" ? 443 : 80));
+        SocksClient.createConnection({
+          command: "connect",
+          proxy: { host: proxy.hostname, port: proxy.port, type: 5, ...(credential ? { userId: credential.username, password: credential.password } : {}) },
+          destination: { host: options.hostname, port },
+          timeout,
+        }).then(
+          ({ socket }) => {
+            if (options.protocol === "https:") secure({ ...options, httpSocket: socket }, callback);
+            else callback(null, socket.setNoDelay(true));
+          },
+          // The original error object carries the proxy password.
+          () => callback(new EgressError("proxy_failed", PROXY_FAILED), null),
+        );
+      },
+    });
+  }
+
+  private connectAgent(proxy: ProxyUrl, credential: Credential | null): Dispatcher {
+    const timeout = this.connectTimeout;
+    const token = credential && `Basic ${Buffer.from(`${credential.username}:${credential.password}`).toString("base64")}`;
+    return new ProxyAgent({
+      uri: proxy.href,
+      ...(token ? { token } : {}),
+      proxyTunnel: true,
+      allowH2: false,
+      connectTimeout: timeout,
+      proxyTls: { ...VERIFIED_TLS, timeout, allowH2: false },
+      requestTls: { ...VERIFIED_TLS, timeout, allowH2: false },
+      clientFactory: (origin, options) => {
+        const { connect } = options as { connect: buildConnector.connector };
+        // undici names the proxy in SNI even when it is an IP address, which TLS does not allow and
+        // newer Node versions refuse. Without a name, the certificate is verified for the address.
+        const dial: buildConnector.connector = (target, callback) => {
+          const { servername, ...rest } = target;
+          connect(isIP(proxy.hostname) || servername === undefined ? rest : target, callback);
+        };
+        return new Pool(origin, { ...options, connect: dial, headersTimeout: timeout });
+      },
+    });
+  }
+
+  private get connectTimeout(): number {
+    return this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
+  }
+
+  private row(): Row | undefined {
+    return this.db.prepare("SELECT * FROM egress WHERE id = 1").get();
+  }
+
+  private openCredential(row: Row): Credential | null {
+    if (row.credential === null) return null;
+    return JSON.parse(this.secrets.open(row.credential as Uint8Array, context(parseProxyUrl(row.proxy_url)))) as Credential;
+  }
+}
+
+function context(proxy: ProxyUrl): string {
+  return `egress|${proxy.href}`;
+}
+
+function parseCredential(input: unknown): Credential | null {
+  if (input === null) return null;
+  const { username, password } = (typeof input === "object" ? input : {}) as Record<string, unknown>;
+  // 255 bytes is the SOCKS5 limit; a colon would be ambiguous in Basic authentication.
+  const valid = (value: unknown): value is string => typeof value === "string" && /^[\x20-\x7e]{1,255}$/.test(value);
+  if (!valid(username) || !valid(password) || username.includes(":")) {
+    throw new AppError(422, "invalid_credential", "Enter a proxy user name without a colon and a password, each with 1 to 255 printable ASCII characters.");
+  }
+  return { username, password };
+}
+
+const CREDENTIAL_REQUIRED = "The credential of the proxy was discarded, so requests are blocked. Enter it again, or state that the proxy needs none.";
+const PROXY_FAILED = "The proxy could not be reached, refused its credential, or refused the connection.";
+
+const FAILURES: [pattern: RegExp, code: string, message: string][] = [
+  [/^UND_ERR_PRX_TLS$|^ERR_(?:TLS|SSL)|CERT|SELF_SIGNED|^UNABLE_TO|^EPROTO$/, "tls_failed", "The TLS certificate or handshake of the server or proxy was not accepted."],
+  [/^UND_ERR_CONNECT_TIMEOUT$|^ETIMEDOUT$/, "connect_timeout", "The connection could not be established in time."],
+  [/^UND_ERR_(?:HEADERS|BODY)_TIMEOUT$/, "timeout", "The server did not answer in time."],
+  [/^ENOTFOUND$|^EAI_/, "dns_failed", "The host name could not be resolved."],
+  [/^ECONNREFUSED$|^EHOSTUNREACH$|^ENETUNREACH$/, "connect_failed", "The connection was refused or the host is unreachable."],
+];
+
+/** Also used for errors that a response body raises after the headers arrived. */
+export function toEgressError(error: unknown, viaProxy = false): EgressError {
+  if (error instanceof EgressError) return error;
+  if (error instanceof AppError) return new EgressError(error.code, error.message);
+  const { name, code, message } = error as { name?: string; code?: unknown; message?: string };
+  // undici reports a refused CONNECT as an "AbortError".
+  if (/^Proxy response/.test(message ?? "")) return new EgressError("proxy_failed", PROXY_FAILED);
+  if (name === "TimeoutError") return new EgressError("timeout", "The server did not answer in time.");
+  if (name === "AbortError") return new EgressError("aborted", "The request was canceled.");
+  const reason = typeof code === "string" ? code : "";
+  const known = FAILURES.find(([pattern]) => pattern.test(reason));
+  // Only the proxy itself is dialed when one is enabled.
+  const proxyProblem = reason === "UND_ERR_PRX_CONN" || ["dns_failed", "connect_failed"].includes(known?.[1] ?? "");
+  if (viaProxy && proxyProblem) return new EgressError("proxy_failed", PROXY_FAILED);
+  return known ? new EgressError(known[1], known[2]) : new EgressError("connection_failed", "The connection to the server failed or ended early.");
+}

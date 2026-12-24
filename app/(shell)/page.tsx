@@ -7,10 +7,8 @@ export default async function OverviewPage() {
   return (
     <>
       <PageTitle>Overview</PageTitle>
-      <Card title="Foundation release">
-        <p>
-          Admin access, API keys and the public address work. Request routing and provider connections are not available yet.
-        </p>
+      <Card title="Getting started">
+        <p>Add a provider, select its models, then connect a client with an API key. Each model uses one provider; fallback and usage reports are not available yet.</p>
         <ul className="mt-4 list-disc space-y-1 pl-5">
           <li>
             Public base URL: <code className="break-all">{publicUrl.effective}</code>
@@ -18,6 +16,9 @@ export default async function OverviewPage() {
           </li>
           <li>
             <a className="text-teal-800 underline" href={relativeHref("/settings")}>Change the public URL or password</a>
+          </li>
+          <li>
+            <a className="text-teal-800 underline" href={relativeHref("/providers")}>Add a provider</a>
           </li>
           <li>
             <a className="text-teal-800 underline" href={relativeHref("/keys")}>Create an API key</a>

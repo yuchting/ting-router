@@ -14,18 +14,18 @@ export function requireOrigin(req: IncomingMessage, expected: string): void {
   }
 }
 
-export async function readJsonObject(req: IncomingMessage): Promise<Record<string, unknown>> {
+export async function readJsonObject(req: IncomingMessage, limit = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
   if (req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
     throw new AppError(415, "unsupported_media_type", "Send application/json.");
   }
   const tooLarge = new AppError(413, "body_too_large", "The request body is too large.");
-  if (Number(req.headers["content-length"] ?? 0) > MAX_BODY_BYTES) throw tooLarge;
+  if (Number(req.headers["content-length"] ?? 0) > limit) throw tooLarge;
   const chunks: Buffer[] = [];
   let size = 0;
   // Keep the socket usable after an early exit so the error can be delivered.
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += (chunk as Buffer).length;
-    if (size > MAX_BODY_BYTES) throw tooLarge;
+    if (size > limit) throw tooLarge;
     chunks.push(chunk as Buffer);
   }
   let value: unknown;

@@ -97,10 +97,9 @@ test("the production process has no fixture routes at root or under a prefix", a
     ["GET", "/fixture/slow-stream"],
     ["GET", "/fixture/echo?a=1"],
     ...["POST", "PUT", "PATCH", "DELETE"].map((method): [string, string, unknown] => [method, "/fixture/echo?a=1", { text: "x" }]),
-    ["POST", "/v1/chat/completions", message],
-    ["POST", "/v1/messages", { ...message, max_tokens: 8 }],
-    ["GET", "/v1/models"],
   ];
+  // These paths are real now. The fixtures' model must be unknown and unanswered.
+  const inference: [path: string, body: object][] = [["/v1/chat/completions", message], ["/v1/messages", { ...message, max_tokens: 8 }]];
   const token = await cli("bootstrap-token");
   const input = { token, initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
   assert.equal((await new Client(origin).send("POST", "/api/bootstrap", input)).status, 200);
@@ -116,6 +115,12 @@ test("the production process has no fixture routes at root or under a prefix", a
         assert.equal(response.json.error.code, "not_found");
       }
     }
+    for (const [path, body] of inference) {
+      const response = await client.send("POST", path, body, { "x-api-key": secret, "anthropic-version": "2023-06-01" });
+      assert.equal(response.status, 404, `${mount}${path}`);
+      assert.match(response.json.error.message, /model "fixture" does not exist/);
+    }
+    assert.deepEqual((await client.send("GET", "/v1/models", undefined, { "x-api-key": secret })).json.data, []);
   }
 });
 

@@ -1,5 +1,5 @@
 import { isIP } from "node:net";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 export interface Config {
   host: string;
@@ -7,6 +7,10 @@ export interface Config {
   /** Loopback-only listener for a TLS reverse proxy; null when unused. */
   tlsProxyPort: number | null;
   dataDir: string;
+  /** Encrypts provider and proxy credentials. Not part of backups. */
+  keyFile: string;
+  /** Exact origins that may use plain HTTP or a non-public address. */
+  privateUpstreams: ReadonlySet<string>;
 }
 
 const HOSTNAME = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
@@ -19,7 +23,25 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
   const port = parsePort("TING_PORT", env.TING_PORT ?? "9175");
   const tlsProxyPort = env.TING_TLS_PROXY_PORT === undefined ? null : parsePort("TING_TLS_PROXY_PORT", env.TING_TLS_PROXY_PORT);
   if (tlsProxyPort === port) throw new Error("TING_TLS_PROXY_PORT must differ from TING_PORT.");
-  return { host, port, tlsProxyPort, dataDir: resolve(env.TING_DATA_DIR ?? "data") };
+  const dataDir = resolve(env.TING_DATA_DIR ?? "data");
+  return {
+    host,
+    port,
+    tlsProxyPort,
+    dataDir,
+    keyFile: resolve(env.TING_KEY_FILE ?? join(dataDir, "provider.key")),
+    privateUpstreams: parseOrigins("TING_PRIVATE_UPSTREAMS", env.TING_PRIVATE_UPSTREAMS ?? ""),
+  };
+}
+
+function parseOrigins(name: string, value: string): ReadonlySet<string> {
+  const origins = value.split(",").map((part) => part.trim()).filter((part) => part !== "");
+  for (const origin of origins) {
+    if (!/^https?:/.test(origin) || !URL.canParse(origin) || new URL(origin).origin !== origin) {
+      throw new Error(`${name} must be a comma-separated list of exact origins such as http://127.0.0.1:11434.`);
+    }
+  }
+  return new Set(origins);
 }
 
 function parsePort(name: string, value: string): number {

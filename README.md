@@ -2,12 +2,12 @@
 
 A self-hosted AI router with an admin console whose public address can change at runtime.
 
-**Status: foundation release.** Admin access, API key management, the public base URL, and backup work. Provider connections and inference endpoints are not built yet; the console marks those pages "Planned".
+**Status: early release.** You can connect API providers and use their models through OpenAI- and Anthropic-compatible endpoints. Each model uses one provider. Fallback, usage reports, and logs are not built yet; the console marks those pages "Planned".
 
 ## Requirements
 
 - Node.js 24 LTS (24.12 or newer)
-- A test browser and `openssl`, only to run the browser tests (see [Development](#development))
+- A test browser and `openssl`, only to run the tests (see [Development](#development))
 
 ## Install and start
 
@@ -23,26 +23,28 @@ npm start
 | `TING_PORT` | `9175` | Listen port |
 | `TING_TLS_PROXY_PORT` | not set | Extra listener on `127.0.0.1` for a TLS reverse proxy, for example `9176` |
 | `TING_DATA_DIR` | `./data` | Directory of the SQLite database |
+| `TING_KEY_FILE` | `provider.key` in the data directory | Key that encrypts provider credentials |
+| `TING_PRIVATE_UPSTREAMS` | not set | Exact origins of providers on plain HTTP or non-public addresses, for example `http://127.0.0.1:11434` |
 
-The default listens on every interface over plain HTTP. Remote visitors on that port see only a page that explains how to connect; sign-in, setup, and admin sessions are refused there. On a VPS, `TING_HOST=127.0.0.1` closes the port to them entirely.
+The default listens on every interface over plain HTTP. Remote visitors on that port see only a page that explains how to connect; sign-in, setup, admin sessions, and API keys are refused there. On a VPS, `TING_HOST=127.0.0.1` closes the port to them entirely.
 
 ## Where admin access works
 
-Passwords, bootstrap tokens, and admin sessions are accepted on two paths only:
+Passwords, bootstrap tokens, and admin sessions are accepted on two paths only. API keys for inference follow the same rule:
 
 | Path | Conditions |
 | --- | --- |
 | Local browser or SSH tunnel to `TING_PORT` | Both socket ends are loopback; the address opened is `127.0.0.1`, `localhost`, or `[::1]` with the server's port, or a configured loopback public URL; and the request carries no proxy header. |
 | TLS reverse proxy to `TING_TLS_PROXY_PORT` | The proxy runs on the same machine and network namespace and sends exactly `X-Forwarded-Proto: https`; an HTTPS public base URL is configured. |
 
-State changes also need an `Origin` header that matches that path exactly. On `TING_PORT`, proxy headers can only remove trust. `Host`, `Forwarded`, and other `X-Forwarded-*` headers never add trust or change URLs.
+Admin state changes also need an `Origin` header that matches that path exactly. On `TING_PORT`, proxy headers can only remove trust. `Host`, `Forwarded`, and other `X-Forwarded-*` headers never add trust or change URLs.
 
 What this means for deployment:
 
 - **Send only HTTPS traffic to `TING_TLS_PROXY_PORT`,** and make the proxy overwrite `X-Forwarded-Proto`. The server cannot check the proxy's claim. Any local process can make the same claim, so local users must be trusted.
 - **Never point a proxy at `TING_PORT`.** A proxy that rewrites `Host` and adds no headers looks like a local browser to the server. The console then refuses to send credentials from an unencrypted page, but that check runs in the browser and cannot stop someone who modifies traffic.
 - A proxy on another machine or in a separate container network cannot provide admin access, because the listener is on loopback only. Run it on the same host or share the network namespace.
-- Direct access from a LAN over plain HTTP cannot be used for administration.
+- Direct access from a LAN over plain HTTP works neither for administration nor for inference.
 
 ## First run
 
@@ -115,6 +117,16 @@ With a prefix such as `/ting`, do not route `/setup` through the proxy. With a r
 
 Browsers treat every application on one origin as the same site. Another application on `https://example.com` can send requests to `https://example.com/ting` as the signed-in admin. Use a dedicated subdomain unless you trust everything on that domain.
 
+## Providers and clients
+
+1. On the Providers page, add a provider with its API format, base URL, and API key.
+2. Discover its models or add names manually, select the ones you want, and save.
+3. Create a key on the API keys page and connect a client. The Endpoint page shows the base URLs.
+
+OpenAI clients use `<public URL>/v1`; Anthropic clients use `<public URL>`. A client can use a provider of another format for text and function tools. Everything that cannot be translated exactly is refused with an error.
+
+[Providers and inference](docs/providers.md) describes the exact compatibility, the outgoing proxy, address restrictions, credential storage, and limits.
+
 ## API keys
 
 At most 1,000 active or disabled keys can exist; revoked keys do not count. When the limit is reached, revoke an old key before creating its replacement. The 200 most recently revoked keys stay listed; older entries are deleted. A deleted entry is refused exactly like a revoked one.
@@ -128,13 +140,28 @@ npm run admin -- backup /path/to/ting-backup.db
 npm run admin -- restore /path/to/ting-backup.db --accept-credential-rollback
 ```
 
-Both work while the server runs. Backups contain settings, the password hash, and key digests, so store them privately. They omit sessions and bootstrap tokens.
+Both work while the server runs. Backups contain settings, the password hash, and key digests, so store them privately. They omit sessions and bootstrap tokens. Provider credentials in them are encrypted, and **the key file is not included**: keep a separate copy of `provider.key`. See [Stored credentials](docs/providers.md#stored-credentials).
+
+Backups from the foundation release can be restored. The database is upgraded at the first start, after which older releases refuse it; make a backup before you upgrade.
 
 **Restore rolls credentials back to the time of the backup.** API keys revoked or disabled since then work again, keys created since then stop working, and an older admin password returns. The flag confirms that you accept this. If you changed the password or revoked keys because they leaked, change the password and revoke those keys again immediately after the restore. To avoid any gap, stop the server, restore, and start it with `TING_HOST=127.0.0.1` and no TLS proxy port until that is done.
 
+**Restore also replaces the provider and proxy settings.** A running server uses the restored settings for its next request.
+
+- A backup from the foundation release contains neither providers nor a proxy. After such a restore no proxy is configured, so every provider you add is contacted **directly**, even if a proxy was in use before.
+- A newer backup brings back the proxy, or its absence, as it was then.
+
+The command prints the route in use afterwards and warns when it changed. If your providers must only be reached through a proxy, use this order:
+
+1. Stop the server, or at least keep clients away from it.
+2. Restore the backup, and put the matching `provider.key` in place.
+3. Start the server with `TING_HOST=127.0.0.1` and no TLS proxy port.
+4. On the Settings page, check or enter the proxy and use "Test saved settings". The test shows whether the proxy was used.
+5. Only then let clients connect again.
+
 How restore protects current data:
 
-- The backup is checked first: application ID, schema version, every table and index, SQLite integrity and constraints, foreign keys, password hash format, key digests, and the public URL. A rejected file changes nothing.
+- The backup is checked first: application ID, schema version, every table and index, SQLite integrity and constraints, foreign keys, password hash format, key digests, the public URL, provider addresses and model names, and the form and consistency of proxy settings. A rejected file changes nothing.
 - Restore then takes SQLite's write lock, saves the current data as `ting.db.before-restore-<time>`, and replaces the contents in one transaction. Other writers, including a running server, wait until it finishes, so no confirmed change can fall between the saved copy and the replacement. The server gives up on a write after 5 seconds and reports an error.
 - All sessions and bootstrap tokens are removed.
 - The data directory is created if it does not exist.
@@ -147,16 +174,18 @@ The server also checks its own database at startup and refuses one with a foreig
 
 - Passwords are hashed with scrypt after Unicode NFKC normalization. Length (12 to 256 characters) and the "must differ" rule apply to the normalized form. Sessions, bootstrap tokens, and API keys are stored only as SHA-256 digests of 256-bit random values.
 - Sessions end after 12 hours, or 2 hours without use. A password change ends all others.
-- Inference API keys never grant admin access.
+- Inference API keys never grant admin access, and admin sessions never grant inference.
+- Provider credentials are encrypted at rest and never returned to the browser. A provider that repeats one of them in an error or, word for word, in an answer does not get it through to the client. This is a safety net with [exact limits](docs/providers.md#what-providers-send-back), not a filter for untrusted content.
+- Provider requests contain no client credentials, cookies, or addresses. Request and response bodies are not stored.
 - Sign-in attempts are limited per network address and overall. Behind a proxy all visitors share one address, so an attacker can delay sign-in on the public address. `/setup` has separate limits.
 
 ## Development
 
-`npm run check` runs lint, type checks, unit and integration tests, the production build, and the browser tests. Tests use loopback addresses, temporary directories, and synthetic credentials.
+`npm run check` runs lint, type checks, unit and integration tests, the production build, and the browser tests. Tests use loopback addresses, temporary directories, and synthetic credentials. The integration and browser tests need `openssl`.
 
 The browser tests use `TING_TEST_CHROME` if set, then the revision pinned by `playwright-core`, then `/usr/bin/google-chrome`. To install the pinned one without root access, run `npx playwright-core install chromium`. With `CI` set, the system Chrome is never used. `npm run test:tools` checks the browser and `openssl`.
 
-`server/` is the Node server that owns the mount path, authentication, and API. `app/` and `components/` are the Next.js console. `shared/mount.ts` is the only place that parses public URLs and prefixes.
+`server/` is the Node server that owns the mount path, authentication, and API. `app/` and `components/` are the Next.js console. `shared/mount.ts` is the only place that parses public URLs and prefixes. `server/egress.ts` is the only place that opens outgoing connections. `server/credential-guard.ts` keeps provider credentials out of errors and answers. `server/inference/` holds one file per protocol: same-protocol traffic is passed through, and `core.ts` defines the small subset used to translate between protocols.
 
 Next.js is built with `assetPrefix: "."`, so assets load relative to the current page. This requires every console page to be exactly one path segment below the mount root; use query parameters for detail views, as `keys?status=revoked` does. Navigation uses full page loads instead of client-side transitions.
 

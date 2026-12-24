@@ -5,6 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { AdminAuth, INITIAL_PASSWORD } from "../../server/admin-auth.ts";
 import { openDatabase } from "../../server/database.ts";
 import type { RequestContext } from "../../server/http-boundary.ts";
+import type { InferenceLimits } from "../../server/inference/gateway.ts";
 import { PublicUrlSetting } from "../../server/public-url.ts";
 import { createTingServer, type Renderer } from "../../server/ting-server.ts";
 import { listenLoopback } from "./proxy.ts";
@@ -26,6 +27,7 @@ export interface TestInstance {
   port: number;
   /** The listener reserved for a TLS proxy. Speaks plain HTTP. */
   tlsOrigin: string;
+  dataDir: string;
   db: DatabaseSync;
   auth: AdminAuth;
   publicUrl: PublicUrlSetting;
@@ -36,6 +38,9 @@ export async function startTing(options: {
   renderer?: Renderer;
   extraRoutes?: (context: RequestContext) => Promise<boolean>;
   bootstrapped?: boolean;
+  /** Exact origins of local fixtures that providers may use. */
+  privateUpstreams?: ReadonlySet<string>;
+  limits?: Partial<InferenceLimits>;
   /** Pretends every connection comes from this address, without an external listener. */
   peerAddress?: string;
 } = {}): Promise<TestInstance> {
@@ -51,7 +56,7 @@ export async function startTing(options: {
     asset: async (_req, res) => void res.end("asset"),
   };
   const servers = createTingServer({
-    config: { host: "127.0.0.1", port, tlsProxyPort: null, dataDir: dir.path }, db, renderer, extraRoutes: options.extraRoutes,
+    config: { host: "127.0.0.1", port, tlsProxyPort: null, dataDir: dir.path, keyFile: join(dir.path, "provider.key"), privateUpstreams: options.privateUpstreams ?? new Set() }, db, renderer, extraRoutes: options.extraRoutes, inferenceLimits: options.limits,
   });
   if (options.peerAddress) {
     for (const server of [servers.direct, servers.tlsProxy]) {
@@ -63,12 +68,14 @@ export async function startTing(options: {
   return {
     origin: direct.origin,
     port,
+    dataDir: dir.path,
     tlsOrigin: tlsProxy.origin,
     db,
     auth,
     publicUrl: new PublicUrlSetting(db),
     stop: async () => {
       await Promise.all([direct.close(), tlsProxy.close()]);
+      await servers.closeEgress();
       db.close();
       dir.remove();
     },

@@ -1,0 +1,654 @@
+import { createHash, randomUUID, type Hash } from "node:crypto";
+import {
+  assertNotEmpty, compactTexts, count, finishCalls, readText, readTexts, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
+  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type StreamDecoder, type StreamMonitor,
+} from "./core.ts";
+import type { JsonWork, StreamState } from "./budget.ts";
+import { incompleteStream, invalidParameter, invalidResponse, unsupportedOutput, unsupportedParameter } from "./errors.ts";
+import { Fields, isEmpty, isObject, type JsonObject } from "./json.ts";
+import { openaiError } from "./openai-chat.ts";
+import { providerFailure } from "../provider-client.ts";
+
+/** Each needs a stored response, a stored prompt or later retrieval, which belong to one provider account. */
+const STATEFUL_FIELDS = ["previous_response_id", "conversation", "prompt", "background_options"];
+
+export const openaiResponses: Dialect = {
+  protocol: "openai-responses",
+  endpoint: "/responses",
+  modelsEndpoint: "/models",
+
+  checkNative(body) {
+    refuseFields(body, STATEFUL_FIELDS);
+    if (body.background) throw unsupportedParameter("background");
+    if (Array.isArray(body.input)) {
+      const index = body.input.findIndex((item: unknown) => isObject(item) && item.type === "item_reference");
+      if (index !== -1) throw unsupportedParameter(`input[${index}].type`);
+    }
+  },
+  isResult: (body) => Array.isArray(body.output),
+  createMonitor,
+  decodeRequest,
+  encodeRequest,
+  decodeResult,
+
+  encodeResult({ blocks, finish, truncated, usage }, model, clientBody) {
+    const output = blocks.map((block, index) =>
+      block.type === "text" ? messageItem(block.text) : callItem(block.id, block.name, block.arguments, { status: truncated && index === blocks.length - 1 ? "incomplete" : "completed" }),
+    );
+    return finishResponse(responseBase(model, clientBody), output, finish, usage);
+  },
+
+  createDecoder: (state) => new ResponsesDecoder(state),
+  createEncoder,
+
+  assess(body) {
+    assertNoError(body);
+    const output = body.output as unknown[];
+    if (body.status === "incomplete") return "incomplete";
+    if (body.status !== "completed" || !output.some((item) => isObject(item) && (item.type === "message" || item.type === "function_call"))) throw invalidResponse("The provider did not finish its answer.");
+    return output.some((item) => isObject(item) && item.status !== undefined && item.status !== null && item.status !== "completed") ? "incomplete" : "complete";
+  },
+
+  errorBody: openaiError,
+  streamError: ({ code, message, param }) => sseMessage({ type: "error", code, message, param, sequence_number: 0 }, "error"),
+  testBody: (model) => ({ model, input: "Reply with the word OK.", max_output_tokens: 16, store: false }),
+};
+
+function newId(prefix: string): string {
+  return `${prefix}_${randomUUID().replaceAll("-", "")}`;
+}
+
+function textPart(text: string): JsonObject {
+  return { type: "output_text", text, annotations: [], logprobs: [] };
+}
+
+function messageItem(text: string, id = newId("msg")): JsonObject {
+  return { id, type: "message", role: "assistant", status: "completed", content: [textPart(text)] };
+}
+
+function callItem(callId: string, name: string, args: string, { id = newId("fc"), status = "completed" } = {}): JsonObject {
+  return { id, type: "function_call", call_id: callId, name, arguments: args, status };
+}
+
+/** Repeats the client's own settings. Nothing is stored, whatever the client left unsaid. */
+function responseBase(model: string, body: JsonObject): JsonObject {
+  return {
+    id: newId("resp"),
+    object: "response",
+    created_at: Math.floor(Date.now() / 1000),
+    status: "in_progress",
+    error: null,
+    incomplete_details: null,
+    instructions: body.instructions ?? null,
+    max_output_tokens: body.max_output_tokens ?? null,
+    metadata: {},
+    model,
+    output: [],
+    parallel_tool_calls: body.parallel_tool_calls ?? true,
+    previous_response_id: null,
+    store: false,
+    temperature: body.temperature ?? null,
+    text: { format: { type: "text" } },
+    tool_choice: body.tool_choice ?? "auto",
+    tools: body.tools ?? [],
+    top_p: body.top_p ?? null,
+    truncation: "disabled",
+    usage: null,
+  };
+}
+
+function finishResponse(base: JsonObject, output: JsonObject[], finish: CoreFinish, usage: CoreUsage | null): JsonObject {
+  const reason = finish === "length" ? "max_output_tokens" : finish === "refusal" ? "content_filter" : null;
+  return { ...base, status: reason ? "incomplete" : "completed", incomplete_details: reason && { reason }, output, usage: usage && encodeUsage(usage) };
+}
+
+function encodeUsage({ input, output, cacheRead, reasoning }: CoreUsage): JsonObject {
+  return {
+    input_tokens: input,
+    input_tokens_details: { cached_tokens: cacheRead ?? 0 },
+    output_tokens: output,
+    output_tokens_details: { reasoning_tokens: reasoning ?? 0 },
+    total_tokens: input + output,
+  };
+}
+
+function decodeUsage(value: unknown): CoreUsage | null {
+  if (!isObject(value)) return null;
+  const input = isObject(value.input_tokens_details) ? value.input_tokens_details : {};
+  const output = isObject(value.output_tokens_details) ? value.output_tokens_details : {};
+  return usageOf(count(value.input_tokens), count(value.output_tokens), { cacheRead: count(input.cached_tokens), reasoning: count(output.reasoning_tokens) });
+}
+
+const START_EVENTS = new Set<unknown>(["response.created", "response.queued", "response.in_progress"]);
+const END_EVENTS = new Set<unknown>(["response.completed", "response.incomplete", "response.failed"]);
+const CONTENT_EVENT = /^response\.(?:output_|content_part|function_call|refusal|reasoning)/;
+
+function createMonitor(state: StreamState): StreamMonitor {
+  let started = false;
+  const openCalls = new Set<unknown>();
+  return {
+    step(_message, value) {
+      if (!value) throw invalidResponse();
+      if (value.type === "error") throw providerFailure(null, value.error ?? value);
+      const { type, response, item } = value;
+      if (type === "response.failed" && !started) throw providerFailure(null, isObject(response) ? response.error : null);
+      if (START_EVENTS.has(type)) {
+        if (!isObject(response)) throw invalidResponse();
+        started = true;
+      } else if (END_EVENTS.has(type)) {
+        // The event and the status inside it have to agree, and a finished answer has no open calls.
+        if (!started || !isObject(response) || (response.status !== undefined && type !== `response.${String(response.status)}`)) throw invalidResponse();
+        if (type === "response.completed" && openCalls.size > 0) throw incompleteStream();
+        return "done";
+      } else if (!started && CONTENT_EVENT.test(String(type))) {
+        throw invalidResponse();
+      } else if (type === "response.output_item.added" && isObject(item) && item.type === "function_call") {
+        state.entry();
+        openCalls.add(value.output_index);
+      } else if (type === "response.output_item.done") {
+        openCalls.delete(value.output_index);
+      }
+      return started ? "open" : "waiting";
+    },
+    end() {
+      throw incompleteStream();
+    },
+  };
+}
+
+function decodeRequest(body: JsonObject): CoreRequest {
+  const fields = new Fields(body, "");
+  fields.skip("model");
+  const instructions = readTexts(fields, "instructions", []);
+  const input = fields.take("input");
+  const { system, turns } = typeof input === "string" && input !== "" ? { system: [], turns: [{ role: "user" as const, blocks: textBlocks([input]) }] } : decodeInput(input);
+  const request: CoreRequest = {
+    stream: fields.boolean("stream") ?? false,
+    system: [...instructions, ...system],
+    turns,
+    tools: fields.list("tools").map((tool, index) => decodeTool(new Fields(tool, `tools[${index}]`))),
+    parallelTools: fields.boolean("parallel_tool_calls"),
+    maxTokens: fields.number("max_output_tokens", { min: 1, max: 100_000_000, integer: true }),
+    temperature: fields.number("temperature", { min: 0, max: 2 }),
+    topP: fields.number("top_p", { min: 0, max: 1 }),
+  };
+  const choice = fields.take("tool_choice");
+  if (choice === "auto" || choice === "none" || choice === "required") request.toolChoice = choice;
+  else if (isObject(choice) && choice.type === "function" && typeof choice.name === "string") request.toolChoice = { name: choice.name };
+  else if (choice !== undefined) throw fields.unsupported("tool_choice");
+  const text = fields.take("text");
+  if (text !== undefined) {
+    const options = new Fields(text, "text");
+    const format = options.take("format");
+    if (format !== undefined && (!isObject(format) || format.type !== "text")) throw unsupportedParameter("text.format.type");
+    options.finish();
+  }
+  fields.neutral("store", (value) => value === false);
+  fields.neutral("background", (value) => value === false);
+  fields.neutral("truncation", (value) => value === "disabled");
+  fields.neutral("top_logprobs", (value) => value === 0);
+  for (const name of ["include", "metadata", "reasoning", "stream_options"]) fields.neutral(name, isEmpty);
+  fields.finish();
+  return request;
+}
+
+function decodeInput(input: unknown): { system: string[]; turns: CoreTurn[] } {
+  if (!Array.isArray(input) || input.length === 0) throw invalidParameter("input", "must be a non-empty string or list");
+  const system: string[] = [];
+  const turns: CoreTurn[] = [];
+  for (const [index, entry] of (input as unknown[]).entries()) {
+    const item = new Fields(entry, `input[${index}]`);
+    const type = item.take("type") ?? "message";
+    // The identity of an earlier answer does not change its content. An unfinished item
+    // would look complete to the provider, since no other protocol has this status.
+    item.skip("id");
+    item.neutral("status", (value) => value === "completed");
+    const last = turns.at(-1);
+    if (type === "message") {
+      const role = item.take("role");
+      if (role === "system" || role === "developer") {
+        if (turns.length > 0) throw item.unsupported("role");
+        system.push(...readTexts(item, "content", ["input_text"]));
+      } else if (role === "user" || role === "assistant") {
+        const blocks = textBlocks(readTexts(item, "content", [role === "user" ? "input_text" : "output_text"]));
+        assertNotEmpty(blocks, item);
+        turns.push({ role, blocks });
+      } else {
+        throw item.unsupported("role");
+      }
+    } else if (type === "function_call") {
+      const call = { type: "tool_call" as const, id: item.string("call_id"), name: item.string("name"), arguments: item.string("arguments") };
+      if (last?.role === "assistant") last.blocks.push(call);
+      else turns.push({ role: "assistant", blocks: [call] });
+    } else if (type === "function_call_output") {
+      const result = { type: "tool_result" as const, id: item.string("call_id"), texts: readTexts(item, "output", ["input_text"]) };
+      if (last?.role === "tool") last.blocks.push(result);
+      else turns.push({ role: "tool", blocks: [result] });
+    } else {
+      throw item.unsupported("type");
+    }
+    item.finish();
+  }
+  if (turns.length === 0) throw invalidParameter("input", "must contain a user or assistant message");
+  return { system, turns };
+}
+
+function decodeTool(tool: Fields): CoreTool {
+  if (tool.take("type") !== "function") throw tool.unsupported("type");
+  const description = tool.take("description");
+  if (description !== undefined && typeof description !== "string") throw tool.invalid("description", "must be a string");
+  const parameters = tool.take("parameters") ?? { type: "object", properties: {} };
+  if (!isObject(parameters)) throw tool.invalid("parameters", "must be an object");
+  const strict = tool.boolean("strict");
+  const result: CoreTool = { name: tool.string("name"), parameters, ...(description === undefined ? {} : { description }), ...(strict === undefined ? {} : { strict }) };
+  tool.finish();
+  return result;
+}
+
+function encodeRequest(request: CoreRequest, model: string): JsonObject {
+  if (request.stop) throw unsupportedParameter("stop");
+  const message = (role: string, content: unknown) => ({ type: "message", role, content });
+  const input = request.turns.flatMap((turn): JsonObject[] => {
+    if (turn.role === "tool") return turn.blocks.map(({ id, texts }) => ({ type: "function_call_output", call_id: id, output: compactTexts(texts, "input_text") }));
+    if (turn.role === "user") return [message("user", compactTexts(turn.blocks.map((block) => block.text), "input_text"))];
+    return turn.blocks.map((block) =>
+      block.type === "text" ? message("assistant", block.text) : { type: "function_call", call_id: block.id, name: block.name, arguments: block.arguments || "{}" },
+    );
+  });
+  const { toolChoice } = request;
+  return {
+    model,
+    input: [...(request.system.length > 0 ? [message("system", compactTexts(request.system, "input_text"))] : []), ...input],
+    // The client's protocol has no stored responses, so none are created.
+    store: false,
+    // This protocol enforces schemas unless told otherwise; the others do not.
+    ...(request.tools.length > 0 ? { tools: request.tools.map((tool) => ({ type: "function", ...tool, strict: tool.strict ?? false })) } : {}),
+    ...(toolChoice === undefined ? {} : { tool_choice: typeof toolChoice === "string" ? toolChoice : { type: "function", ...toolChoice } }),
+    ...(request.parallelTools === undefined ? {} : { parallel_tool_calls: request.parallelTools }),
+    ...(request.maxTokens === undefined ? {} : { max_output_tokens: request.maxTokens }),
+    ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
+    ...(request.topP === undefined ? {} : { top_p: request.topP }),
+    ...(request.stream ? { stream: true } : {}),
+  };
+}
+
+function decodeFinish(response: JsonObject): CoreFinish {
+  if (response.status === "completed") return "stop";
+  const reason = isObject(response.incomplete_details) ? response.incomplete_details.reason : undefined;
+  if (response.status === "incomplete" && reason === "max_output_tokens") return "length";
+  if (response.status === "incomplete" && reason === "content_filter") return "refusal";
+  throw unsupportedOutput(`status ${String(response.status)}`);
+}
+
+/** Reasoning without any readable content is only visible in the usage counts. */
+function isBlankReasoning(item: JsonObject): boolean {
+  return item.type === "reasoning" && isEmpty(item.summary ?? []) && isEmpty(item.content ?? []);
+}
+
+interface Part {
+  kind: "text" | "refusal";
+  text: string;
+}
+
+/** An output item in the form that both a finished answer and a stream contain. Missing content is null. */
+type OutputItem =
+  | { type: "message"; parts: Part[] | null; unfinished: boolean }
+  | { type: "function_call"; id: string; name: string; arguments: string | null; unfinished: boolean };
+
+/** Refuses whatever has no equivalent, such as annotations. Returns null for an item without content. */
+function readItem(entry: unknown, path: string): OutputItem | null {
+  if (isObject(entry) && isBlankReasoning(entry)) return null;
+  const item = new Fields(entry, path, "output");
+  const type = item.take("type");
+  const status = item.take("status");
+  const unfinished = status !== undefined && status !== "completed";
+  if (type === "message") {
+    const content = item.take("content");
+    if (content !== undefined && !Array.isArray(content)) throw item.invalid("content", "must be a list");
+    return { type, parts: content?.map((part, index) => readPart(part, `${path}.content[${index}]`)) ?? null, unfinished };
+  }
+  if (type !== "function_call") throw unsupportedOutput(String(type));
+  const args = item.take("arguments");
+  if (args !== undefined && typeof args !== "string") throw item.invalid("arguments", "must be a string");
+  return { type, id: item.string("call_id"), name: item.string("name"), arguments: args ?? null, unfinished };
+}
+
+function readPart(part: unknown, path: string): Part {
+  if (isObject(part) && part.type === "refusal" && typeof part.refusal === "string") return { kind: "refusal", text: part.refusal };
+  return { kind: "text", text: readText(new Fields(part, path, "output"), ["output_text"]) };
+}
+
+function assertNoError(response: JsonObject): void {
+  if (response.status === "failed" || (response.error !== undefined && response.error !== null)) throw providerFailure(null, response.error);
+}
+
+function decodeResult(body: JsonObject, json: JsonWork): CoreResult {
+  assertNoError(body);
+  const blocks: CoreResult["blocks"] = [];
+  let refused = false;
+  for (const [index, entry] of (body.output as unknown[]).entries()) {
+    const item = readItem(entry, `output[${index}]`);
+    if (!item) continue;
+    if (item.unfinished && body.status === "completed") throw invalidResponse(CONTRADICTION);
+    if (item.type === "function_call") {
+      if (item.arguments === null) throw unsupportedOutput(`output[${index}].arguments`);
+      blocks.push({ type: "tool_call", id: item.id, name: item.name, arguments: item.arguments });
+    } else {
+      refused ||= item.parts?.some((part) => part.kind === "refusal") ?? false;
+      blocks.push(...textBlocks((item.parts ?? []).map((part) => part.text).filter((text) => text !== "")));
+    }
+  }
+  return { ...finishCalls(blocks, refused ? "refusal" : decodeFinish(body), json), usage: decodeUsage(body.usage) };
+}
+
+const CONTRADICTION = "The provider's final answer contradicts what it sent before.";
+
+/** Remembers a streamed text by length and digest, so that it can be compared without keeping it. */
+class StreamedText {
+  length = 0;
+  /** No more text can follow. */
+  closed = false;
+  private hash: Hash | null = createHash("sha256");
+  private digest: Buffer | null = null;
+
+  append(text: string): void {
+    // UTF-16, because a character can be split between two events.
+    this.hash!.update(text, "utf16le");
+    this.length += text.length;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.digest ??= this.hash!.digest();
+    this.hash = null;
+  }
+
+  /** What the final text adds to the streamed one. */
+  missingFrom(final: string): string {
+    const digest = this.digest ?? this.hash!.copy().digest();
+    if (!createHash("sha256").update(final.slice(0, this.length), "utf16le").digest().equals(digest)) throw invalidResponse(CONTRADICTION);
+    return final.slice(this.length);
+  }
+}
+
+interface StreamedItem {
+  type: OutputItem["type"];
+  id: string;
+  name: string;
+  /** Text parts by content index. A call has its arguments at 0. */
+  parts: Map<unknown, { kind: Part["kind"] | "arguments"; text: StreamedText }>;
+  /** The only part that can still grow. */
+  last: StreamedText | null;
+  done: boolean;
+  /** Content came with the opening event, where it is not read. A later event has to repeat it. */
+  announced: boolean;
+}
+
+/**
+ * Content can arrive as deltas, in several closing events, and in the final
+ * response. Each text is passed on once: later copies must continue or repeat
+ * it, and a contradiction ends the stream with an error.
+ */
+class ResponsesDecoder implements StreamDecoder {
+  private readonly state: StreamState;
+  private readonly tools: ToolSequence;
+  private readonly items = new Map<unknown, StreamedItem>();
+  /** In order of appearance. Only the last one can still grow. */
+  private readonly order: StreamedItem[] = [];
+  private lastIndex = -1;
+  private refused = false;
+  private unfinished = false;
+
+  constructor(state: StreamState) {
+    this.state = state;
+    this.tools = new ToolSequence(state);
+  }
+
+  step(_message: unknown, value: JsonObject | null): CoreEvent[] {
+    if (!value) throw invalidResponse();
+    const type = String(value.type);
+    const { output_index: index, content_index: position = 0 } = value;
+    switch (type) {
+      case "error":
+        throw providerFailure(null, value.error ?? value);
+      case "response.failed":
+        throw providerFailure(null, isObject(value.response) ? value.response.error : null);
+      case "response.output_item.added":
+        return this.addItem(index, value.item);
+      case "response.content_part.added":
+        return this.addPart(index, position, value.part);
+      case "response.output_text.delta":
+      case "response.refusal.delta":
+        if (typeof value.delta !== "string") throw invalidResponse();
+        assertNoLogprobs(value);
+        return this.append(this.message(index), position, type === "response.refusal.delta" ? "refusal" : "text", value.delta);
+      case "response.output_text.done":
+        assertNoLogprobs(value);
+        return this.finishPart(this.message(index), position, "text", value.text);
+      case "response.refusal.done":
+        return this.finishPart(this.message(index), position, "refusal", value.refusal);
+      case "response.content_part.done": {
+        if (isBlankReasoningPart(value.part)) return [];
+        const { kind, text } = readPart(value.part, "part");
+        return this.finishPart(this.message(index), position, kind, text);
+      }
+      case "response.output_text.annotation.added":
+        throw unsupportedOutput("annotations");
+      case "response.function_call_arguments.delta":
+        if (typeof value.delta !== "string") throw invalidResponse();
+        return this.append(this.call(index), 0, "arguments", value.delta);
+      case "response.function_call_arguments.done":
+        return this.finishPart(this.call(index), 0, "arguments", value.arguments);
+      case "response.output_item.done":
+        return this.finishItem(index, readItem(value.item, "item"));
+      case "response.completed":
+      case "response.incomplete":
+        return this.finish(type, value.response);
+      default:
+        // Every other delta is content without an equivalent. The remaining events report
+        // progress or repeat content; unknown items are refused when they are added.
+        if (type.endsWith(".delta")) throw unsupportedOutput(`event ${type}`);
+        return [];
+    }
+  }
+
+  end(): CoreEvent[] {
+    throw incompleteStream();
+  }
+
+  private addItem(index: unknown, entry: unknown): CoreEvent[] {
+    const item = readItem(entry, "item");
+    if (!item) return [];
+    if (index !== undefined && this.items.has(index)) throw invalidResponse();
+    const events = this.open(index, item);
+    this.order.at(-1)!.announced = item.type === "message" ? (item.parts ?? []).some((part) => part.text !== "") : Boolean(item.arguments);
+    return events;
+  }
+
+  private addPart(index: unknown, position: unknown, entry: unknown): CoreEvent[] {
+    if (isBlankReasoningPart(entry)) return [];
+    const { kind, text } = readPart(entry, "part");
+    const item = this.message(index);
+    if (item.parts.has(position)) throw invalidResponse();
+    this.part(item, position, kind);
+    item.announced ||= text !== "";
+    return [];
+  }
+
+  /** Starts an item. Everything before it is complete from here on. */
+  private open(index: unknown, item: OutputItem): CoreEvent[] {
+    if (typeof index === "number") {
+      if (index < this.lastIndex) throw unsupportedOutput("interleaved output items");
+      this.lastIndex = index;
+    }
+    this.state.entry();
+    this.order.at(-1)?.last?.close();
+    const { id, name } = item.type === "function_call" ? item : { id: "", name: "" };
+    const streamed: StreamedItem = { type: item.type, id, name, parts: new Map(), last: null, done: false, announced: false };
+    this.items.set(index, streamed);
+    this.order.push(streamed);
+    return item.type === "function_call" ? this.tools.start(id, name) : [];
+  }
+
+  /** Some servers send text without announcing its item. */
+  private message(index: unknown): StreamedItem {
+    if (!this.items.has(index)) this.open(index, { type: "message", parts: null, unfinished: false });
+    const item = this.items.get(index)!;
+    if (item.type !== "message") throw invalidResponse();
+    return item;
+  }
+
+  private call(index: unknown): StreamedItem {
+    const item = this.items.get(index);
+    if (item?.type !== "function_call") throw unsupportedOutput("arguments without a tool call");
+    return item;
+  }
+
+  private part(item: StreamedItem, position: unknown, kind: Part["kind"] | "arguments"): StreamedText {
+    const known = item.parts.get(position);
+    if (known && known.kind !== kind) throw invalidResponse(CONTRADICTION);
+    if (known) return known.text;
+    this.state.entry();
+    item.last?.close();
+    const text = new StreamedText();
+    item.last = text;
+    item.parts.set(position, { kind, text });
+    this.refused ||= kind === "refusal";
+    return text;
+  }
+
+  private append(item: StreamedItem, position: unknown, kind: Part["kind"] | "arguments", text: string): CoreEvent[] {
+    const streamed = this.part(item, position, kind);
+    if (text === "") return [];
+    // Closed parts are finished or were followed by other content, which cannot be reordered.
+    if (streamed.closed || item !== this.order.at(-1)) throw unsupportedOutput("interleaved output items");
+    streamed.append(text);
+    return kind === "arguments" ? this.tools.arguments(this.tools.current, text) : this.tools.text(text);
+  }
+
+  /** Compares a final text with the deltas. Some servers send it only here. */
+  private finishPart(item: StreamedItem, position: unknown, kind: Part["kind"] | "arguments", final: unknown): CoreEvent[] {
+    if (typeof final !== "string") throw invalidResponse();
+    const streamed = this.part(item, position, kind);
+    const events = this.append(item, position, kind, streamed.missingFrom(final));
+    streamed.close();
+    item.announced = false;
+    return events;
+  }
+
+  private finishItem(index: unknown, final: OutputItem | null): CoreEvent[] {
+    if (!final) return [];
+    const events = this.items.has(index) ? [] : this.open(index, final);
+    const item = this.items.get(index)!;
+    if (item.done) throw invalidResponse();
+    events.push(...this.reconcile(item, final));
+    item.done = true;
+    item.last?.close();
+    if (item.type === "function_call" && item === this.order.at(-1)) this.tools.close();
+    return events;
+  }
+
+  private reconcile(item: StreamedItem, final: OutputItem): CoreEvent[] {
+    this.unfinished ||= final.unfinished;
+    if (final.type === "function_call") {
+      if (item.type !== final.type || item.id !== final.id || item.name !== final.name) throw invalidResponse(CONTRADICTION);
+      return final.arguments === null ? [] : this.finishPart(item, 0, "arguments", final.arguments);
+    }
+    if (item.type !== final.type) throw invalidResponse(CONTRADICTION);
+    if (final.parts === null) return [];
+    const { length } = final.parts;
+    for (const [position, { text }] of item.parts) if (text.length > 0 && !(Number(position) < length)) throw invalidResponse(CONTRADICTION);
+    return final.parts.flatMap(({ kind, text }, position) => this.finishPart(item, position, kind, text));
+  }
+
+  private finish(type: string, response: unknown): CoreEvent[] {
+    if (!isObject(response)) throw invalidResponse();
+    assertNoError(response);
+    if (type !== `response.${String(response.status)}`) throw invalidResponse(CONTRADICTION);
+    // Some servers leave the output out here. Otherwise it has to contain everything that was streamed.
+    const output = Array.isArray(response.output) ? (response.output as unknown[]) : [];
+    const final = output.map((entry, index) => readItem(entry, `output[${index}]`)).filter((item) => item !== null);
+    if (final.length > 0 && final.length < this.order.length) throw invalidResponse(CONTRADICTION);
+    const events = final.flatMap((item, position) => {
+      // Matched by order, because servers differ in whether they count reasoning items.
+      const opened = position < this.order.length ? [] : this.open(`final ${position}`, item);
+      return [...opened, ...this.reconcile(this.order[position]!, item)];
+    });
+    if (type === "response.completed" && this.unfinished) throw invalidResponse(CONTRADICTION);
+    if (this.order.some((item) => item.announced)) throw incompleteStream();
+    const finish = decodeFinish(response);
+    return [...events, ...this.tools.finish(this.refused ? "refusal" : finish, decodeUsage(response.usage))];
+  }
+}
+
+function assertNoLogprobs(value: JsonObject): void {
+  if (!isEmpty(value.logprobs ?? [])) throw unsupportedOutput("logprobs");
+}
+
+function isBlankReasoningPart(part: unknown): boolean {
+  return isObject(part) && part.type === "reasoning_text" && isEmpty(part.text ?? "");
+}
+
+function createEncoder(model: string, clientBody: JsonObject, state: StreamState): (event: CoreEvent) => string {
+  const base = responseBase(model, clientBody);
+  // Every one of the few events that contain it is built from this copy of the client's settings.
+  state.keep(JSON.stringify(base));
+  const output: JsonObject[] = [];
+  let sequence = 0;
+  let open: { kind: "text"; id: string; text: string } | { kind: "call"; id: string; callId: string; name: string; text: string } | null = null;
+
+  const send = (type: string, fields: JsonObject) => sseMessage({ type, ...fields, sequence_number: sequence++ }, type);
+  const place = () => ({ output_index: output.length, item_id: open!.id });
+  const start = () => (sequence > 0 ? "" : send("response.created", { response: base }) + send("response.in_progress", { response: base }));
+  // The closing events repeat every text, so all of it is kept.
+  const collect = (text: string) => {
+    state.retain(text.length);
+    open!.text += text;
+  };
+  const close = (truncated = false) => {
+    if (!open) return "";
+    const { kind, id, text } = open;
+    const at = place();
+    const item = open.kind === "text" ? messageItem(text, id) : callItem(open.callId, open.name, text, { id, status: truncated ? "incomplete" : "completed" });
+    // Arguments that were cut off are never announced as done.
+    const done =
+      truncated ? "" : kind === "text"
+        ? send("response.output_text.done", { ...at, content_index: 0, text, logprobs: [] }) + send("response.content_part.done", { ...at, content_index: 0, part: textPart(text) })
+        : send("response.function_call_arguments.done", { ...at, arguments: text });
+    const result = done + send("response.output_item.done", { output_index: output.length, item });
+    output.push(item);
+    open = null;
+    return result;
+  };
+
+  return (event) => {
+    switch (event.type) {
+      case "text": {
+        let before = "";
+        if (open?.kind !== "text") {
+          before = start() + close();
+          state.entry();
+          open = { kind: "text", id: newId("msg"), text: "" };
+          before += send("response.output_item.added", { output_index: output.length, item: { ...messageItem("", open.id), status: "in_progress", content: [] } });
+          before += send("response.content_part.added", { ...place(), content_index: 0, part: textPart("") });
+        }
+        collect(event.text);
+        return before + send("response.output_text.delta", { ...place(), content_index: 0, delta: event.text, logprobs: [] });
+      }
+      case "tool_start": {
+        const before = start() + close();
+        state.entry(event.id, event.name);
+        open = { kind: "call", id: newId("fc"), callId: event.id, name: event.name, text: "" };
+        return before + send("response.output_item.added", { output_index: output.length, item: { ...callItem(event.id, event.name, "", { id: open.id }), status: "in_progress" } });
+      }
+      case "tool_arguments":
+        collect(event.text);
+        return send("response.function_call_arguments.delta", { ...place(), delta: event.text });
+      case "finish": {
+        const before = start() + close(event.truncated);
+        const response = finishResponse(base, output, event.finish, event.usage);
+        return before + send(response.status === "completed" ? "response.completed" : "response.incomplete", { response });
+      }
+    }
+  };
+}

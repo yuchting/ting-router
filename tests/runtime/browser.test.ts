@@ -11,9 +11,12 @@ import { chromium, type Browser, type Page } from "playwright-core";
 import { INITIAL_PASSWORD } from "../../server/admin-auth.ts";
 import { ApiKeys } from "../../server/api-keys.ts";
 import { createNextRenderer } from "../../server/next-renderer.ts";
+import { Providers } from "../../server/providers.ts";
 import { PublicUrlSetting } from "../../server/public-url.ts";
+import { SecretStore } from "../../server/secret-store.ts";
 import { PAGES } from "../../shared/pages.ts";
 import { launchOptions } from "../support/browser.ts";
+import { chatChunk, data, sse, startUpstream, type FakeUpstream } from "../support/fake-upstream.ts";
 import { createFixtureRoutes, type FixtureState } from "../support/fixture-routes.ts";
 import { listenLoopback, startProxy, type ProxyFixture } from "../support/proxy.ts";
 import { tempDir } from "../support/temp.ts";
@@ -21,7 +24,13 @@ import { Client, PASSWORD, startTing, type TestInstance } from "../support/ting.
 
 const MOUNTS = ["", "/ting", "/tools/ting", ""];
 const buildId = () => readFileSync(new URL("../../.next/BUILD_ID", import.meta.url), "utf8");
-const state: FixtureState = { aborted: 0, authorize: (secret) => new ApiKeys(ting.db).authenticate(secret) !== null };
+const state: FixtureState = { aborted: 0, authorize: () => false };
+/** Echo and slow-stream helpers only: /v1 is always answered by the real server. */
+function consoleFixtures(): ReturnType<typeof createFixtureRoutes> {
+  const routes = createFixtureRoutes(state);
+  return async (context) => context.path.startsWith("/fixture/") && routes(context);
+}
+let upstream: FakeUpstream;
 let mount = "";
 let ting: TestInstance;
 let proxy: ProxyFixture;
@@ -32,7 +41,8 @@ let initialBuildId: string;
 before(async () => {
   initialBuildId = buildId();
   renderer = await createNextRenderer();
-  ting = await startTing({ renderer, extraRoutes: createFixtureRoutes(state), bootstrapped: false });
+  upstream = await startUpstream();
+  ting = await startTing({ renderer, extraRoutes: consoleFixtures(), bootstrapped: false, privateUpstreams: new Set([upstream.origin]) });
   proxy = await startProxy(() => ting.origin, () => mount);
   browser = await chromium.launch(launchOptions());
 });
@@ -41,6 +51,7 @@ after(async () => {
   await browser?.close();
   await proxy?.close();
   await ting?.stop();
+  await upstream?.close();
   await renderer?.close();
 });
 
@@ -149,17 +160,21 @@ test("one build serves root, /ting, /tools/ting and root again", async () => {
 test("official SDKs and streaming work with a managed key on the same server", async () => {
   const setting = new PublicUrlSetting(ting.db);
   const { secret } = new ApiKeys(ting.db).create("sdk");
+  const providers = new Providers(ting.db, new SecretStore(ting.db, join(ting.dataDir, "provider.key")), new Set([upstream.origin]));
+  const { id } = providers.create({ name: "sdk", format: "openai-chat", baseUrl: `${upstream.origin}/v1`, apiKey: "sk-synthetic" });
+  providers.setModels(id, [{ upstreamModel: "real-model", alias: "public-model" }]);
+  upstream.reply = sse([chatChunk({ role: "assistant", content: "Hel" }), chatChunk({ content: "lo" }), chatChunk({}, "stop"), data("[DONE]")]);
   for (mount of MOUNTS) {
     const publicUrl = proxy.origin + mount;
     setting.set(publicUrl);
     const openai = new OpenAI({ apiKey: secret, baseURL: `${publicUrl}/v1`, maxRetries: 0 });
     let text = "";
-    for await (const chunk of await openai.chat.completions.create({ model: "fixture", stream: true, messages: [{ role: "user", content: "hi" }] })) {
+    for await (const chunk of await openai.chat.completions.create({ model: "public-model", stream: true, messages: [{ role: "user", content: "hi" }] })) {
       text += chunk.choices[0]?.delta.content ?? "";
     }
     assert.equal(text, "Hello");
     const anthropic = new Anthropic({ apiKey: secret, baseURL: publicUrl, maxRetries: 0 });
-    assert.equal(await anthropic.messages.stream({ model: "fixture", max_tokens: 8, messages: [{ role: "user", content: "hi" }] }).finalText(), "Hello");
+    assert.equal(await anthropic.messages.stream({ model: "public-model", max_tokens: 8, messages: [{ role: "user", content: "hi" }] }).finalText(), "Hello");
 
     const echo = await fetch(`${publicUrl}/fixture/echo?q=1`, { method: "PUT", body: "payload", headers: { "content-type": "text/plain" } });
     assert.deepEqual(await echo.json(), { method: "PUT", search: "?q=1", body: "payload", type: "text/plain" });
@@ -192,7 +207,7 @@ test("server-rendered pages receive the exact query under every mount", async ()
     assert.equal(await current("/keys?status=unknown"), "All");
     assert.equal(await current("/keys?status=active&status=revoked"), "All");
     // Names Next uses internally must not change which page is rendered.
-    assert.match((await client.send("GET", "/providers?nxtPsection=models&section=models")).text, /<h1[^>]*>Providers</);
+    assert.match((await client.send("GET", "/usage?nxtPsection=logs&section=logs")).text, /<h1[^>]*>Usage</);
 
     const { page, problems } = await openPage();
     await page.goto(`${publicUrl}/login`);

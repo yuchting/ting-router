@@ -2,12 +2,22 @@ import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync } from 
 import { basename, dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { APPLICATION_ID, EPHEMERAL_TABLES, migrate, openDatabase, pragma, RESTORED_TABLES, validateDatabase } from "./database.ts";
+import { isModelAlias, isUpstreamModel } from "./providers.ts";
+import { isSealed } from "./secret-store.ts";
 import { isPasswordHash } from "./secrets.ts";
+import { parseProxyUrl, parseUpstreamUrl } from "./upstream-url.ts";
 import { InvalidPublicUrlError, parsePublicBaseUrl } from "../shared/mount.ts";
 
 export interface RestoreOptions {
   /** The operator accepts that revoked keys and an older admin password can become valid again. */
   acceptCredentialRollback: boolean;
+}
+
+export interface RestoreResult {
+  /** Where the replaced data was saved. */
+  previous: string | null;
+  /** The proxy in use before and after. Null means that requests go out directly. */
+  proxy: { before: string | null; after: string | null };
 }
 
 /** Writes a consistent single-file copy of a live database through SQLite's online backup API. */
@@ -24,7 +34,7 @@ export async function backupDatabase(databasePath: string, destination: string):
  * process can commit a write between the two. A running server sees either the
  * old or the new state; its writes wait and then apply to the new state.
  */
-export async function restoreDatabase(source: string, databasePath: string, options: RestoreOptions): Promise<{ previous: string | null }> {
+export async function restoreDatabase(source: string, databasePath: string, options: RestoreOptions): Promise<RestoreResult> {
   if (!options.acceptCredentialRollback) {
     throw new Error(
       "Restore also rolls back credentials: revoked API keys can become active again and an older admin password can return.\n" +
@@ -44,11 +54,13 @@ export async function restoreDatabase(source: string, databasePath: string, opti
         // Unlike a requested backup, this copy must succeed even when a stored value is unusable.
         await withSnapshot(databasePath, directory, (copy) => publish(copy, previous));
       }
-      for (const table of [...EPHEMERAL_TABLES, ...RESTORED_TABLES]) live.exec(`DELETE FROM main.${table}`);
+      const before = activeProxy(live);
+      for (const table of [...EPHEMERAL_TABLES, ...RESTORED_TABLES.toReversed()]) live.exec(`DELETE FROM main.${table}`);
       for (const table of RESTORED_TABLES) live.exec(`INSERT INTO main.${table} SELECT * FROM snapshot.${table}`);
       validateDatabase(live);
+      const after = activeProxy(live);
       live.exec("COMMIT");
-      return { previous };
+      return { previous, proxy: { before, after } };
     } finally {
       // Closing rolls back an unfinished transaction.
       live.close();
@@ -94,6 +106,11 @@ function hasContent(db: DatabaseSync): boolean {
   return RESTORED_TABLES.some((table) => db.prepare(`SELECT 1 FROM main.${table} LIMIT 1`).get() !== undefined);
 }
 
+function activeProxy(db: DatabaseSync): string | null {
+  const row = db.prepare("SELECT proxy_url FROM main.egress WHERE enabled = 1").get();
+  return row ? String(row.proxy_url) : null;
+}
+
 /** Rules the SQL schema cannot express: values that would break sign-in, keys or the mount. */
 function assertContent(path: string): void {
   const db = new DatabaseSync(path, { readOnly: true });
@@ -105,10 +122,40 @@ function assertContent(path: string): void {
     }
     const url = db.prepare("SELECT value FROM settings WHERE name = 'public_base_url'").get();
     if (url) parsePublicBaseUrl(JSON.parse(String(url.value)));
+    assertProviderContent(db);
   } catch (error) {
     if (error instanceof InvalidPublicUrlError) throw new Error("The database content is invalid: public base URL.", { cause: error });
     throw error;
   } finally {
     db.close();
   }
+}
+
+/** Whether credentials can be decrypted is not checked: the key file is kept apart from backups. */
+function assertProviderContent(db: DatabaseSync): void {
+  const check = (what: string, valid: () => boolean) => {
+    let ok = false;
+    try {
+      ok = valid();
+    } catch {
+      // Parsers throw on invalid values.
+    }
+    if (!ok) throw new Error(`The database content is invalid: ${what}.`);
+  };
+  for (const row of db.prepare("SELECT base_url, secret, headers FROM providers").iterate()) {
+    check("provider base URL", () => parseUpstreamUrl(row.base_url).href === row.base_url);
+    check("provider credential", () => [row.secret, row.headers].every((value) => value === null || isSealed(value)));
+  }
+  for (const row of db.prepare("SELECT alias, upstream_model FROM provider_models").iterate()) {
+    check("model alias", () => isModelAlias(row.alias));
+    check("provider model name", () => isUpstreamModel(String(row.upstream_model)));
+  }
+  const egress = db.prepare("SELECT enabled, proxy_url, credential, credential_required, test_url FROM egress").get();
+  if (!egress) return;
+  check("egress proxy", () => egress.proxy_url === null || parseProxyUrl(egress.proxy_url).href === egress.proxy_url);
+  check("egress credential", () => egress.credential === null || isSealed(egress.credential));
+  // A credential, or the note that one is missing, belongs to a proxy address, and both exclude each other.
+  check("egress credential without a proxy", () => egress.proxy_url !== null || (egress.credential === null && egress.credential_required === 0));
+  check("egress credential state", () => egress.credential === null || egress.credential_required === 0);
+  check("egress test URL", () => parseUpstreamUrl(egress.test_url).href === egress.test_url);
 }

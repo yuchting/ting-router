@@ -5,9 +5,13 @@ import { createAdminApi, publicUrlState, type Services } from "./admin-api.ts";
 import { AdminAuth } from "./admin-auth.ts";
 import { ApiKeys } from "./api-keys.ts";
 import type { Config } from "./config.ts";
+import { Egress } from "./egress.ts";
 import { createBoundary, sendError, type RequestContext } from "./http-boundary.ts";
+import { createInference, type InferenceLimits } from "./inference/gateway.ts";
+import { Providers } from "./providers.ts";
 import { PublicUrlSetting } from "./public-url.ts";
 import { sendRecoveryPage } from "./recovery-page.ts";
+import { SecretStore } from "./secret-store.ts";
 import { presentedSessions } from "./session-cookie.ts";
 import { classifyTransport, type Ingress } from "./transport.ts";
 
@@ -22,6 +26,7 @@ export interface TingServerOptions {
   renderer: Renderer;
   /** Tests add synthetic endpoints here. server/main.ts never does. */
   extraRoutes?: ((context: RequestContext) => Promise<boolean>) | undefined;
+  inferenceLimits?: Partial<InferenceLimits> | undefined;
 }
 
 const PAGE_PATHS = new Set([LOGIN_PATH, ...PAGES.map((page) => page.path)]);
@@ -31,16 +36,23 @@ export interface TingServers {
   direct: Server;
   /** For a TLS reverse proxy on this machine. Must listen on loopback only. */
   tlsProxy: Server;
+  /** Ends provider connections. Call it after both servers were closed. */
+  closeEgress(): Promise<void>;
 }
 
-export function createTingServer({ config, db, renderer, extraRoutes }: TingServerOptions): TingServers {
+export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits }: TingServerOptions): TingServers {
+  const secrets = new SecretStore(db, config.keyFile);
   const services: Services = {
     port: config.port,
     auth: new AdminAuth(db),
     keys: new ApiKeys(db),
     publicUrl: new PublicUrlSetting(db),
+    secrets,
+    providers: new Providers(db, secrets, config.privateUpstreams),
+    egress: new Egress(db, secrets, config.privateUpstreams),
   };
   const api = createAdminApi(services);
+  const inference = createInference(services, inferenceLimits);
   const transportOf = (req: IncomingMessage, ingress: Ingress) => classifyTransport(req, ingress, services.publicUrl.get(), config.port);
 
   const app = async (context: RequestContext, ingress: Ingress): Promise<void> => {
@@ -48,6 +60,8 @@ export function createTingServer({ config, db, renderer, extraRoutes }: TingServ
     if (extraRoutes && (await extraRoutes(context))) return;
     const transport = transportOf(req, ingress);
     if (path.startsWith("/api/")) return api(context, transport);
+    // The same transport rule as for admin access: API keys are credentials too.
+    if (path.startsWith("/v1/")) return inference(context, transport);
 
     const isAsset = path.startsWith("/_next/static/");
     if (!isAsset && !PAGE_PATHS.has(path)) return sendError(res, 404, "not_found", "Not found.");
@@ -90,7 +104,9 @@ export function createTingServer({ config, db, renderer, extraRoutes }: TingServ
       }),
     );
     server.maxConnections = 1_024;
+    // Without a limit on the number, which would hide later duplicates. The size limit remains.
+    server.maxHeadersCount = 0;
     return server;
   };
-  return { direct: createServer("direct"), tlsProxy: createServer("tls-proxy") };
+  return { direct: createServer("direct"), tlsProxy: createServer("tls-proxy"), closeEgress: () => services.egress.close() };
 }

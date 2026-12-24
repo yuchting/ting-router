@@ -40,12 +40,47 @@ const MIGRATIONS = [
     updated_at INTEGER NOT NULL
   ) STRICT;
   `,
+  // Never edit a released migration: databases are compared with this text.
+  `
+  CREATE TABLE providers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    format TEXT NOT NULL CHECK (format IN ('openai-chat', 'openai-responses', 'anthropic-messages')),
+    base_url TEXT NOT NULL,
+    secret BLOB,
+    headers BLOB,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE provider_models (
+    alias TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    upstream_model TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (provider_id, upstream_model)
+  ) STRICT;
+  CREATE TABLE egress (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    proxy_url TEXT,
+    credential BLOB,
+    test_url TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CHECK (enabled = 0 OR proxy_url IS NOT NULL)
+  ) STRICT;
+  `,
+  // Set when a proxy credential was discarded. The proxy must then not be used without one.
+  `
+  ALTER TABLE egress ADD COLUMN credential_required INTEGER NOT NULL DEFAULT 0
+    CHECK (credential_required IN (0, 1));
+  `,
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length;
 
-/** Copied by restore. */
-export const RESTORED_TABLES = ["admin", "api_keys", "settings"] as const;
+/** Copied by restore in this order: a table follows every table it references. */
+export const RESTORED_TABLES = ["admin", "api_keys", "settings", "providers", "provider_models", "egress"] as const;
 /** Sign-in state. Never part of a backup and always emptied by restore. */
 export const EPHEMERAL_TABLES = ["sessions", "bootstrap_token"] as const;
 

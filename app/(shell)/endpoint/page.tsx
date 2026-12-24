@@ -17,7 +17,9 @@ export default async function EndpointPage() {
             <dd><code data-testid="anthropic-base" className="break-all">{publicUrl.effective}</code></dd>
           </div>
         </dl>
-        <p className="mt-4 rounded bg-amber-100 p-3">These addresses are reserved. They do not answer inference requests in this release.</p>
+        <p className="mt-4">
+          Use an API key from this console and a public model name. Keys are accepted over the HTTPS public address and from this machine only.
+        </p>
         {!publicUrl.configured && <p className="mt-4">No public URL is configured, so the loopback default is shown.</p>}
       </Card>
     </>

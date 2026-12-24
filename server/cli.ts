@@ -2,8 +2,11 @@ import { join, resolve } from "node:path";
 import { AdminAuth } from "./admin-auth.ts";
 import { backupDatabase, restoreDatabase } from "./backup.ts";
 import { loadConfig } from "./config.ts";
-import { openDatabase } from "./database.ts";
+import { openDatabase, transaction } from "./database.ts";
+import { Egress } from "./egress.ts";
+import { Providers } from "./providers.ts";
 import { PublicUrlSetting } from "./public-url.ts";
+import { SecretStore } from "./secret-store.ts";
 
 const USAGE = `Usage: npm run admin -- <command>
 
@@ -13,18 +16,25 @@ const USAGE = `Usage: npm run admin -- <command>
   backup <file>          Write a consistent copy; safe while the server runs
   restore <file> --accept-credential-rollback
                          Replace the current data; the old data is kept beside it.
-                         Revoked keys and an older password can become valid again.`;
+                         Revoked keys and an older password can become valid again.
+                         Provider and proxy settings are replaced as well; a backup
+                         without proxy settings makes provider requests go out directly.
+  discard-provider-secrets --accept-secret-loss
+                         For a lost key file: delete all stored provider and proxy
+                         credentials and block what needed them until it is set up again.`;
 
 const ACCEPT_ROLLBACK = "--accept-credential-rollback";
+const ACCEPT_LOSS = "--accept-secret-loss";
 
 process.umask(0o077);
 
 async function main([command, argument, ...rest]: string[]): Promise<void> {
   const acceptCredentialRollback = command === "restore" && rest[0] === ACCEPT_ROLLBACK;
   if (acceptCredentialRollback) rest.shift();
-  const needsArgument = command === "set-public-url" || command === "backup" || command === "restore";
+  const needsArgument = command === "set-public-url" || command === "backup" || command === "restore" || command === "discard-provider-secrets";
   if (rest.length > 0 || needsArgument !== (argument !== undefined)) throw new Error(USAGE);
-  const databasePath = join(loadConfig(process.env).dataDir, "ting.db");
+  const config = loadConfig(process.env);
+  const databasePath = join(config.dataDir, "ting.db");
 
   switch (command) {
     case "bootstrap-token":
@@ -42,10 +52,35 @@ async function main([command, argument, ...rest]: string[]): Promise<void> {
       await backupDatabase(databasePath, resolve(argument!));
       return console.log(`Backup written to ${resolve(argument!)}`);
     case "restore": {
-      const { previous } = await restoreDatabase(resolve(argument!), databasePath, { acceptCredentialRollback });
+      const { previous, proxy } = await restoreDatabase(resolve(argument!), databasePath, { acceptCredentialRollback });
       console.log(`Restored.${previous ? ` Previous data: ${previous}` : ""}`);
+      withDatabase(databasePath, (db) => {
+        const state = new SecretStore(db, config.keyFile).state();
+        if (state !== "ready" && state !== "unused") {
+          console.error(`Provider credentials in this backup cannot be decrypted: the key file ${config.keyFile} is ${state}. Put the key file that belongs to the backup there.`);
+        }
+      });
+      console.log(`Provider requests now go out ${proxy.after ? `through the proxy ${proxy.after}` : "directly, without a proxy"}.`);
+      if (proxy.before !== proxy.after) {
+        console.error(`Before the restore they went out ${proxy.before ? `through the proxy ${proxy.before}` : "directly"}. A running server already uses the restored setting. Check it on the Settings page before clients send requests again.`);
+      }
       return console.log("The admin password and API keys are those of the backup. Change the password and revoke keys that should no longer work.");
     }
+    case "discard-provider-secrets":
+      if (argument !== ACCEPT_LOSS) throw new Error(USAGE);
+      return withDatabase(databasePath, (db) => {
+        const secrets = new SecretStore(db, config.keyFile);
+        const egress = new Egress(db, secrets, config.privateUpstreams);
+        const count = transaction(db, () => {
+          egress.discardCredential();
+          return new Providers(db, secrets, config.privateUpstreams).discardSecrets();
+        });
+        console.log(`Stored credentials deleted; ${count} providers were disabled.`);
+        const { enabled, credentialRequired } = egress.state();
+        if (credentialRequired) {
+          console.log(`The proxy credential was deleted too. ${enabled ? "All provider requests are blocked" : "The proxy cannot be enabled"} until you enter it again on the Settings page, or state there that the proxy needs none.`);
+        }
+      });
     default:
       throw new Error(USAGE);
   }

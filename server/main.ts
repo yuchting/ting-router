@@ -11,7 +11,7 @@ process.umask(0o077);
 const config = loadConfig(process.env);
 const db = openDatabase(join(config.dataDir, "ting.db"));
 const renderer = await loadRenderer();
-const { direct, tlsProxy } = createTingServer({ config, db, renderer });
+const { direct, tlsProxy, closeEgress } = createTingServer({ config, db, renderer });
 const listeners: Server[] = [];
 
 async function listen(server: Server, port: number, host: string): Promise<void> {
@@ -44,7 +44,7 @@ function stop(): void {
   stopping = true;
   const closed = listeners.map((server) => new Promise((resolve) => server.close(resolve)));
   void Promise.all(closed)
-    .then(() => renderer.close())
+    .then(() => Promise.all([renderer.close(), closeEgress()]))
     .finally(() => {
       db.close();
       process.exit(0);

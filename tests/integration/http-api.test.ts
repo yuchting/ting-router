@@ -170,10 +170,11 @@ test("internal Next routes and test fixtures are not exposed", async () => {
   const client = new Client(ting.origin);
   assert.equal((await client.send("GET", "/_next/static/chunks/a.js")).text, "asset");
   await client.login();
-  for (const path of ["/_next/image?url=x", "/_next/data/x.json", "/_next/static", "/_not-found", "/fixture/echo", "/v1/chat/completions", "/v1/models"]) {
+  for (const path of ["/_next/image?url=x", "/_next/data/x.json", "/_next/static", "/_not-found", "/fixture/echo", "/v1", "/v1/embeddings"]) {
     assert.equal((await client.send("GET", path)).status, 404, path);
   }
   assert.equal((await rawRequest(ting.origin, { path: "/_next/static/../../server/x" })).status, 400);
+  assert.equal((await client.send("GET", "/v1/models")).status, 401, "an admin session is not an inference credential");
 });
 
 test("credentials never reach process output", async (t) => {

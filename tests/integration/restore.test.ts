@@ -122,7 +122,7 @@ test("restore needs an explicit acknowledgment because it brings old credentials
 test("restore creates a missing private data directory", async () => {
   await backupDatabase(file, copy);
   const target = join(dir.path, "new", "nested", "ting.db");
-  assert.deepEqual(await restoreDatabase(copy, target, ACCEPT), { previous: null });
+  assert.deepEqual(await restoreDatabase(copy, target, ACCEPT), { previous: null, proxy: { before: null, after: null } });
   assert.equal(statSync(join(dir.path, "new", "nested")).mode & 0o077, 0);
   assert.equal(statSync(target).mode & 0o077, 0);
   assert.deepEqual(readdirSync(join(dir.path, "new", "nested")).filter((name) => !/-(wal|shm)$/.test(name)), ["ting.db"]);

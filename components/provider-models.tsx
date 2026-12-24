@@ -1,0 +1,141 @@
+"use client";
+
+import { useState } from "react";
+import type { DiscoveryResult, ModelTestResult, Provider } from "../shared/provider-types.ts";
+import type { EditorProps } from "./provider-editor.tsx";
+import { Button, Card, ErrorText, Field, Notice } from "./ui.tsx";
+import { formValue, request, useAction } from "./use-request.ts";
+
+interface Row {
+  selected: boolean;
+  alias: string;
+}
+
+const OUTCOMES: Record<DiscoveryResult["outcome"], string> = {
+  complete: "Discovery finished.",
+  partial: "Discovery was only partly successful.",
+  unsupported: "Discovery is not supported.",
+  failed: "Discovery failed.",
+};
+
+const TEST_OUTCOMES: Record<ModelTestResult["outcome"], string> = { passed: "Test passed", incomplete: "Test incomplete", failed: "Test failed" };
+
+const fromProvider = (provider: Provider) => new Map<string, Row>(provider.models.map(({ alias, upstreamModel }) => [upstreamModel, { selected: true, alias }]));
+
+/** Discovery only extends the list on screen. Saving stores the selected rows and nothing else. */
+export function ProviderModels({ provider, onChange }: EditorProps) {
+  const { busy, error, run } = useAction();
+  const [rows, setRows] = useState(() => fromProvider(provider));
+  const [filter, setFilter] = useState("");
+  const [message, setMessage] = useState<string | null>(null);
+  const [test, setTest] = useState<(ModelTestResult & { model: string }) | null>(null);
+
+  const visible = [...rows].filter(([model, { alias }]) => `${model}\n${alias}`.toLowerCase().includes(filter.trim().toLowerCase()));
+  const chosen = [...rows.values()].filter((row) => row.selected).length;
+  const allVisible = visible.length > 0 && visible.every(([, row]) => row.selected);
+  const edit = (models: readonly string[], change: Partial<Row>) =>
+    setRows((current) => {
+      const next = new Map(current);
+      for (const model of models) next.set(model, { selected: false, alias: "", ...next.get(model), ...change });
+      return next;
+    });
+
+  const discover = () =>
+    run(async () => {
+      setMessage(null);
+      const result = await request<DiscoveryResult>("POST", `providers/${provider.id}/discover`, {});
+      edit(result.models, {});
+      setMessage([OUTCOMES[result.outcome], `${result.models.length} models found.`, result.message].filter(Boolean).join(" "));
+    });
+  const save = () =>
+    run(async () => {
+      setMessage(null);
+      const models = [...rows].filter(([, row]) => row.selected).map(([upstreamModel, { alias }]) => ({ upstreamModel, ...(alias.trim() ? { alias: alias.trim() } : {}) }));
+      const result = await request<{ provider: Provider }>("PUT", `providers/${provider.id}/models`, { models });
+      setRows((current) => new Map([...[...current].map(([model]) => [model, { selected: false, alias: "" }] as const), ...fromProvider(result.provider)]));
+      onChange(result.provider);
+      setMessage(`Saved. ${models.length} models are public.`);
+    });
+  const runTest = (model: string) => {
+    if (!window.confirm(`Send a real request to "${model}"? The provider can bill it.`)) return;
+    void run(async () => {
+      setTest(null);
+      setTest({ model, ...(await request<ModelTestResult>("POST", `providers/${provider.id}/test`, { upstreamModel: model, acceptCost: true })) });
+    });
+  };
+
+  return (
+    <Card title="Models">
+      <p className="mb-4">
+        Clients see only the public names of the models you select. An empty public name is filled in when you save and then stays the same.
+      </p>
+      <div className="mb-4 flex flex-wrap items-end gap-2">
+        <Button quiet disabled={busy || !provider.credentialsReadable} onClick={() => void discover()}>Discover models</Button>
+        <form
+          method="post"
+          className="flex items-end gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const model = formValue(event.currentTarget, "model").trim();
+            if (model) edit([model], { selected: true });
+            event.currentTarget.reset();
+          }}
+        >
+          <Field label="Add a model name manually" name="model" maxLength={256} autoComplete="off" required />
+          <Button type="submit" quiet>Add</Button>
+        </form>
+      </div>
+      <ErrorText>{error}</ErrorText>
+      <p role="status">{message}</p>
+      {test && (
+        <Notice>
+          <span data-testid="model-test">
+            {TEST_OUTCOMES[test.outcome]} for {test.model}: {test.message} ({test.status === null ? "no response" : `status ${test.status}`}, {test.durationMs} ms)
+          </span>
+        </Notice>
+      )}
+      {rows.size === 0 ? (
+        <p className="my-4">No models yet. Discover them, or add names manually.</p>
+      ) : (
+        <>
+          <div className="my-4 flex flex-wrap items-end gap-4">
+            <Field label="Filter" type="search" value={filter} onChange={(event) => setFilter(event.target.value)} />
+            <label className="flex items-center gap-2 py-2">
+              <input type="checkbox" checked={allVisible} disabled={visible.length === 0} onChange={() => edit(visible.map(([model]) => model), { selected: !allVisible })} />
+              Select all shown ({visible.length})
+            </label>
+            <p className="py-2">{chosen} selected</p>
+          </div>
+          <div className="max-h-96 overflow-auto border border-slate-300">
+            <table className="w-full text-left">
+              <thead className="sticky top-0 bg-white">
+                <tr>{["Use", "Provider model", "Public name", "Test"].map((heading) => <th key={heading} scope="col" className="px-3 py-2">{heading}</th>)}</tr>
+              </thead>
+              <tbody>
+                {visible.map(([model, row]) => (
+                  <tr key={model} className="border-t border-slate-200">
+                    <td className="px-3 py-2"><input type="checkbox" aria-label={`Use ${model}`} checked={row.selected} onChange={() => edit([model], { selected: !row.selected })} /></td>
+                    <td className="px-3 py-2"><code className="break-all">{model}</code></td>
+                    <td className="px-3 py-2">
+                      <input
+                        aria-label={`Public name for ${model}`}
+                        className="w-full rounded border border-slate-500 px-2 py-1 disabled:bg-slate-100"
+                        value={row.alias}
+                        disabled={!row.selected}
+                        maxLength={128}
+                        placeholder="automatic"
+                        onChange={(event) => edit([model], { alias: event.target.value })}
+                      />
+                    </td>
+                    <td className="px-3 py-2"><Button quiet aria-label={`Test ${model}`} disabled={busy || !provider.credentialsReadable} onClick={() => runTest(model)}>Test</Button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+      <div className="mt-4"><Button disabled={busy} onClick={() => void save()}>Save models</Button></div>
+    </Card>
+  );
+}

@@ -11,7 +11,7 @@ test("defaults come from the real configuration loader", () => {
 
 test("host and port are configurable, including the IPv6 wildcard", () => {
   assert.deepEqual(loadConfig({ TING_HOST: "::", TING_PORT: "8080", TING_DATA_DIR: "/srv/ting" }), {
-    host: "::", port: 8080, tlsProxyPort: null, dataDir: "/srv/ting",
+    host: "::", port: 8080, tlsProxyPort: null, dataDir: "/srv/ting", keyFile: "/srv/ting/provider.key", privateUpstreams: new Set(),
   });
   assert.equal(loadConfig({ TING_HOST: "localhost" }).host, "localhost");
 });
@@ -24,4 +24,13 @@ test("invalid settings fail loudly", () => {
 test("the TLS proxy listener needs its own valid port", () => {
   assert.equal(loadConfig({ TING_TLS_PROXY_PORT: "9176" }).tlsProxyPort, 9176);
   for (const port of ["", "0", "x", "9175"]) assert.throws(() => loadConfig({ TING_TLS_PROXY_PORT: port }), /TING_TLS_PROXY_PORT/);
+});
+
+test("private upstreams are exact origins and the key file can live elsewhere", () => {
+  const config = loadConfig({ TING_PRIVATE_UPSTREAMS: "http://127.0.0.1:11434, https://10.0.0.5", TING_KEY_FILE: "/etc/ting/key" });
+  assert.deepEqual(config.privateUpstreams, new Set(["http://127.0.0.1:11434", "https://10.0.0.5"]));
+  assert.equal(config.keyFile, "/etc/ting/key");
+  for (const value of ["*", "127.0.0.1", "http://127.0.0.1/", "http://127.0.0.1/v1", "http://a@b", "socks5://a", "10.0.0.0/8"]) {
+    assert.throws(() => loadConfig({ TING_PRIVATE_UPSTREAMS: value }), /TING_PRIVATE_UPSTREAMS/, value);
+  }
 });

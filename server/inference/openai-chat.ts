@@ -1,0 +1,400 @@
+import { randomUUID } from "node:crypto";
+import {
+  assertNotEmpty, compactTexts, count, finishCalls, readTexts, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
+  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreToolChoice, type CoreTurn, type CoreUsage, type Dialect, type StreamDecoder, type StreamMonitor,
+} from "./core.ts";
+import type { JsonWork, StreamState } from "./budget.ts";
+import { incompleteStream, invalidParameter, invalidResponse, unsupportedOutput, unsupportedParameter, type GatewayError } from "./errors.ts";
+import { Fields, isEmpty, isObject, type JsonObject } from "./json.ts";
+import { providerFailure } from "../provider-client.ts";
+
+const DONE = sseMessage("[DONE]");
+const MAX_TOKENS = { min: 1, max: 100_000_000, integer: true };
+
+const FINISH: Record<string, CoreFinish> = { stop: "stop", length: "length", tool_calls: "tool_calls", content_filter: "refusal" };
+const FINISH_OUT: Record<CoreFinish, string> = { stop: "stop", length: "length", tool_calls: "tool_calls", refusal: "content_filter" };
+
+export const openaiChat: Dialect = {
+  protocol: "openai-chat",
+  endpoint: "/chat/completions",
+  modelsEndpoint: "/models",
+
+  checkNative: (body) => refuseFields(body),
+  isResult: (body) => Array.isArray(body.choices),
+  createMonitor,
+  decodeRequest,
+  encodeRequest,
+  decodeResult,
+
+  encodeResult({ blocks, finish, usage }, model) {
+    const calls = blocks.flatMap((block) => (block.type === "tool_call" ? [toolCall(block.id, block.name, block.arguments)] : []));
+    const text = blocks.map((block) => (block.type === "text" ? block.text : "")).join("");
+    return {
+      id: completionId(),
+      object: "chat.completion",
+      created: now(),
+      model,
+      choices: [{
+        index: 0,
+        message: { role: "assistant", content: text || null, refusal: null, ...(calls.length > 0 ? { tool_calls: calls } : {}) },
+        logprobs: null,
+        finish_reason: FINISH_OUT[finish],
+      }],
+      ...(usage ? { usage: encodeUsage(usage) } : {}),
+    };
+  },
+
+  createDecoder: (state) => new ChatDecoder(state),
+
+  createEncoder(model, clientBody) {
+    const base = { id: completionId(), object: "chat.completion.chunk", created: now(), model };
+    const includeUsage = isObject(clientBody.stream_options) && clientBody.stream_options.include_usage === true;
+    let started = false;
+    const chunk = (delta: JsonObject, finish: string | null = null) => {
+      const role = started ? {} : { role: "assistant" };
+      started = true;
+      return sseMessage({ ...base, choices: [{ index: 0, delta: { ...role, ...delta }, logprobs: null, finish_reason: finish }], ...(includeUsage ? { usage: null } : {}) });
+    };
+    return (event) => {
+      switch (event.type) {
+        case "text":
+          return chunk({ content: event.text });
+        case "tool_start":
+          return chunk({ tool_calls: [{ index: event.index, ...toolCall(event.id, event.name, "") }] });
+        case "tool_arguments":
+          return chunk({ tool_calls: [{ index: event.index, function: { arguments: event.text } }] });
+        case "finish": {
+          const last = includeUsage && event.usage ? sseMessage({ ...base, choices: [], usage: encodeUsage(event.usage) }) : "";
+          return chunk({}, FINISH_OUT[event.finish]) + last + DONE;
+        }
+      }
+    };
+  },
+
+  assess(body) {
+    if (body.error !== undefined && body.error !== null) throw providerFailure(null, body.error);
+    const [choice] = body.choices as unknown[];
+    if (isObject(choice) && choice.error !== undefined && choice.error !== null) throw providerFailure(null, choice.error);
+    if (!isObject(choice) || !isObject(choice.message)) throw invalidResponse();
+    if (choice.finish_reason === "length" || choice.finish_reason === "content_filter") return "incomplete";
+    if (choice.finish_reason !== "stop" && choice.finish_reason !== "tool_calls") throw invalidResponse();
+    return "complete";
+  },
+
+  errorBody: openaiError,
+  streamError: (error) => sseMessage(openaiError(error)),
+  // No output limit: newer and older servers disagree on the name of that field.
+  testBody: (model) => ({ model, messages: [{ role: "user", content: "Reply with the word OK." }] }),
+};
+
+export function openaiError({ status, code, message, param }: GatewayError): JsonObject {
+  const type = status === 429 ? "rate_limit_error" : status >= 500 ? "server_error" : "invalid_request_error";
+  return { error: { message, type, param, code } };
+}
+
+function completionId(): string {
+  return `chatcmpl-${randomUUID().replaceAll("-", "")}`;
+}
+
+function now(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function toolCall(id: string, name: string, args: string): JsonObject {
+  return { id, type: "function", function: { name, arguments: args } };
+}
+
+function encodeUsage({ input, output, cacheRead, reasoning }: CoreUsage): JsonObject {
+  return {
+    prompt_tokens: input,
+    completion_tokens: output,
+    total_tokens: input + output,
+    ...(cacheRead === undefined ? {} : { prompt_tokens_details: { cached_tokens: cacheRead } }),
+    ...(reasoning === undefined ? {} : { completion_tokens_details: { reasoning_tokens: reasoning } }),
+  };
+}
+
+function decodeUsage(value: unknown): CoreUsage | null {
+  if (!isObject(value)) return null;
+  const input = isObject(value.prompt_tokens_details) ? value.prompt_tokens_details : {};
+  const output = isObject(value.completion_tokens_details) ? value.completion_tokens_details : {};
+  return usageOf(count(value.prompt_tokens), count(value.completion_tokens), { cacheRead: count(input.cached_tokens), reasoning: count(output.reasoning_tokens) });
+}
+
+function createMonitor(state: StreamState): StreamMonitor {
+  /** Every choice seen so far, and whether it has a finish reason. */
+  const choices = new Map<unknown, boolean>();
+  let unfinished = 0;
+  const isFinished = () => choices.size > 0 && unfinished === 0;
+  return {
+    step({ data }, value) {
+      if (data === "[DONE]") {
+        if (!isFinished()) throw incompleteStream();
+        return "done";
+      }
+      if (!value) throw invalidResponse();
+      if (value.error !== undefined && value.error !== null) throw providerFailure(null, value.error);
+      for (const choice of Array.isArray(value.choices) ? (value.choices as unknown[]) : []) {
+        if (!isObject(choice)) throw invalidResponse();
+        const index = choice.index ?? 0;
+        if (!choices.has(index)) {
+          state.entry();
+          choices.set(index, false);
+          unfinished += 1;
+        }
+        // Some servers send an empty reason until the last chunk.
+        if (typeof choice.finish_reason !== "string" || choice.finish_reason === "" || choices.get(index)) continue;
+        choices.set(index, true);
+        unfinished -= 1;
+      }
+      return choices.size > 0 ? "open" : "waiting";
+    },
+    end() {
+      if (!isFinished()) throw incompleteStream();
+      return DONE;
+    },
+  };
+}
+
+function decodeRequest(body: JsonObject): CoreRequest {
+  const fields = new Fields(body, "");
+  fields.skip("model");
+  const stream = fields.boolean("stream") ?? false;
+  const streamOptions = fields.take("stream_options");
+  if (streamOptions !== undefined) {
+    const options = new Fields(streamOptions, "stream_options");
+    options.boolean("include_usage");
+    options.neutral("include_obfuscation", (value) => value === false);
+    options.finish();
+  }
+  const newLimit = fields.number("max_completion_tokens", MAX_TOKENS);
+  const oldLimit = fields.number("max_tokens", MAX_TOKENS);
+  if (newLimit !== undefined && oldLimit !== undefined && newLimit !== oldLimit) throw invalidParameter("max_tokens", "contradicts max_completion_tokens");
+  const request: CoreRequest = {
+    stream,
+    ...decodeMessages(fields.list("messages")),
+    tools: fields.list("tools").map((tool, index) => decodeTool(new Fields(tool, `tools[${index}]`))),
+    toolChoice: decodeToolChoice(fields),
+    parallelTools: fields.boolean("parallel_tool_calls"),
+    maxTokens: newLimit ?? oldLimit,
+    temperature: fields.number("temperature", { min: 0, max: 2 }),
+    topP: fields.number("top_p", { min: 0, max: 1 }),
+    stop: decodeStop(fields),
+  };
+  fields.neutral("n", (value) => value === 1);
+  fields.neutral("store", (value) => value === false);
+  fields.neutral("logprobs", (value) => value === false);
+  for (const name of ["frequency_penalty", "presence_penalty", "top_logprobs"]) fields.neutral(name, (value) => value === 0);
+  fields.neutral("response_format", (value) => isObject(value) && value.type === "text");
+  for (const name of ["modalities", "logit_bias", "metadata"]) {
+    fields.neutral(name, (value) => (name === "modalities" ? JSON.stringify(value) === '["text"]' : isEmpty(value)));
+  }
+  fields.finish();
+  return request;
+}
+
+function decodeMessages(messages: unknown[]): { system: string[]; turns: CoreTurn[] } {
+  const system: string[] = [];
+  const turns: CoreTurn[] = [];
+  for (const [index, entry] of messages.entries()) {
+    const message = new Fields(entry, `messages[${index}]`);
+    const role = message.take("role");
+    switch (role) {
+      case "system":
+      case "developer":
+        // Other protocols have one place for instructions, before the conversation.
+        if (turns.length > 0) throw message.unsupported("role");
+        system.push(...readTexts(message, "content", ["text"]));
+        break;
+      case "user": {
+        const blocks = textBlocks(readTexts(message, "content", ["text"]));
+        assertNotEmpty(blocks, message);
+        turns.push({ role, blocks });
+        break;
+      }
+      case "assistant": {
+        const calls = message.list("tool_calls").map((entry, position) => {
+          const call = new Fields(entry, `${message.path}.tool_calls[${position}]`);
+          if (call.take("type") !== "function") throw call.unsupported("type");
+          call.skip("index");
+          const target = new Fields(call.take("function"), call.at("function"));
+          const block = { type: "tool_call" as const, id: call.string("id"), name: target.string("name"), arguments: target.string("arguments") };
+          target.finish();
+          call.finish();
+          return block;
+        });
+        const blocks = [...textBlocks(readTexts(message, "content", ["text"])), ...calls];
+        assertNotEmpty(blocks, message);
+        for (const name of ["annotations", "refusal"]) message.neutral(name, isEmpty);
+        turns.push({ role, blocks });
+        break;
+      }
+      case "tool": {
+        const result = { type: "tool_result" as const, id: message.string("tool_call_id"), texts: readTexts(message, "content", ["text"]) };
+        const last = turns.at(-1);
+        if (last?.role === "tool") last.blocks.push(result);
+        else turns.push({ role, blocks: [result] });
+        break;
+      }
+      default:
+        throw message.unsupported("role");
+    }
+    message.finish();
+  }
+  if (turns.length === 0) throw invalidParameter("messages", "must contain a user or assistant message");
+  return { system, turns };
+}
+
+function decodeTool(tool: Fields): CoreTool {
+  if (tool.take("type") !== "function") throw tool.unsupported("type");
+  const target = new Fields(tool.take("function"), tool.at("function"));
+  const description = target.take("description");
+  if (description !== undefined && typeof description !== "string") throw target.invalid("description", "must be a string");
+  const parameters = target.take("parameters") ?? { type: "object", properties: {} };
+  if (!isObject(parameters)) throw target.invalid("parameters", "must be an object");
+  const strict = target.boolean("strict");
+  const result: CoreTool = { name: target.string("name"), parameters, ...(description === undefined ? {} : { description }), ...(strict === undefined ? {} : { strict }) };
+  target.finish();
+  tool.finish();
+  return result;
+}
+
+function decodeToolChoice(fields: Fields): CoreToolChoice | undefined {
+  const value = fields.take("tool_choice");
+  if (value === undefined || value === "auto" || value === "none" || value === "required") return value;
+  if (!isObject(value) || value.type !== "function") throw fields.unsupported("tool_choice");
+  const choice = new Fields(value, "tool_choice");
+  choice.skip("type");
+  const target = new Fields(choice.take("function"), "tool_choice.function");
+  const name = target.string("name");
+  target.finish();
+  choice.finish();
+  return { name };
+}
+
+function decodeStop(fields: Fields): string[] | undefined {
+  const value = fields.take("stop");
+  if (value === undefined) return undefined;
+  const stop = typeof value === "string" ? [value] : value;
+  if (!Array.isArray(stop) || !stop.every((entry): entry is string => typeof entry === "string")) throw fields.invalid("stop", "must be a string or a list of strings");
+  return stop.length > 0 ? stop : undefined;
+}
+
+function encodeRequest(request: CoreRequest, model: string): JsonObject {
+  const messages: JsonObject[] = [];
+  if (request.system.length > 0) messages.push({ role: "system", content: compactTexts(request.system, "text") });
+  for (const turn of request.turns) {
+    if (turn.role === "tool") {
+      for (const { id, texts } of turn.blocks) messages.push({ role: "tool", tool_call_id: id, content: compactTexts(texts, "text") });
+      continue;
+    }
+    const texts: string[] = [];
+    const calls: JsonObject[] = [];
+    for (const block of turn.blocks) {
+      if (block.type === "tool_call") calls.push(toolCall(block.id, block.name, block.arguments || "{}"));
+      else if (calls.length > 0) throw unsupportedParameter("assistant text after a tool call");
+      else texts.push(block.text);
+    }
+    messages.push({ role: turn.role, content: texts.length > 0 ? compactTexts(texts, "text") : null, ...(calls.length > 0 ? { tool_calls: calls } : {}) });
+  }
+  const { toolChoice } = request;
+  return {
+    model,
+    messages,
+    ...(request.tools.length > 0 ? { tools: request.tools.map((tool) => ({ type: "function", function: tool })) } : {}),
+    ...(toolChoice === undefined ? {} : { tool_choice: typeof toolChoice === "string" ? toolChoice : { type: "function", function: toolChoice } }),
+    ...(request.parallelTools === undefined ? {} : { parallel_tool_calls: request.parallelTools }),
+    // The older name: servers that do not know it are rare, and those that dropped it refuse it openly.
+    ...(request.maxTokens === undefined ? {} : { max_tokens: request.maxTokens }),
+    ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
+    ...(request.topP === undefined ? {} : { top_p: request.topP }),
+    ...(request.stop === undefined ? {} : { stop: request.stop }),
+    ...(request.stream ? { stream: true, stream_options: { include_usage: true } } : {}),
+  };
+}
+
+function decodeFinish(value: unknown): CoreFinish {
+  const finish = typeof value === "string" && Object.hasOwn(FINISH, value) ? FINISH[value] : undefined;
+  if (!finish) throw unsupportedOutput(`finish_reason ${String(value).slice(0, 40)}`);
+  return finish;
+}
+
+function decodeResult(body: JsonObject, json: JsonWork): CoreResult {
+  const choices = body.choices as unknown[];
+  if (choices.length !== 1) throw unsupportedOutput(`${choices.length} choices`);
+  const choice = new Fields(choices[0], "choices[0]", "output");
+  const message = new Fields(choice.take("message"), "message", "output");
+  message.skip("role");
+  const refusal = readTexts(message, "refusal", [], "output");
+  const blocks: CoreResult["blocks"] = textBlocks([...readTexts(message, "content", ["text"], "output"), ...refusal]);
+  for (const [index, entry] of message.list("tool_calls").entries()) {
+    const call = isObject(entry) && isObject(entry.function) ? entry.function : {};
+    const id = isObject(entry) ? entry.id : undefined;
+    if (typeof id !== "string" || typeof call.name !== "string" || typeof (call.arguments ?? "") !== "string") throw unsupportedOutput(`tool_calls[${index}]`);
+    blocks.push({ type: "tool_call", id, name: call.name, arguments: (call.arguments as string | undefined) ?? "" });
+  }
+  message.finish();
+  const finish = refusal.length > 0 ? "refusal" : decodeFinish(choice.take("finish_reason"));
+  return { ...finishCalls(blocks, finish, json), usage: decodeUsage(body.usage) };
+}
+
+class ChatDecoder implements StreamDecoder {
+  private readonly tools: ToolSequence;
+  /** Latest call of each provider index. */
+  private readonly calls = new Map<unknown, { position: number; id: unknown }>();
+  private lastId: unknown = null;
+  private finish: CoreFinish | null = null;
+  private refused = false;
+  private usage: CoreUsage | null = null;
+
+  constructor(state: StreamState) {
+    this.tools = new ToolSequence(state);
+  }
+
+  step({ data }: { data: string }, chunk: JsonObject | null): CoreEvent[] {
+    if (data === "[DONE]") return this.end();
+    if (!chunk) throw invalidResponse();
+    if (chunk.error !== undefined && chunk.error !== null) throw providerFailure(null, chunk.error);
+    // Usage can come with the last choice or in a chunk of its own.
+    this.usage = decodeUsage(chunk.usage) ?? this.usage;
+    const events: CoreEvent[] = [];
+    for (const entry of Array.isArray(chunk.choices) ? (chunk.choices as unknown[]) : []) {
+      if (!isObject(entry) || (entry.index ?? 0) !== 0) throw unsupportedOutput("more than one choice");
+      if (entry.delta !== undefined && entry.delta !== null) events.push(...this.delta(new Fields(entry.delta, "delta", "output")));
+      if (entry.finish_reason !== undefined && entry.finish_reason !== null && entry.finish_reason !== "") this.finish = decodeFinish(entry.finish_reason);
+    }
+    return events;
+  }
+
+  end(): CoreEvent[] {
+    if (!this.finish) throw incompleteStream();
+    return this.tools.finish(this.refused ? "refusal" : this.finish, this.usage);
+  }
+
+  private delta(delta: Fields): CoreEvent[] {
+    delta.skip("role");
+    const refusal = readTexts(delta, "refusal", [], "output");
+    this.refused ||= refusal.length > 0;
+    const events = [...readTexts(delta, "content", ["text"], "output"), ...refusal].flatMap((text) => this.tools.text(text));
+    for (const entry of delta.list("tool_calls")) {
+      if (!isObject(entry)) throw unsupportedOutput("tool_calls");
+      const call = isObject(entry.function) ? entry.function : {};
+      // Some servers omit the index or use one index for all calls, others repeat ID and name in every chunk.
+      const known = this.calls.get(entry.index);
+      const otherId = Boolean(entry.id) && entry.id !== (entry.index === undefined ? this.lastId : known?.id);
+      const isNew = entry.index === undefined ? !this.tools.started || otherId : !known || (otherId && Boolean(call.name));
+      if (isNew) {
+        events.push(...this.tools.start(entry.id, call.name));
+        if (entry.index !== undefined) this.calls.set(entry.index, { position: this.tools.current, id: entry.id });
+        this.lastId = entry.id;
+      }
+      const position = entry.index === undefined ? this.tools.current : this.calls.get(entry.index)!.position;
+      if (call.arguments !== undefined && call.arguments !== null) {
+        if (typeof call.arguments !== "string") throw unsupportedOutput("tool call arguments");
+        events.push(...this.tools.arguments(position, call.arguments));
+      }
+    }
+    delta.finish();
+    return events;
+  }
+}

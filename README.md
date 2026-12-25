@@ -1,13 +1,23 @@
 # ting-router
 
-A self-hosted AI router with an admin console whose public address can change at runtime.
+A self-hosted personal AI API router with a web admin console whose public URL and mount prefix can change at runtime without rebuilding.
 
-**Status: early release.** You can connect API providers and use their models through OpenAI- and Anthropic-compatible endpoints. A Combo tries several models in a fixed order under one name. The console shows usage, costs at prices that you enter, and a log of events.
+It runs as a single Node.js process backed by SQLite, exposing OpenAI- and Anthropic-compatible endpoints in front of API-key providers and supported OAuth account routes.
+
+## Features
+
+- **Unified OpenAI and Anthropic endpoints**: Exposes `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, and `POST /v1/messages` with same-protocol passthrough and explicit cross-protocol translation for text and function tools. Unsupported options are refused with clear errors rather than silently dropped.
+- **API providers and OAuth accounts**: Connect API-key providers with model discovery, manual model entry, live model tests, and custom header rules. Sign in to 8 OAuth vendor routes via device code or `localhost`-redirect URL paste (with a risk notice for unofficial subscription sessions) and check on-demand limits in the Quota tracker.
+- **Ordered Combos and session-pinned Context Modifiers**: Alias an ordered fallback list of models under one public name; once output starts, a Combo never switches models. Context Modifier profiles, immutable revisions, and per-session pinning are active (built-in compression rules are not included in this release).
+- **Runtime public URL and path prefix**: Serve the same build at `/`, `/ting`, or another prefix, and switch at runtime from `/setup`, Settings, or the CLI. `/setup` stays reachable at the server root for recovery.
+- **Usage, pricing, and bounded logs**: Tracks requests and individual Combo attempts separately, estimates costs from versioned USD prices you enter (reporting unknown counts and prices as unknown, never zero), records a structured Console log, and stores opt-in redacted Detail logs in a separate `history.db`.
+- **Security and egress control**: Single-admin password auth with a one-time bootstrap token, scoped inference API keys, AES-256-GCM encrypted credentials using a separate `provider.key` file, response credential-leak protection, and an optional global SOCKS5 or HTTPS outgoing proxy with no direct fallback.
 
 ## Requirements
 
 - Node.js 24 LTS (24.12 or newer)
-- A test browser and `openssl`, only to run the tests (see [Development](#development))
+- Linux, Bash 4.4, Git, and `flock` / `setsid` from util-linux (only for [`sop.sh`](#one-user-one-command))
+- A test browser and `openssl` only to run the test suite (see [Architecture](docs/architecture.md#testing-ci-and-doc-coupled-checks))
 
 ## Install and start
 
@@ -17,29 +27,27 @@ npm run build
 npm start
 ```
 
-`npm start` and `npm run admin` take the variables below from the environment and from the optional file [`.env`](#settings-in-env) at the top of the checkout. The environment wins. Without the file, Node.js says that it was not found and goes on.
+`npm start` and `npm run admin` read the variables below from the environment and from the optional [`.env`](#settings-in-env) file at the top of the checkout. Environment variables win. Without `.env`, Node.js notes that the file was not found and continues.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `TING_HOST` | `127.0.0.1` | Listen address. `0.0.0.0` or `::` opens the port on every interface, [without encryption](#network-access-and-encryption). |
 | `TING_PORT` | `9175` | Listen port |
 | `TING_TLS_PROXY_PORT` | not set | Optional [extra listener](#the-extra-listener-for-tls-proxies) on `127.0.0.1` for a TLS reverse proxy, for example `9176` |
-| `TING_DATA_DIR` | `./data` | Directory of the SQLite databases `ting.db` and `history.db`. A relative path counts from the top of the checkout. |
-| `TING_HISTORY_DIR` | the data directory | Directory of `history.db`. On a file system of its own, usage and logs [cannot use up the space](docs/usage.md#disk-space) of `ting.db`. |
-| `TING_KEY_FILE` | `provider.key` in the data directory | Key that encrypts provider credentials |
-| `TING_PRIVATE_UPSTREAMS` | not set | Exact origins of providers on plain HTTP or non-public addresses, for example `http://127.0.0.1:11434` |
+| `TING_DATA_DIR` | `./data` | Directory of `ting.db` and `history.db`. A relative path counts from the top of the checkout. |
+| `TING_HISTORY_DIR` | the data directory | Directory of `history.db`. On its own file system, usage and logs [cannot fill the disk](docs/usage.md#disk-space) of `ting.db`. |
+| `TING_KEY_FILE` | `provider.key` in the data directory | Key that encrypts provider, account, and proxy credentials |
+| `TING_PRIVATE_UPSTREAMS` | not set | Comma-separated exact origins of providers on plain HTTP or non-public addresses, for example `http://127.0.0.1:11434` |
 
-By default, only the machine itself can connect. Earlier versions listened on every interface; set `TING_HOST` if other machines have to reach the port. Read [Network access and encryption](#network-access-and-encryption) first.
+By default, only the local machine can connect. Read [Network access and encryption](#network-access-and-encryption) before exposing the port to a LAN.
 
-For one user on one machine, [`sop.sh`](#one-user-one-command) does the build, the start, and later updates.
-
-[Deployment](docs/deployment.md) describes a permanent installation with systemd: a service user, absolute data paths, upgrades, and rollback.
+For one user on one machine, [`sop.sh`](#one-user-one-command) handles builds, starts, backups, and updates. For a permanent server setup with systemd, a service user, absolute paths, upgrades, and rollback, see [Deployment](docs/deployment.md).
 
 ## One user, one command
 
-`sop.sh` runs this checkout as your own user, without root and without systemd. It needs Linux, Bash 4.4, Git, and `flock` and `setsid` from util-linux.
+`sop.sh` runs this checkout as your own user, without root and without systemd.
 
-For the first deployment, create the settings file at the top of the checkout, then start. **If there is a `.env` already, skip the `cp` and edit that file.**
+For the first deployment, copy the sample settings file at the top of the checkout and start. **If `.env` already exists, skip `cp` and edit it instead.**
 
 ```sh
 cp deploy/.env_example .env
@@ -56,23 +64,23 @@ cp deploy/.env_example .env
 
 | Command | What it does |
 | --- | --- |
-| `build` | Builds the current source, unless that was done already. The running server is not touched. |
-| `start` | Builds if needed, starts, and waits until the server is healthy. If an older release runs, it refuses and points to `restart`. |
-| `restart` | Builds while the old release goes on serving, backs up `ting.db` and the key file, then switches. If the new release is not healthy, the earlier one is started again and the command fails. |
-| `stop` | Lets the server finish. After 30 seconds it sends SIGKILL, says so, and fails. |
-| `status` | Shows release, source, paths, log, and health. It ends with 0 if the server is healthy, 3 if it is stopped, and 1 if it does not answer or on an error. |
+| `build` | Builds the current source unless already built. Does not touch a running server. |
+| `start` | Builds if needed, starts, and waits until healthy. Refuses and points to `restart` if an older release is running. |
+| `restart` | Builds while the old release keeps serving, backs up `ting.db` and the key file, then switches. Restarts the earlier release and fails if the new one is not healthy. |
+| `stop` | Lets the server finish. Sends `SIGKILL` after 30 seconds, reports it, and fails. |
+| `status` | Shows release, source, paths, log, and health. Exits `0` if healthy, `3` if stopped, and `1` on error or no response. |
 
-The other commands end with 0 or 1, and wrong usage with 2. Only one of them works at a time; a second one is refused.
+The other commands exit `0` or `1`, and wrong usage exits `2`. Only one command runs at a time; a second one is refused.
 
-**Any change of a tracked file, or of an untracked one that Git does not ignore, makes a new release,** committed or not. After `git pull` or an edit, run `./sop.sh restart`.
+**Any change to a tracked file, or to an untracked file not ignored by Git, creates a new release**, committed or not. After `git pull` or an edit, run `./sop.sh restart`.
 
-Everything is kept in `./data` of the checkout, which Git ignores: the databases and the key, `releases/` with the links `current` and `previous`, `backups/`, `log/server.log`, `log/build.log`, and `run/` with the PID file and the lock. **Deleting the checkout or running `git clean -x` deletes all of it, also the backups.** Keep copies of important backups elsewhere. Nothing in `data/` is ever part of a release, even if it was added to Git. Each release has its own `node_modules` and takes about 600 MB. The releases `current` and `previous` are kept, and two older ones.
+All state lives in `./data` (ignored by Git): databases, `provider.key`, `releases/` with `current` and `previous`, `backups/`, `log/server.log`, `log/build.log`, and `run/` with the PID file and lock. **Deleting the checkout or running `git clean -x` deletes everything, including backups.** Copy important backups elsewhere. Each release carries its own `node_modules` (~600 MB); `current`, `previous`, and two older releases are kept by default.
 
-`./sop.sh status` shows the data directory in use, or while stopped, the one for the next start.
+`./sop.sh status` shows the data directory in use (or the one for the next start while stopped).
 
 ### Coming from ~/.local/share/ting-router
 
-Earlier versions kept their releases, backups, logs, and PID file in `~/.local/share/ting-router`. `sop.sh` does not look there, and never moves, copies, or deletes anything there. **A server that was started from there goes on running, but `status` says `stopped`, and `stop` and `restart` do not reach it.** Stop it yourself before the first start with the new layout:
+Earlier versions kept releases, backups, logs, and the PID file in `~/.local/share/ting-router`. `sop.sh` does not look there and never moves, copies, or deletes anything there. **A server started from that directory keeps running, but `status` reports `stopped`, and `stop`/`restart` do not reach it.** Stop it first:
 
 ```sh
 TING_SOP_HOME="$HOME/.local/share/ting-router" ./sop.sh status
@@ -80,13 +88,13 @@ TING_SOP_HOME="$HOME/.local/share/ting-router" ./sop.sh stop
 ./sop.sh start
 ```
 
-**The data directory is a separate setting.** While the old server runs, the first line shows its directory as `Data:`. If it is stopped already, look yourself: the earliest versions used `~/.local/share/ting-router/data`. If the directory is not `./data` of the checkout, set `TING_DATA_DIR` in `.env` to its absolute path before the start; otherwise a new, empty database is opened in `./data`. If `TING_HISTORY_DIR` or `TING_KEY_FILE` was set, keep it too.
+**The data directory is configured separately.** While the old server runs, `status` prints it as `Data:`. If it is stopped, check manually (the earliest versions used `~/.local/share/ting-router/data`). If it is not `./data`, set `TING_DATA_DIR` in `.env` to its absolute path before starting; otherwise a new, empty database is opened in `./data`. Preserve `TING_HISTORY_DIR` and `TING_KEY_FILE` as well if set.
 
-The first start with an existing database says that no earlier release could write the backup, and writes it with the new release. The old backups and logs stay where they are.
+The first start against an existing database notes that no earlier release could write the backup, and creates one with the new release. Old backups and logs stay where they were.
 
 ### Settings in .env
 
-`.env` at the top of the checkout is the only settings file of `sop.sh`, and it is optional. [`deploy/.env_example`](deploy/.env_example) is the sample. The following lines open the port to a LAN:
+`.env` at the top of the checkout is the only settings file read by `sop.sh` (see [`deploy/.env_example`](deploy/.env_example)). For example, to bind a LAN address:
 
 ```sh
 TING_HOST=192.168.1.4
@@ -94,30 +102,28 @@ TING_PORT=9175
 TING_DATA_DIR=./data
 ```
 
-- The file takes plain `NAME=value` lines, without quotes or `#` in a value. `sop.sh` allows only the variables [above](#install-and-start) and below. For a default, leave out the whole line, not only the value.
-- It is never executed, Git ignores it, and it is not copied into releases.
-- Exported variables win over it.
-- A relative `TING_DATA_DIR` counts from the checkout, wherever `sop.sh` is started. Other paths must be absolute.
-- New settings apply at the next `restart`.
-- `sop.env`, the file of earlier versions, is not read. Copy what you need into `.env` yourself.
+- Use plain `NAME=value` lines without quotes or `#` in values. Only the variables [above](#install-and-start) and below are accepted. Leave out the whole line to use a default.
+- `.env` is never executed, is ignored by Git, and is not copied into releases. Exported environment variables win.
+- A relative `TING_DATA_DIR` resolves from the checkout regardless of working directory; other paths must be absolute.
+- Changes take effect on the next `restart`. The legacy `sop.env` file is ignored.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `TING_SOP_HOME` | `data` in the checkout | Absolute path of the directory of releases, backups, logs, and PID file. Either in `data`, by its real path, or outside the checkout and not around it. It does not change `TING_DATA_DIR`. |
-| `TING_SOP_START_TIMEOUT` | `60` | Seconds until a new server must be healthy |
-| `TING_SOP_STOP_TIMEOUT` | `30` | Seconds until SIGKILL. A regular stop can take more than 10. |
+| `TING_SOP_HOME` | `data` in the checkout | Absolute path for releases, backups, logs, and PID file (inside `data`, or outside and not enclosing the checkout). Does not change `TING_DATA_DIR`. |
+| `TING_SOP_START_TIMEOUT` | `60` | Seconds to wait for a new server to become healthy |
+| `TING_SOP_STOP_TIMEOUT` | `30` | Seconds before `SIGKILL` on stop |
 | `TING_SOP_KEEP_RELEASES` | `2` | Older releases to keep besides `current` and `previous` |
 | `TING_SOP_KEEP_BACKUPS` | `10` | Backups to keep |
-| `TING_SOP_LOG_MAX_BYTES` | `10000000` | A larger log is renamed at the next start. Two old ones are kept. |
+| `TING_SOP_LOG_MAX_BYTES` | `10000000` | Rotate the log at the next start once larger than this (two old logs kept) |
 
 Limits:
 
-- **It is not a supervisor.** Nothing starts the server again after a crash or a reboot. Use the [systemd deployment](docs/deployment.md) if you need that.
-- Requests are interrupted during a switch, and the log is only rotated at a start.
-- A backup is made only before another release opens an existing database. What is written between the backup and the stop is not in it, and neither are usage and logs. It holds the key together with what the key encrypts, so keep it private.
-- **An older release cannot open a database that a newer one has upgraded.** Then the automatic return fails too, and nothing runs. Either correct the source and start again, or go back to the backup.
+- **Not a supervisor**: crashes and reboots are not automatically restarted. Use [systemd](docs/deployment.md) for that.
+- Requests are interrupted during a switch, and logs rotate only on start.
+- Automatic backups run only before another release opens an existing database; writes between backup and stop, usage, and logs are excluded. Backups contain the key file alongside encrypted data, so store them privately.
+- **Older releases cannot open a database upgraded by a newer one.** Automatic rollback also fails in that case; either fix the source and start again, or restore the backup.
 
-To go back, first read what is lost under [Rollback to another schema](docs/deployment.md#rollback-to-another-schema). The `manifest` of the backup names the release and, as `data=`, the data directory. Compare that with `Data:` in `./sop.sh status`. Stop the server, then restore with that release and that directory. Begin at the top of the checkout:
+To roll back, read [Rollback to another schema](docs/deployment.md#rollback-to-another-schema) first. Check `release=` and `data=` in the backup's `manifest` against `Data:` in `./sop.sh status`. Stop the server, then restore with that release and directory from the top of the checkout:
 
 ```sh
 DATA=/PATH/OF/THE/DATA
@@ -127,69 +133,61 @@ cd "$STATE/releases/RELEASE"
 TING_DATA_DIR="$DATA" npm run admin -- restore "$STATE/backups/BACKUP/ting.db" --accept-credential-rollback
 ```
 
-If you use `TING_KEY_FILE`, set it for the last command too. If you use `TING_SOP_HOME`, that directory is `STATE`.
+Pass `TING_KEY_FILE` too if customized, and set `STATE` to `TING_SOP_HOME` if used.
 
-**Before you check out an older source, stop the server with the current `sop.sh`, and export your settings,** with the data directory as an absolute path: `export TING_DATA_DIR=/PATH/OF/THE/DATA`. Older versions do not read `.env`. They use `~/.local/share/ting-router`, so they do not see a server, releases, or backups in `./data`, and without the variable they open the database there, which can be empty.
-
-If that release is from before HTTP ingress (commit `390df25` or older), it cannot use an `http://` LAN address and needs its old HTTPS address, `TING_TLS_PROXY_PORT`, and proxy rule. [Restore these settings](docs/deployment.md#return-to-a-release-from-before-http-ingress) before the start, and export `TING_TLS_PROXY_PORT`, `TING_PORT`, and `TING_HOST=127.0.0.1` too.
-
-Check out the source of that release, whose commit is in the `manifest` too, and run `./sop.sh start`. If it was built with uncommitted changes, they are needed as well; `data/releases/RELEASE` holds a copy of the source.
+**Before checking out an older source, stop the server with the current `sop.sh` and export `TING_DATA_DIR=/PATH/OF/THE/DATA` (absolute).** Older versions do not read `.env` and default to `~/.local/share/ting-router`. If rolling back to commit `390df25` or older (before HTTP ingress), follow [Return to a release from before HTTP ingress](docs/deployment.md#return-to-a-release-from-before-http-ingress) and also export `TING_TLS_PROXY_PORT`, `TING_PORT`, and `TING_HOST=127.0.0.1`. Then check out the commit listed in `manifest` (plus any uncommitted changes saved in `data/releases/RELEASE`) and run `./sop.sh start`.
 
 ## Network access and encryption
 
-ting-router speaks plain HTTP and does not encrypt anything itself. By default it listens on `127.0.0.1` only. There are three ways to use it:
+ting-router speaks plain HTTP and does not terminate TLS itself. It binds to `127.0.0.1` by default:
 
-| Way | Settings |
+| Mode | Settings |
 | --- | --- |
-| On the server itself, or through an SSH tunnel | none; open `http://127.0.0.1:9175` |
-| [HTTPS reverse proxy](#https-with-a-reverse-proxy) on the same machine | keep `TING_HOST=127.0.0.1`, send the proxy to `TING_PORT`, and configure the `https://` public URL |
-| [Directly from a LAN](#plain-http-in-a-lan) over plain HTTP | set `TING_HOST` to the LAN address, or to `0.0.0.0` or `::`, and preferably configure an `http://` public URL |
+| Local machine or SSH tunnel | Default; open `http://127.0.0.1:9175` |
+| [HTTPS reverse proxy](#https-with-a-reverse-proxy) on the same host | Keep `TING_HOST=127.0.0.1`, proxy to `TING_PORT`, and set an `https://` public URL |
+| [Plain HTTP in a LAN](#plain-http-in-a-lan) | Set `TING_HOST` to a LAN IP, `0.0.0.0`, or `::`, and preferably set an `http://` public URL |
 
-**Over plain HTTP, everyone on the network between can read and change everything: the admin password, sessions, bootstrap tokens, API keys, prompts, and answers.** Sign-in and keys are still required, but they do not protect against that. TLS is your responsibility. Use HTTPS or an SSH tunnel on every network that you do not fully trust, and never open the port to the internet.
+**Over plain HTTP, anyone on the network path can read and modify passwords, sessions, bootstrap tokens, API keys, prompts, and answers.** Use HTTPS or an SSH tunnel on any network you do not fully trust, and never expose the port directly to the internet. The server cannot inspect whether a reverse proxy uses TLS, so it does not refuse plain HTTP or warn about it.
 
-The server cannot see whether a proxy in front of it uses TLS. It therefore does not refuse plain HTTP, and gives no warning if a proxy forwards it.
+Admin mutations, sign-in, and setup require an exact matching `Origin` header (browsers send this automatically):
 
-Admin changes, including sign-in and setup, need an `Origin` header that is exactly one of these. Browsers send it by themselves:
-
-| Public URL | Accepted browser addresses |
+| Public URL | Accepted browser origins |
 | --- | --- |
-| not set | `http://` with the port of `TING_PORT` and any IP address of the server, or `localhost`. Other names have to be configured, because everybody can point a name of their own at your server. |
-| set | The origin of the public URL. For [recovery](#recovery), also `http://` with `127.0.0.1`, `localhost`, or `[::1]` and the port of `TING_PORT`. |
+| not set | `http://` with `TING_PORT` and any IP address of the server or `localhost` |
+| set | The public URL's origin, plus `http://` loopback (`127.0.0.1`, `localhost`, `[::1]`) with `TING_PORT` for [recovery](#recovery) |
 
-- `Forwarded`, `X-Forwarded-*`, and similar headers never change which address is accepted, a redirect, or a cookie. Neither does the `Origin` of a request.
-- The session cookie is `Secure` if the browser is at the configured `https://` address, and not over plain HTTP.
-- API keys work at every address that reaches the port.
+- `Forwarded` and `X-Forwarded-*` headers never change accepted origins, redirects, or cookies.
+- The session cookie is `Secure` over the configured `https://` address and non-`Secure` over plain HTTP.
+- Inference API keys work at any address that reaches the port.
 
 ## First run
 
-The initial password is `123456`. It never signs anyone in: it is accepted once, together with a one-time token that only someone with shell access to the server can create.
+The initial password is `123456`. It cannot sign in directly: it is accepted once alongside a one-time bootstrap token generated on the server (valid for 30 minutes).
 
-1. On the server, create a token. It is valid for 30 minutes.
+1. Create a bootstrap token on the server:
 
    ```sh
    npm run admin -- bootstrap-token
    ```
 
-2. If the server is remote, open an SSH tunnel. Keep the local port equal to `TING_PORT`, because the server accepts only its own port in a loopback address.
+2. On a remote server, open an SSH tunnel keeping the local port equal to `TING_PORT`:
 
    ```sh
    ssh -L 9175:127.0.0.1:9175 user@server
    ```
 
-3. Open `http://127.0.0.1:9175/setup`. Enter the token, `123456`, and a new password of at least 12 characters.
-4. Sign in and set the public base URL.
+3. Open `http://127.0.0.1:9175/setup`, enter the token, `123456`, and a new password (12–256 characters).
+4. Sign in and configure the public base URL.
 
-In a LAN without a tunnel, `http://192.168.1.4:9175/setup` does the same at the IP address of the server, over plain HTTP.
+On a trusted LAN without a tunnel, `http://192.168.1.4:9175/setup` works directly over plain HTTP.
 
-**Behind an HTTPS proxy, the public URL has to be configured before the first setup works there.** Until then the server does not know that address, and it does not take it from forwarding headers. Either use `/setup` on loopback as above, or run this on the server and then open that address:
+**Behind an HTTPS proxy, set the public URL before opening `/setup` through the proxy** (forwarding headers are not trusted):
 
 ```sh
 npm run admin -- set-public-url https://example.com/ting
 ```
 
-The token, the initial password, and a new password are required in every case.
-
-Run CLI commands as the same user and with the same `TING_DATA_DIR`, `TING_HISTORY_DIR`, and `TING_KEY_FILE` as the server. In the checkout, `npm run admin` reads the same `.env` as `npm start`. The releases of `sop.sh` contain no `.env`, so take the paths from `Data:` and `History:` in `./sop.sh status`, and run the commands from the release in use, here from the top of the checkout:
+Run CLI commands as the same user and with the same `TING_DATA_DIR`, `TING_HISTORY_DIR`, and `TING_KEY_FILE` as the server. In a checkout, `npm run admin` reads `.env`. Releases under `sop.sh` have no `.env`, so take `Data:` and `History:` from `./sop.sh status` and run from `data/current`:
 
 ```sh
 cd data/current
@@ -198,13 +196,13 @@ TING_DATA_DIR=/PATH/OF/THE/DATA TING_HISTORY_DIR=/PATH/OF/THE/HISTORY npm run ad
 
 ## Public base URL and reverse proxy
 
-Set the full address, such as `https://example.com`, `https://example.com/tools/ting`, or `http://192.168.1.4:9175/ting`, on the Settings page, at `/setup`, or with the CLI. It applies immediately, without a rebuild or restart, and signs out every admin session.
+Configure the full URL (for example `https://example.com`, `https://example.com/tools/ting`, or `http://192.168.1.4:9175/ting`) in Settings, at `/setup`, or via the CLI. Changes apply immediately without rebuild or restart and sign out all admin sessions.
 
 ### HTTPS with a reverse proxy
 
-Run the proxy on the same machine, keep `TING_HOST=127.0.0.1`, and send the proxy to `TING_PORT`. The proxy must **forward the path unchanged**. Proxies that strip the prefix are not supported. No forwarding header is needed. DNS, certificates, and proxy rules remain yours to configure; do not offer the same location over plain HTTP.
+Run the proxy on the same machine, keep `TING_HOST=127.0.0.1`, and forward to `TING_PORT`. The proxy must **keep the path unchanged** (prefix-stripping proxies are not supported). DNS, TLS certificates, and proxy rules are yours to manage; do not serve the same path over plain HTTP.
 
-nginx, inside the `server` block that listens with `ssl`:
+nginx, inside the `ssl` `server` block:
 
 ```nginx
 location /ting/ {
@@ -224,54 +222,45 @@ Caddy, inside an HTTPS site block:
 reverse_proxy @ting 127.0.0.1:9175
 ```
 
-By default nginx replaces `Host` with the loopback address. Everything works like that too, but the Accounts page then offers sign-ins that return to this machine, and refuses them only when you start one.
-
-If the proxy is on another machine, `TING_HOST` has to be an address that it can reach. The way between the two is then plain HTTP; protect it, for example with a VPN.
+Passing `Host $http_host` lets the Accounts page show accurate origin info before starting a sign-in flow. If the proxy runs on another host, protect the plain-HTTP hop (for example, with a VPN).
 
 #### The extra listener for TLS proxies
 
-Existing installations with `TING_TLS_PROXY_PORT` keep working, and nothing has to be changed. That listener is always on `127.0.0.1`. Unlike the main port, it refuses admin access and API keys unless an `https://` public URL is configured and the proxy sends exactly `X-Forwarded-Proto: https`. Make the proxy overwrite that header (`proxy_set_header X-Forwarded-Proto $scheme;` in nginx; Caddy does it by itself). This catches a proxy that also forwards plain HTTP. The server cannot check the claim, and any local process can make it.
+Installations using `TING_TLS_PROXY_PORT` continue to work unchanged. That listener always binds to `127.0.0.1` and refuses admin access and API keys unless an `https://` public URL is set and the proxy sends exactly `X-Forwarded-Proto: https` (overwrite it in nginx with `proxy_set_header X-Forwarded-Proto $scheme;`; Caddy sets it automatically).
 
 ### Plain HTTP in a LAN
 
-1. Set `TING_HOST` to the LAN address of the server, or to `0.0.0.0` or `::` for every interface, and restart. Allow the port in the firewall for the LAN only.
-2. Set the public URL to the address that the clients use, for example `http://192.168.1.4:9175/ting` or `http://router.lan:9175`. The prefix is optional and works without a proxy.
+1. Set `TING_HOST` to the server's LAN IP (or `0.0.0.0` / `::`), restart, and restrict the port to the LAN in your firewall.
+2. Optionally set the public URL to the client-facing address, such as `http://192.168.1.4:9175/ting` or `http://router.lan:9175`. Without it, the console shows loopback URLs and rejects non-IP hostnames.
 
-Step 2 is optional if you use the IP address. Without it, the console shows loopback addresses for clients, and names such as `router.lan` are not accepted.
+When an `https://` public URL is configured, admin sign-ins on the LAN IP are rejected, while API keys keep working.
 
-With an `https://` public URL, the console does not accept sign-ins at the LAN address any more. API keys go on working there.
+URL rules:
 
-Rules:
-
-- `https://` and `http://` are accepted. With `http://`, [nothing is encrypted](#network-access-and-encryption).
-- Path segments use letters, digits, `.`, `_`, `~`, and `-`. The names `_next`, `api`, `v1`, and `setup` are reserved. Encoded paths are rejected.
-- `/ting` redirects to `/ting/`. Other pages have no trailing slash.
-- After a change, the old prefix returns 404. There is no redirect from old to new.
+- Only `https://` and `http://` are accepted.
+- Path segments may contain letters, digits, `.`, `_`, `~`, and `-`. `_next`, `api`, `v1`, and `setup` are reserved. Encoded paths are rejected.
+- `/ting` redirects to `/ting/`; other pages have no trailing slash. After changing the prefix, the old prefix returns `404` with no redirect.
 
 ### Recovery
 
-`/setup` always stays at the server root, whatever the public URL is. If the public address is wrong, open `http://127.0.0.1:9175/setup` on the server or through the SSH tunnel and sign in, or run the command below. This also works while an `https://` URL is configured. If `TING_HOST` is a single address other than loopback, there is nothing to open on loopback; use the command.
+`/setup` always stays at the server root regardless of the public URL. Open `http://127.0.0.1:9175/setup` locally or over SSH, or reset from the CLI:
 
 ```sh
 npm run admin -- reset-public-url
 ```
 
-`/setup` is plain HTML served before Next.js. If the frontend build is missing or fails to load, the server still starts, logs the reason, and serves `/setup` and the admin API; console pages answer 503 until you rebuild and restart. If the server process itself cannot start, for example because of a port conflict, there is no web recovery: use the CLI, which needs neither the server nor the build. If the database itself is refused, see [Backup and restore](#backup-and-restore).
+`/setup` is plain HTML served before Next.js: even if the frontend build is missing or fails to load, `/setup` and the admin API stay up while console pages return `503`. When using a prefix like `/ting`, do not expose `/setup` through the reverse proxy.
 
-With a prefix such as `/ting`, do not route `/setup` through the proxy. With a root mount it is publicly reachable over the proxy and still requires the password.
+Applications sharing the same domain share browser origin trust: use a dedicated subdomain unless you trust everything else on that origin.
 
-### Sharing a domain
+## Providers, accounts, and clients
 
-Browsers treat every application on one origin as the same site. Another application on `https://example.com` can send requests to `https://example.com/ting` as the signed-in admin. Use a dedicated subdomain unless you trust everything on that domain.
+1. Add an API-key provider on the **Providers** page (format, base URL, and API key), **or** sign in to a supported OAuth vendor on the **Accounts** page.
+2. Discover models or enter names manually, choose the models to expose, and save.
+3. Create an inference key on the **API keys** page (up to 1,000 active/disabled keys; the 200 most recently revoked stay listed, and revoking a key deletes its pinned [sessions](docs/combos.md#stored-sessions)). The **Endpoint** page shows copyable base URLs.
+4. Optional: create a **Combo** to try multiple models in order when one is temporarily unavailable.
 
-## Providers and clients
-
-1. On the Providers page, add a provider with its API format, base URL, and API key.
-2. Discover its models or add names manually, select the ones you want, and save.
-3. Create a key on the API keys page and connect a client. The Endpoint page shows the base URLs.
-4. Optional: create a Combo to fall back to another model when one is temporarily unavailable.
-
-OpenAI clients use `<public URL>/v1`; Anthropic clients use `<public URL>`, without `/v1`. With the official SDKs for JavaScript:
+OpenAI clients use `<public URL>/v1`; Anthropic clients use `<public URL>` (without `/v1`):
 
 ```js
 import OpenAI from "openai";
@@ -297,87 +286,64 @@ const message = await client.messages.create({
 for (const block of message.content) if (block.type === "text") process.stdout.write(block.text);
 ```
 
-A client can use a provider of another format for text and function tools. Everything that cannot be translated exactly is refused with an error.
+Cross-protocol translation supports text and function tools; features that cannot be translated exactly are refused with an error. For full details:
 
-[Combos and context modifiers](docs/combos.md) describes when the next model is used, and how client sessions keep their context modifier revision. This release has no context modifier rules yet.
+- [Providers and inference](docs/providers.md) — protocol matrix, outgoing proxy, address rules, credential storage, and limits.
+- [Accounts and quotas](docs/accounts.md) — the 8 OAuth vendor routes, authorization flows (device code and `localhost` URL paste), risk notice, and Quota tracker.
+- [Combos and context modifiers](docs/combos.md) — fallback rules, account-bound input refusal, revisions, and session recognition.
 
-Providers need an API key. **Signing in with a subscription, such as a ChatGPT plan, is unavailable**, and so are quotas. [Accounts and quotas](docs/accounts.md) says why for each vendor, and which alternatives exist.
+## Usage, prices, and logs
 
-[Providers and inference](docs/providers.md) describes the exact compatibility, the outgoing proxy, address restrictions, credential storage, and limits.
+- **Usage** counts requests, Combo attempts, and tokens separately. Costs use versioned USD prices entered under **System pricing**; unknown counts and missing prices stay `unknown`, never zero.
+- **Console log** lists structured events without request content.
+- **Detail logs** are **off by default**. When enabled in Settings, shortened and redacted prompts/answers are stored for 7, 30, or 180 days (or with no time limit, bounded by disk size). Automated redaction catches common credential shapes, not all private text.
 
-## Usage, prices and logs
-
-The Usage page counts requests, attempts, and tokens. Costs need prices, which you enter on the System pricing page. Unknown counts and prices are shown as unknown, never as zero. The Console log page lists events without any content.
-
-**Detail logs are off by default.** When an admin turns them on in the settings, shortened texts of prompts and answers are stored for 7 days or a chosen period. Known forms of credentials are removed, but no filter recognizes everything that is private.
-
-[Usage, prices and logs](docs/usage.md) describes what is recorded, how costs are calculated, and the limits.
-
-## API keys
-
-At most 1,000 active or disabled keys can exist; revoked keys do not count. When the limit is reached, revoke an old key before creating its replacement. The 200 most recently revoked keys stay listed; older entries are deleted. A deleted entry is refused exactly like a revoked one. Revoking a key also deletes the [sessions](docs/combos.md#stored-sessions) pinned for it.
+See [Usage, prices and logs](docs/usage.md) for accounting rules, redaction limits, and disk management.
 
 ## Backup and restore
 
-Do not copy the database file while the server runs; recent changes live in a separate WAL file. Use the commands below with [the paths of the server](#first-run); otherwise they act on `./data` of the checkout or release:
+Do not copy SQLite files directly while the server runs (recent writes live in WAL files). Use the CLI with the [server's paths](#first-run):
 
 ```sh
 npm run admin -- backup /path/to/ting-backup.db
 npm run admin -- restore /path/to/ting-backup.db --accept-credential-rollback
 ```
 
-Both work while the server runs. Backups contain settings, the password hash, key digests, Combos, context modifier profiles, pinned client sessions, and prices, so store them privately. They omit admin sign-ins, bootstrap tokens, and the [sign-ins of accounts](docs/accounts.md#renewal-disconnecting-and-problems), which are needed again after every restore. Provider credentials in them are encrypted, and **the key file is not included**: keep a separate copy of `provider.key`. See [Stored credentials](docs/providers.md#stored-credentials).
+Both work online. Backups contain settings, password hash, API-key digests, Combos, context modifier profiles, pinned sessions, and prices — keep them private. They omit admin sessions, bootstrap tokens, and [sign-ins of accounts](docs/accounts.md#security-and-transport-guarantees) (sign in again after restore). Provider credentials are encrypted, and **`provider.key` is not included** — store a separate copy (see [Stored credentials](docs/providers.md#stored-credentials)).
 
-**Usage and logs are in a separate file, `history.db`.** The commands above neither save nor change it, so a restore loses no usage record. `backup-usage` and `restore-usage` do that for the usage records; see [Backup of usage records](docs/usage.md#backup-of-usage-records). Detail logs and the console log are in no backup.
+**Usage and logs live in `history.db`**, untouched by `backup`/`restore`. Use `backup-usage` and `restore-usage` for usage records (see [Backup of usage records](docs/usage.md#backup-of-usage-records)). Detail logs and the console log are not backed up.
 
-Backups from earlier releases can be restored. The database is upgraded at the first start, after which older releases refuse it; make a backup before you upgrade. [Upgrade](docs/deployment.md#upgrade) and [rollback](docs/deployment.md#rollback) have the exact steps.
+Backups from earlier releases can be restored and upgrade automatically on start, after which older releases refuse the database. See [Upgrade](docs/deployment.md#upgrade) and [Rollback](docs/deployment.md#rollback).
 
-**Restore rolls credentials back to the time of the backup.** API keys revoked or disabled since then work again, keys created since then stop working, and an older admin password returns. The flag confirms that you accept this. If you changed the password or revoked keys because they leaked, change the password and revoke those keys again immediately after the restore. To avoid any gap, stop the server, restore, and start it with `TING_HOST=127.0.0.1` and [without the proxy](docs/deployment.md#close-and-open-the-ingress) until that is done.
+**Restore rolls credentials and config back to backup time** (revoked keys work again, newer keys stop working, older passwords return, and proxy settings revert — a foundation-release backup removes any proxy and sends requests directly). The CLI validates every table, constraint, URL, Combo, modifier, and proxy setting first, saves the existing DB to `ting.db.before-restore-<time>`, and replaces contents in one transaction.
 
-**Restore also replaces the provider and proxy settings, Combos, context modifier profiles, and prices.** Costs that are recorded already do not change. A running server uses the restored settings for its next request. Client sessions that began after the backup are treated as new ones; those in the backup keep their context modifier revision.
+If providers must only be reached through a proxy:
 
-- A backup from the foundation release contains neither providers nor a proxy. After such a restore no proxy is configured, so every provider you add is contacted **directly**, even if a proxy was in use before.
-- A newer backup brings back the proxy, or its absence, as it was then.
+1. Stop the server or keep clients away.
+2. Restore the backup and place the matching `provider.key`.
+3. Start with `TING_HOST=127.0.0.1` and the reverse proxy [closed](docs/deployment.md#close-and-open-the-ingress).
+4. Verify the proxy in Settings with "Test saved settings".
+5. Reopen client access, rotate the password, and revoke any leaked keys.
 
-The command prints the route in use afterwards and warns when it changed. If your providers must only be reached through a proxy, use this order:
-
-1. Stop the server, or at least keep clients away from it.
-2. Restore the backup, and put the matching `provider.key` in place.
-3. Start the server with `TING_HOST=127.0.0.1`, and keep the reverse proxy [closed](docs/deployment.md#close-and-open-the-ingress).
-4. On the Settings page, check or enter the proxy and use "Test saved settings". The test shows whether the proxy was used.
-5. Only then let clients connect again.
-
-How restore protects current data:
-
-- The backup is checked first: application ID, schema version, every table and index, SQLite integrity and constraints, foreign keys, password hash format, key digests, the public URL, provider addresses and model names, Combos and context modifier rules, and the form and consistency of proxy settings. A rejected file changes nothing.
-- Restore then takes SQLite's write lock, saves the current data as `ting.db.before-restore-<time>`, and replaces the contents in one transaction. Other writers, including a running server, wait until it finishes, so no confirmed change can fall between the saved copy and the replacement. The server gives up on a write after 5 seconds and reports an error.
-- All admin sign-ins and bootstrap tokens are removed, and accounts have to be signed in again.
-- The data directory is created if it does not exist.
-
-Delete the saved copy when you no longer need it; it contains the replaced password hash and key digests.
-
-The server also checks its own database at startup and refuses one with a foreign, changed, or damaged structure, or with invalid Combos, context modifier profiles, or pinned sessions. It prints the full path of the database that it opened. CLI commands print no path; they use the same variable, so check it if they seem to act on other data. To recover, move `ting.db`, `ting.db-wal`, and `ting.db-shm` away together, then restore a backup.
+If the server refuses its own database on startup, move `ting.db`, `ting.db-wal`, and `ting.db-shm` aside together before restoring.
 
 ## Security notes
 
-- Passwords are hashed with scrypt after Unicode NFKC normalization. Length (12 to 256 characters) and the "must differ" rule apply to the normalized form. Sessions, bootstrap tokens, and API keys are stored only as SHA-256 digests of 256-bit random values.
-- Sessions end after 12 hours, or 2 hours without use. A password change ends all others.
+- Passwords use scrypt after Unicode NFKC normalization (12–256 characters). Sessions, bootstrap tokens, and API keys are stored only as SHA-256 digests of 256-bit random values.
+- Admin sessions expire after 12 hours (or 2 hours idle); changing the password signs out all other sessions.
 - Inference API keys never grant admin access, and admin sessions never grant inference.
-- Provider credentials are encrypted at rest and never returned to the browser. A provider that repeats one of them in an error or, word for word, in an answer does not get it through to the client. This is a safety net with [exact limits](docs/providers.md#what-providers-send-back), not a filter for untrusted content.
-- Provider requests contain no client credentials, cookies, or addresses. The session IDs of clients are not stored, only their digests. Request and response bodies are not stored unless detail logs are turned on, and then only [shortened and with known credentials removed](docs/usage.md#detail-logs).
-- Sign-in attempts are limited per network address and overall. Behind a proxy all visitors share one address, so an attacker can delay sign-in on the public address. `/setup` has separate limits.
+- Credentials are encrypted at rest with AES-256-GCM and never returned to the browser. A [credential guard](docs/providers.md#what-providers-send-back) blocks verbatim credential echoes in provider errors and answers within documented limits.
+- Upstream requests omit client credentials, cookies, and client addresses. Session IDs are stored only as digests. Bodies are stored only when [detail logs](docs/usage.md#detail-logs) are turned on.
+- Sign-in attempts are rate-limited per address and globally (`/setup` uses separate limits). Behind a proxy, visitors share one source address.
 
-## Development
+## Documentation
 
-`npm run check` runs lint, type checks, unit and integration tests, the production build, and the browser tests. Tests use loopback addresses, temporary directories, and synthetic credentials. The integration and browser tests need `openssl`.
-
-The browser tests use `TING_TEST_CHROME` if set, then the revision pinned by `playwright-core`, then `/usr/bin/google-chrome`. To install the pinned one without root access, run `npx playwright-core install chromium`. With `CI` set, the system Chrome is never used. `npm run test:tools` checks the browser and `openssl`.
-
-`deploy/` holds the systemd unit, its drop-in for a history volume, and the environment file `ting-router.systemd.env` of the [deployment guide](docs/deployment.md). `.env_example` there is the sample of `.env` for running from a checkout.
-
-`server/` is the Node server that owns the mount path, authentication, and API. `app/` and `components/` are the Next.js console. `shared/mount.ts` is the only place that parses public URLs and prefixes. `server/egress.ts` is the only place that opens outgoing connections. `server/accounts/` holds the sign-in, renewal, and quotas of accounts; the release has no adapter for any vendor, and `vendors.ts` says why. `server/credential-guard.ts` keeps provider credentials out of errors and answers. `server/inference/` holds one file per protocol: same-protocol traffic is passed through, `core.ts` defines the small subset used to translate between protocols, and `combo.ts` decides whether another model is tried. `server/modifier-rules.ts` defines what a context modifier rule is. `server/inference/usage.ts` reads token counts from provider answers and `server/cost.ts` prices them. `server/history/` stores usage and logs in threads of its own; `redact.ts` there decides what a detail log may contain.
-
-Next.js is built with `assetPrefix: "."`, so assets load relative to the current page. This requires every console page to be exactly one path segment below the mount root; use query parameters for detail views, as `keys?status=revoked` does. Navigation uses full page loads instead of client-side transitions.
+- [Providers and inference](docs/providers.md)
+- [Accounts and quotas](docs/accounts.md)
+- [Combos and context modifiers](docs/combos.md)
+- [Usage, prices and logs](docs/usage.md)
+- [Deployment](docs/deployment.md) (systemd, upgrades, rollbacks, history volume)
+- Developer & agent docs: [Architecture](docs/architecture.md) and [AGENTS.md](AGENTS.md)
 
 ## Credits
 

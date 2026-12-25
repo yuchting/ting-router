@@ -11,7 +11,7 @@ One Linux machine with systemd, a TLS reverse proxy on the same machine, and one
 | nginx or Caddy on the same machine | The service listens on `127.0.0.1` only, and the way from the proxy is not encrypted. |
 | Trusted local users | See [Ports](#ports). |
 | 2 GB of memory for the process, and disk space for the history | See [Limits](providers.md#limits) and [Disk space](usage.md#disk-space). |
-| API keys of your providers | [Subscriptions cannot be used](accounts.md). |
+| Provider API keys or supported OAuth accounts | Connect API-key providers on the Providers page, or sign in via [Accounts and quotas](accounts.md) (unofficial subscription routes carry vendor risk). |
 
 ## How to use the commands
 

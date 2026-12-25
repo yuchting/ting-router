@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { assertPriceContent, assertRoutingContent } from "./content.ts";
+import { assertAccountContent, assertPriceContent, assertRoutingContent } from "./content.ts";
 
 /** ASCII "TING"; lets restore recognize our files. */
 export const APPLICATION_ID = 0x54494e47;
@@ -180,6 +180,44 @@ const MIGRATIONS = [
   CREATE TRIGGER price_versions_are_immutable BEFORE UPDATE ON price_versions
     BEGIN SELECT RAISE(ABORT, 'a price version cannot be changed'); END;
   `,
+  // An account without a credential has to be signed in again. "version" changes with every
+  // new token, and "renewing_until" lets only one process at a time renew it.
+  `
+  CREATE TABLE vendor_apps (
+    vendor TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    secret BLOB,
+    callback TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE accounts (
+    id TEXT PRIMARY KEY,
+    vendor TEXT NOT NULL,
+    label TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    callback TEXT,
+    subject TEXT,
+    identity TEXT,
+    status TEXT NOT NULL CHECK (status IN ('active', 'authentication_required')),
+    problem TEXT,
+    credential BLOB,
+    renewable INTEGER NOT NULL CHECK (renewable IN (0, 1)),
+    expires_at INTEGER,
+    checked_at INTEGER,
+    renewing_until INTEGER NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CHECK ((status = 'active') = (credential IS NOT NULL)),
+    CHECK (renewable = 0 OR credential IS NOT NULL),
+    UNIQUE (vendor, client_id, subject)
+  ) STRICT;
+  CREATE TABLE provider_accounts (
+    provider_id TEXT PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL REFERENCES accounts(id)
+  ) STRICT;
+  CREATE INDEX provider_accounts_by_account ON provider_accounts (account_id);
+  `,
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length;
@@ -187,10 +225,19 @@ export const LATEST_VERSION = MIGRATIONS.length;
 /** Copied by restore in this order: a table follows every table it references. */
 export const RESTORED_TABLES = [
   "admin", "api_keys", "settings", "providers", "provider_models", "egress", "modifier_profiles", "modifier_revisions", "combos", "combo_candidates", "session_bindings",
-  "price_templates", "price_versions",
+  "price_templates", "price_versions", "vendor_apps", "accounts", "provider_accounts",
 ] as const;
 /** Sign-in state. Never part of a backup and always emptied by restore. */
 export const EPHEMERAL_TABLES = ["sessions", "bootstrap_token"] as const;
+/**
+ * Runs on every copy that leaves the database. Sign-ins of accounts stay
+ * behind: the vendor replaces a refresh token with each use, and an old one
+ * that is used again can end the current sign-in as well.
+ */
+export const STRIP_SIGN_INS = `
+  UPDATE accounts SET status = 'authentication_required', problem = 'restored', credential = NULL, renewable = 0, expires_at = NULL, version = version + 1 WHERE credential IS NOT NULL;
+  UPDATE accounts SET renewing_until = 0;
+`;
 
 /** One kind of database file of this application. */
 export interface DatabaseFormat {
@@ -275,6 +322,7 @@ function validateContent(db: DatabaseSync): void {
   assertIntegrity(db);
   assertRoutingContent(db);
   assertPriceContent(db);
+  assertAccountContent(db);
 }
 
 /** Reads the whole file. */

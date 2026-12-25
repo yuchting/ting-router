@@ -33,12 +33,21 @@ export interface ModelMapping {
   upstreamModel: string;
 }
 
+export interface ProviderAccount {
+  id: string;
+  label: string;
+  /** False if this release cannot use accounts of this vendor. The provider's models are then neither listed nor served. */
+  available: boolean;
+}
+
 export interface Provider {
   id: string;
   name: string;
   enabled: boolean;
   format: Protocol;
   baseUrl: string;
+  /** The account whose access is used instead of an API key. */
+  account: ProviderAccount | null;
   hasApiKey: boolean;
   hasHeaders: boolean;
   /** False when stored credentials cannot be decrypted; the provider is then unusable. */

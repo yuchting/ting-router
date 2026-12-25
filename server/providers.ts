@@ -5,12 +5,19 @@ import { AppError } from "./errors.ts";
 import { describeHeaders, parseManagedHeaders, type HeaderOwner, type ManagedHeaderValue } from "./outbound-headers.ts";
 import type { SecretStore } from "./secret-store.ts";
 import { assertReachable, parseUpstreamUrl, type UpstreamUrl } from "./upstream-url.ts";
-import { isModelAlias, isUpstreamModel, PROVIDER_FORMATS, PROVIDER_LIMITS, type ModelMapping, type Protocol, type Provider } from "../shared/provider-types.ts";
+import { isModelAlias, isUpstreamModel, PROVIDER_FORMATS, PROVIDER_LIMITS, type ModelMapping, type Protocol, type Provider, type ProviderAccount } from "../shared/provider-types.ts";
 
 /** A provider with decrypted credentials. Never serialize it or put it in a log. */
 export interface ProviderTarget extends HeaderOwner {
   id: string;
   baseUrl: UpstreamUrl;
+  /**
+   * Set when the provider uses an account instead of an API key. Without a
+   * version the target is not ready: Accounts.prepare() fills in the token.
+   */
+  account?: { id: string; version?: number };
+  /** Special rules of the endpoint, see inference/chatgpt-plan.ts. No vendor of the release has one. */
+  route?: "chatgpt-plan" | null;
 }
 
 export interface ResolvedModel {
@@ -21,16 +28,22 @@ export interface ResolvedModel {
 
 type Row = Record<string, SQLOutputValue>;
 
+/** SQL for: the provider "p" uses an account that this release cannot use. ?1 is the JSON list of usable vendors. */
+const BLOCKED = "EXISTS (SELECT 1 FROM provider_accounts l JOIN accounts a ON a.id = l.account_id WHERE l.provider_id = p.id AND a.vendor NOT IN (SELECT value FROM json_each(?1)))";
+
 export class Providers {
   private readonly db: DatabaseSync;
   private readonly secrets: SecretStore;
   private readonly privateOrigins: ReadonlySet<string>;
+  private readonly accountVendors: ReadonlySet<string>;
   private readonly now: () => number;
 
-  constructor(db: DatabaseSync, secrets: SecretStore, privateOrigins: ReadonlySet<string>, now: () => number = Date.now) {
+  /** Providers with an account of any vendor outside accountVendors are never listed or used. */
+  constructor(db: DatabaseSync, secrets: SecretStore, privateOrigins: ReadonlySet<string>, accountVendors: ReadonlySet<string> = new Set(), now: () => number = Date.now) {
     this.db = db;
     this.secrets = secrets;
     this.privateOrigins = privateOrigins;
+    this.accountVendors = accountVendors;
     this.now = now;
   }
 
@@ -49,8 +62,8 @@ export class Providers {
 
   resolveAlias(alias: string): ResolvedModel | null {
     const row = this.db
-      .prepare("SELECT p.*, m.id AS model_id, m.upstream_model FROM provider_models m JOIN providers p ON p.id = m.provider_id WHERE m.alias = ? AND p.enabled = 1")
-      .get(alias);
+      .prepare("SELECT p.*, m.id AS model_id, m.upstream_model FROM provider_models m JOIN providers p ON p.id = m.provider_id WHERE m.alias = ?2 AND p.enabled = 1 AND NOT " + BLOCKED)
+      .get(this.usableVendors(), alias);
     return row ? this.openModel(row) : null;
   }
 
@@ -59,13 +72,23 @@ export class Providers {
     return { modelId: String(row.model_id), target: this.open(row), upstreamModel: String(row.upstream_model) };
   }
 
-  /** What clients may use, direct models and Combos alike, without any provider detail. */
+  /** False if the provider uses an account that this release cannot use. */
+  isAvailable(id: string): boolean {
+    return this.accountOf(id)?.available ?? true;
+  }
+
+  /**
+   * What clients may use, direct models and Combos alike, without any provider
+   * detail. A Combo with an unusable account needs another model that works.
+   */
   publicModels(): { alias: string; createdAt: number }[] {
+    const candidates = "FROM combo_candidates x JOIN provider_models m ON m.id = x.model_id JOIN providers p ON p.id = m.provider_id WHERE x.combo_id = c.id";
     return this.db
-      .prepare(`SELECT m.alias AS alias, m.created_at AS createdAt FROM provider_models m JOIN providers p ON p.id = m.provider_id WHERE p.enabled = 1
-          UNION ALL SELECT alias, created_at FROM combos WHERE enabled = 1 ORDER BY alias`,
+      .prepare(`SELECT m.alias AS alias, m.created_at AS createdAt FROM provider_models m JOIN providers p ON p.id = m.provider_id WHERE p.enabled = 1 AND NOT ${BLOCKED}
+          UNION ALL SELECT alias, created_at FROM combos c WHERE enabled = 1
+            AND (NOT EXISTS (SELECT 1 ${candidates} AND ${BLOCKED}) OR EXISTS (SELECT 1 ${candidates} AND p.enabled = 1 AND NOT ${BLOCKED})) ORDER BY alias`,
       )
-      .all() as unknown as { alias: string; createdAt: number }[];
+      .all(this.usableVendors()) as unknown as { alias: string; createdAt: number }[];
   }
 
   create(input: Record<string, unknown>): Provider {
@@ -78,9 +101,7 @@ export class Providers {
     const headers = parseManagedHeaders(input.headers ?? [], []);
     const now = this.now();
     return transaction(this.db, () => {
-      if (Number(this.db.prepare("SELECT count(*) AS total FROM providers").get()?.total) >= PROVIDER_LIMITS.providers) {
-        throw new AppError(409, "too_many_providers", `At most ${PROVIDER_LIMITS.providers} providers can exist.`);
-      }
+      this.assertRoom();
       this.assertNameFree(name, id);
       this.db
         .prepare("INSERT INTO providers (id, name, enabled, format, base_url, secret, headers, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
@@ -89,10 +110,25 @@ export class Providers {
     });
   }
 
+  /** Called by Accounts inside its transaction, with the format and address of the vendor's adapter. */
+  createForAccount(accountId: string, input: { name: unknown; format: Protocol; baseUrl: string }): Provider {
+    const id = randomUUID();
+    const name = parseName(input.name);
+    const now = this.now();
+    this.assertRoom();
+    this.assertNameFree(name, id);
+    this.db.prepare("INSERT INTO providers (id, name, enabled, format, base_url, secret, headers, created_at, updated_at) VALUES (?, ?, 1, ?, ?, NULL, NULL, ?, ?)").run(id, name, input.format, input.baseUrl, now, now);
+    this.db.prepare("INSERT INTO provider_accounts (provider_id, account_id) VALUES (?, ?)").run(id, accountId);
+    return this.get(id);
+  }
+
   /** Omitted fields stay as they are; a null API key removes it. */
   update(id: string, input: Record<string, unknown>): Provider {
     return transaction(this.db, () => {
       const row = this.row(id);
+      if (this.accountOf(id) !== null && ["format", "baseUrl", "apiKey", "headers"].some((field) => input[field] !== undefined)) {
+        throw new AppError(409, "provider_uses_account", "The address, format and credential of this provider come from its account.");
+      }
       const name = input.name === undefined ? String(row.name) : parseName(input.name);
       const enabled = input.enabled === undefined ? Number(row.enabled) : parseEnabled(input.enabled);
       const format = input.format === undefined ? (row.format as Protocol) : parseFormat(input.format);
@@ -147,6 +183,7 @@ export class Providers {
         const base = slug(model, "model");
         claim(model, taken.has(base) ? slug(`${slug(String(row.name), "provider").toLowerCase()}/${base}`, "model") : base);
       }
+      if (!this.isAvailable(id) && [...chosen].some(([model, alias]) => current.get(model)?.alias !== alias)) throw accountUnavailable();
       const remove = this.db.prepare("DELETE FROM provider_models WHERE id = ?");
       for (const [model, row] of current) if (!chosen.has(model)) remove.run(row.id!);
       const rename = this.db.prepare("UPDATE provider_models SET alias = ? WHERE id = ?");
@@ -180,8 +217,10 @@ export class Providers {
   private open(row: Row): ProviderTarget {
     const id = String(row.id);
     const baseUrl = parseUpstreamUrl(row.base_url);
+    const account = this.accountOf(id);
     return {
       id,
+      ...(account === null ? {} : { account: { id: account.id } }),
       baseUrl,
       format: row.format as Protocol,
       apiKey: row.secret === null ? null : this.secrets.open(row.secret as Uint8Array, context("key", id, baseUrl)),
@@ -204,6 +243,7 @@ export class Providers {
       enabled: row.enabled === 1,
       format: owner.format,
       baseUrl: String(row.base_url),
+      account: this.accountOf(String(row.id)),
       hasApiKey: row.secret !== null,
       hasHeaders: row.headers !== null,
       credentialsReadable,
@@ -215,6 +255,15 @@ export class Providers {
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     };
+  }
+
+  private usableVendors(): string {
+    return JSON.stringify([...this.accountVendors]);
+  }
+
+  private accountOf(id: string): ProviderAccount | null {
+    const row = this.db.prepare("SELECT a.id, a.label, a.vendor FROM provider_accounts p JOIN accounts a ON a.id = p.account_id WHERE p.provider_id = ?").get(id);
+    return row ? { id: String(row.id), label: String(row.label), available: this.accountVendors.has(String(row.vendor)) } : null;
   }
 
   private parseUrl(input: unknown): UpstreamUrl {
@@ -234,6 +283,12 @@ export class Providers {
   private openHeaders(row: Row, url: UpstreamUrl): ManagedHeaderValue[] {
     if (row.headers === null) return [];
     return JSON.parse(this.secrets.open(row.headers as Uint8Array, context("headers", String(row.id), url))) as ManagedHeaderValue[];
+  }
+
+  private assertRoom(): void {
+    if (Number(this.db.prepare("SELECT count(*) AS total FROM providers").get()?.total) >= PROVIDER_LIMITS.providers) {
+      throw new AppError(409, "too_many_providers", `At most ${PROVIDER_LIMITS.providers} providers can exist.`);
+    }
   }
 
   private assertNameFree(name: string, id: string): void {
@@ -296,6 +351,10 @@ function parseApiKey(value: unknown): string | null {
     throw new AppError(422, "invalid_api_key", "Enter the API key as printable ASCII characters without spaces.");
   }
   return value;
+}
+
+export function accountUnavailable(): AppError {
+  return new AppError(409, "account_unavailable", "This release cannot use accounts of this vendor, so their models cannot be made available.");
 }
 
 function notFound(): AppError {

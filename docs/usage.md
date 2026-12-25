@@ -48,7 +48,7 @@ A price belongs to a provider and a model name of that provider. Public names an
 
 **Which price applies.** First the model named in the provider's answer, then the configured name. If the answer names several, the one next to the final counts is used, since the first events of a stream can repeat the name that was asked for. The provider must be the same, and the name must match exactly, including upper and lower case. There are no patterns and no default price. Without a match the cost is unknown.
 
-**Versions.** Every change adds a version, which applies from then on. Versions cannot be changed. An attempt uses the version in force when it ended, and its record keeps the version and all rates. Later changes, a restore, or the deletion of the provider therefore change no recorded cost. Costs are not calculated for earlier attempts afterwards. Deleting a provider deletes its prices.
+**Versions.** Every change adds a version, which applies from then on. Versions cannot be changed. An attempt uses the version in force when it ended, and its record keeps the version and all rates. Later changes, a restore, or the deletion of the provider therefore change no recorded cost. Costs are not calculated for earlier attempts afterwards. Deleting a provider deletes its prices. A provider that uses an [account](accounts.md) can have no price, because its use counts against a plan.
 
 **Rates** are US dollars per million tokens, from 0 to 99,999.999999 with at most six decimal places. No other currency is supported, and nothing is converted.
 

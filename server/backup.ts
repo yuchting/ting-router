@@ -2,7 +2,7 @@ import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync } from 
 import { basename, dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { check } from "./content.ts";
-import { APPLICATION_ID, EPHEMERAL_TABLES, migrate, openDatabase, pragma, RESTORED_TABLES, validateDatabase } from "./database.ts";
+import { APPLICATION_ID, EPHEMERAL_TABLES, migrate, openDatabase, pragma, RESTORED_TABLES, STRIP_SIGN_INS, validateDatabase } from "./database.ts";
 import { isSealed } from "./secret-store.ts";
 import { isPasswordHash } from "./secrets.ts";
 import { parseProxyUrl, parseUpstreamUrl } from "./upstream-url.ts";
@@ -85,6 +85,7 @@ function withSnapshot<T>(source: string, directory: string, use: (path: string) 
       copy.exec("PRAGMA journal_mode = DELETE");
       migrate(copy);
       for (const table of EPHEMERAL_TABLES) copy.exec(`DELETE FROM ${table}`);
+      copy.exec(STRIP_SIGN_INS);
       copy.exec("VACUUM");
     } finally {
       copy.close();
@@ -148,6 +149,7 @@ function assertProviderContent(db: DatabaseSync): void {
     check("provider base URL", () => parseUpstreamUrl(row.base_url).href === row.base_url);
     check("provider credential", () => [row.secret, row.headers].every((value) => value === null || isSealed(value)));
   }
+  for (const { secret } of db.prepare("SELECT secret FROM vendor_apps WHERE secret IS NOT NULL").iterate()) check("secret of a registered application", () => isSealed(secret));
   for (const row of db.prepare("SELECT alias, upstream_model FROM provider_models").iterate()) {
     check("model alias", () => isModelAlias(row.alias));
     check("provider model name", () => isUpstreamModel(String(row.upstream_model)));

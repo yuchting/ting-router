@@ -8,6 +8,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { INITIAL_PASSWORD } from "../../server/admin-auth.ts";
+import { openDatabase } from "../../server/database.ts";
+import { startSocksProxy } from "../support/egress-fixtures.ts";
+import { json, startUpstream, TOOL_ANSWER } from "../support/fake-upstream.ts";
+import { addStaleAccounts, STALE, STALE_TOKENS } from "../support/stale-accounts.ts";
 import { tempDir } from "../support/temp.ts";
 import { Client, freePort, PASSWORD } from "../support/ting.ts";
 
@@ -121,6 +125,55 @@ test("the production process has no fixture routes at root or under a prefix", a
       assert.match(response.json.error.message, /model "fixture" does not exist/);
     }
     assert.deepEqual((await client.send("GET", "/v1/models", undefined, { "x-api-key": secret })).json.data, []);
+    // The release has no adapter at all.
+    const { vendors, accounts } = (await client.send("GET", "/api/accounts")).json;
+    assert.deepEqual(vendors.map(({ id, signIn }: any) => [id, signIn]), [["chatgpt", null], ["github-copilot", null], ["claude", null], ["google-ai", null], ["xai", null]]);
+    assert.deepEqual([accounts, (await client.send("GET", "/api/quota")).json.reports], [[], []]);
+    for (const vendor of ["chatgpt", "synthetic"]) assert.equal((await client.send("POST", "/api/accounts/authorizations", { vendor, flow: "callback", label: "x", confirmed: true })).json.error.code, "unsupported_vendor");
+  }
+});
+
+test("the production process starts with accounts of an earlier version, contacts nobody for them, and still serves API keys", async () => {
+  const proxy = await startSocksProxy();
+  const upstream = await startUpstream();
+  upstream.reply = json(TOOL_ANSWER["openai-chat"].body);
+  const port = await freePort();
+  Object.assign(env, { TING_TLS_PROXY_PORT: String(port), TING_PRIVATE_UPSTREAMS: upstream.origin });
+  try {
+    await cli("set-public-url", "https://example.com/ting");
+    const token = await cli("bootstrap-token");
+    const db = openDatabase(join(dir.path, "ting.db"));
+    addStaleAccounts(db, dir.path);
+    db.close();
+    await start();
+    const client = new Client(`http://127.0.0.1:${port}/ting`, "https://example.com", { "x-forwarded-proto": "https" });
+    assert.equal((await client.send("POST", "/api/bootstrap", { token, initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
+    assert.equal((await client.login()).status, 200);
+    await client.send("PUT", "/api/egress", { enabled: true, proxyUrl: proxy.url, testUrl: upstream.origin });
+    const { id } = (await client.send("POST", "/api/providers", { name: "Key", format: "openai-chat", baseUrl: `${upstream.origin}/v1`, apiKey: "sk-synthetic" })).json.provider;
+    await client.send("PUT", `/api/providers/${id}/models`, { models: [{ upstreamModel: "other", alias: "key-model" }] });
+    const authorization = `Bearer ${(await client.send("POST", "/api/keys", { name: "sdk" })).json.secret}`;
+    const ask = async (model: string) => (await client.send("POST", "/v1/chat/completions", { model, messages: [{ role: "user", content: "hi" }] }, { authorization })).status;
+    assert.deepEqual((await client.send("GET", "/v1/models", undefined, { authorization })).json.data.map(({ id }: any) => id), ["key-model"]);
+    assert.deepEqual([await ask("stale-plan"), await ask("stale-other"), await ask("stale-combo")], [404, 404, 503]);
+    for (const id of Object.values(STALE)) {
+      assert.equal((await client.send("POST", `/api/accounts/${id}/check`, {})).json.error.code, "account_unsupported");
+      assert.equal((await client.send("POST", `/api/quota/${id}/refresh`, {})).json.report.state, "unsupported");
+      assert.equal((await client.send("POST", "/api/accounts/authorizations", { vendor: "chatgpt", flow: "callback", accountId: id, confirmed: true })).json.error.code, "unsupported_vendor");
+      assert.equal((await client.send("POST", `/api/accounts/${id}/disconnect`, {})).json.revocation, "unconfirmed");
+    }
+    for (const id of ["p-plan", "p-other"]) {
+      assert.equal((await client.send("POST", `/api/providers/${id}/discover`, {})).json.error.code, "account_unsupported");
+      assert.equal((await client.send("POST", `/api/providers/${id}/test`, { upstreamModel: "real-model", acceptCost: true })).json.error.code, "account_unsupported");
+    }
+    assert.equal(proxy.connections, 0);
+    assert.equal(await ask("key-model"), 200);
+    assert.deepEqual([...new Set(proxy.targets)], [new URL(upstream.origin).host]);
+    for (const secret of STALE_TOKENS) assert.equal(output.includes(secret), false);
+  } finally {
+    await stop();
+    await proxy.close();
+    await upstream.close();
   }
 });
 

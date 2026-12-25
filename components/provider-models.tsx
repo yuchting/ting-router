@@ -30,6 +30,7 @@ export function ProviderModels({ provider, onChange }: EditorProps) {
   const [message, setMessage] = useState<string | null>(null);
   const [test, setTest] = useState<(ModelTestResult & { model: string }) | null>(null);
 
+  const isUsable = provider.credentialsReadable && provider.account?.available !== false;
   const visible = [...rows].filter(([model, { alias }]) => `${model}\n${alias}`.toLowerCase().includes(filter.trim().toLowerCase()));
   const chosen = [...rows.values()].filter((row) => row.selected).length;
   const allVisible = visible.length > 0 && visible.every(([, row]) => row.selected);
@@ -70,7 +71,7 @@ export function ProviderModels({ provider, onChange }: EditorProps) {
         Clients see only the public names of the models you select. An empty public name is filled in when you save and then stays the same.
       </p>
       <div className="mb-4 flex flex-wrap items-end gap-2">
-        <Button quiet disabled={busy || !provider.credentialsReadable} onClick={() => void discover()}>Discover models</Button>
+        <Button quiet disabled={busy || !isUsable} onClick={() => void discover()}>Discover models</Button>
         <form
           method="post"
           className="flex items-end gap-2"
@@ -127,7 +128,7 @@ export function ProviderModels({ provider, onChange }: EditorProps) {
                         onChange={(event) => edit([model], { alias: event.target.value })}
                       />
                     </td>
-                    <td className="px-3 py-2"><Button quiet aria-label={`Test ${model}`} disabled={busy || !provider.credentialsReadable} onClick={() => runTest(model)}>Test</Button></td>
+                    <td className="px-3 py-2"><Button quiet aria-label={`Test ${model}`} disabled={busy || !isUsable} onClick={() => runTest(model)}>Test</Button></td>
                   </tr>
                 ))}
               </tbody>

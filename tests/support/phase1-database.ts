@@ -155,6 +155,33 @@ export const SCHEMA_4 = `
   CREATE INDEX session_bindings_by_revision ON session_bindings (profile_id, revision);
   `;
 
+/** Added in schema version 5, the only one of phase 4. */
+export const SCHEMA_5 = `
+  CREATE TABLE price_templates (
+    id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (provider_id, model)
+  ) STRICT;
+  CREATE TABLE price_versions (
+    id TEXT PRIMARY KEY,
+    template_id TEXT NOT NULL REFERENCES price_templates(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    input INTEGER CHECK (input BETWEEN 0 AND 99999999999),
+    cache_read INTEGER CHECK (cache_read BETWEEN 0 AND 99999999999),
+    cache_write INTEGER CHECK (cache_write BETWEEN 0 AND 99999999999),
+    cache_write_5m INTEGER CHECK (cache_write_5m BETWEEN 0 AND 99999999999),
+    cache_write_1h INTEGER CHECK (cache_write_1h BETWEEN 0 AND 99999999999),
+    output INTEGER CHECK (output BETWEEN 0 AND 99999999999),
+    assume_uncached INTEGER NOT NULL CHECK (assume_uncached IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    UNIQUE (template_id, version)
+  ) STRICT;
+  CREATE TRIGGER price_versions_are_immutable BEFORE UPDATE ON price_versions
+    BEGIN SELECT RAISE(ABORT, 'a price version cannot be changed'); END;
+  `;
+
 export const PHASE_1 = { password: "synthetic-password-1", key: "tr_synthetic-phase-1-key", revokedKey: "tr_synthetic-phase-1-revoked", session: "p".repeat(43), publicUrl: "https://example.com/ting" };
 
 export async function createPhase1Database(path: string): Promise<void> {

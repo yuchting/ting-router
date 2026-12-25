@@ -14,7 +14,7 @@ Create Combos on the Combos page. The order there is the order in which models a
 | The same for all models of a request together | 15 minutes |
 | Events held back while waiting for a valid beginning | 256 KiB |
 
-**Names.** Models and Combos share one set of public names. A name that one of them has is refused for the other, also while a Combo is disabled. `/v1/models` lists enabled Combos.
+**Names.** Models and Combos share one set of public names. A name that one of them has is refused for the other, also while a Combo is disabled. `/v1/models` lists enabled Combos, except those that have only models of unavailable [accounts](accounts.md) left.
 
 **Models in a Combo** are remembered by an internal ID, not by name. A model can be renamed without any effect on the Combo.
 
@@ -23,6 +23,7 @@ Create Combos on the Combos page. The order there is the order in which models a
 | Provider disabled | Its models are skipped and marked in the list |
 | Model deselected, or provider deleted | The entry is skipped and shown as removed until you take it out. Selecting the model again creates a new one, which you have to add. |
 | Credential unreadable | The model is skipped |
+| Provider uses an [account](accounts.md) that this release cannot use | The model is skipped and marked. It cannot be added to a Combo. |
 
 If no model is available, the client gets status 503 `provider_unavailable`.
 

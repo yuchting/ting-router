@@ -3,7 +3,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { transaction } from "./database.ts";
 import { AppError } from "./errors.ts";
 import { purgeArchived } from "./modifiers.ts";
-import type { Providers, ResolvedModel } from "./providers.ts";
+import { accountUnavailable, type Providers, type ResolvedModel } from "./providers.ts";
 import { COMBO_LIMITS, type CandidateView, type Combo, type SelectableModel } from "../shared/combo-types.ts";
 import { isModelAlias } from "../shared/provider-types.ts";
 
@@ -13,7 +13,7 @@ export interface ComboCandidate {
   modelId: string;
   /** Null when the model was removed. */
   providerId: string | null;
-  /** False when the model was removed or its provider is disabled. */
+  /** False when the model was removed, its provider is disabled, or this release cannot use the account of its provider. */
   usable: boolean;
   /** Decrypts the credentials, only when the candidate's turn has come. */
   open(): ResolvedModel;
@@ -47,8 +47,9 @@ export class Combos {
 
   selectable(): SelectableModel[] {
     return this.db
-      .prepare("SELECT m.id, m.alias, p.name AS provider, p.enabled FROM provider_models m JOIN providers p ON p.id = m.provider_id ORDER BY m.alias")
+      .prepare("SELECT m.id, m.alias, m.provider_id, p.name AS provider, p.enabled FROM provider_models m JOIN providers p ON p.id = m.provider_id ORDER BY m.alias")
       .all()
+      .filter((row) => this.providers.isAvailable(String(row.provider_id)))
       .map((row) => ({ id: String(row.id), alias: String(row.alias), provider: String(row.provider), enabled: row.enabled === 1 }));
   }
 
@@ -109,7 +110,7 @@ export class Combos {
       candidates: rows.map((row) => ({
         modelId: String(row.model_id),
         providerId: row.id === null ? null : String(row.id),
-        usable: row.enabled === 1,
+        usable: row.enabled === 1 && this.providers.isAvailable(String(row.id)),
         open: () => this.providers.openModel(row),
       })),
     };
@@ -137,7 +138,7 @@ export class Combos {
     const id = String(row.id);
     const candidates = this.db
       .prepare(
-        `SELECT x.model_id, m.alias, p.name, p.enabled FROM combo_candidates x
+        `SELECT x.model_id, m.alias, m.provider_id, p.name, p.enabled FROM combo_candidates x
           LEFT JOIN provider_models m ON m.id = x.model_id LEFT JOIN providers p ON p.id = m.provider_id
           WHERE x.combo_id = ? ORDER BY x.position`,
       )
@@ -146,7 +147,7 @@ export class Combos {
         modelId: String(candidate.model_id),
         alias: candidate.alias as string | null,
         provider: candidate.name as string | null,
-        state: candidate.alias === null ? "removed" : candidate.enabled === 1 ? "available" : "provider_disabled",
+        state: candidate.alias === null ? "removed" : !this.providers.isAvailable(String(candidate.provider_id)) ? "account_unavailable" : candidate.enabled === 1 ? "available" : "provider_disabled",
       }));
     return {
       id,
@@ -161,10 +162,12 @@ export class Combos {
   }
 
   private storeCandidates(id: string, modelIds: string[]): void {
-    const exists = this.db.prepare("SELECT 1 FROM provider_models WHERE id = ?");
-    if (!modelIds.every((modelId) => exists.get(modelId))) {
+    const find = this.db.prepare("SELECT provider_id FROM provider_models WHERE id = ?");
+    const owners = modelIds.map((modelId) => find.get(modelId));
+    if (owners.includes(undefined)) {
       throw new AppError(422, "unknown_candidate", "A candidate is not a public model of a provider, or it was removed. Combos cannot contain other Combos.");
     }
+    if (!owners.every((owner) => this.providers.isAvailable(String(owner!.provider_id)))) throw accountUnavailable();
     this.db.prepare("DELETE FROM combo_candidates WHERE combo_id = ?").run(id);
     const insert = this.db.prepare("INSERT INTO combo_candidates (combo_id, position, model_id) VALUES (?, ?, ?)");
     for (const [position, modelId] of modelIds.entries()) insert.run(id, position, modelId);

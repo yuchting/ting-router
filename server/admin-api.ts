@@ -1,3 +1,8 @@
+import { routeAccounts } from "./account-api.ts";
+import type { Accounts } from "./accounts/accounts.ts";
+import type { Authorizations } from "./accounts/authorizations.ts";
+import type { Quotas } from "./accounts/quota.ts";
+import type { VendorAdapter } from "./accounts/vendor.ts";
 import type { AdminAuth } from "./admin-auth.ts";
 import type { ApiKeys } from "./api-keys.ts";
 import { routeCombos } from "./combo-api.ts";
@@ -33,6 +38,11 @@ export interface Services {
   sessions: SessionBindings;
   pricing: Pricing;
   history: History;
+  /** The vendors whose sign-in can be used, by ID. */
+  vendors: ReadonlyMap<string, VendorAdapter>;
+  accounts: Accounts;
+  authorizations: Authorizations;
+  quotas: Quotas;
 }
 
 const LIMITS = { perClient: 10, overall: 60, refillMs: 30_000, maxClients: 1_000 };
@@ -122,6 +132,7 @@ async function route(services: Services, limiter: AttemptLimiter, context: Reque
   switch (`${method} ${path}`) {
     case "POST /api/logout":
       for (const token of presented) auth.logout(token);
+      services.authorizations.sweep();
       res.setHeader("Set-Cookie", clearedCookies(basePath));
       return sendJson(res, 200, { ok: true });
 
@@ -131,6 +142,7 @@ async function route(services: Services, limiter: AttemptLimiter, context: Reque
       const next = requireString(body, "newPassword");
       limitAttempts();
       const { token } = await auth.changePassword(session, current, next);
+      services.authorizations.sweep();
       res.setHeader("Set-Cookie", sessionCookie(token, basePath, origin));
       return sendJson(res, 200, { ok: true });
     }
@@ -142,6 +154,7 @@ async function route(services: Services, limiter: AttemptLimiter, context: Reque
       const body = await readJsonObject(req);
       assertSession(auth, session);
       const { changed } = publicUrl.set(body.url === null ? null : requireString(body, "url"));
+      if (changed) services.authorizations.sweep();
       if (changed) res.setHeader("Set-Cookie", clearedCookies(basePath));
       return sendJson(res, 200, { ...publicUrlState(services), changed });
     }
@@ -165,6 +178,8 @@ async function route(services: Services, limiter: AttemptLimiter, context: Reque
   }
   if (id && method === "DELETE") return sendJson(res, 200, { key: keys.revoke(id) });
   const recheck = () => assertSession(auth, session);
+  const requester = { session, isLive: () => auth.findSession([session]) !== null, origin, basePath };
+  if (await routeAccounts(services, context, requester, recheck)) return;
   if (await routeProviders(services, context, recheck)) return;
   if (await routeCombos(services, context, recheck)) return;
   if (await routeUsage(services, context, recheck)) return;

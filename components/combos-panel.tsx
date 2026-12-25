@@ -11,7 +11,7 @@ interface ComboData {
   profiles: ModifierProfile[];
 }
 
-const STATES: Record<CandidateState, string> = { available: "available", provider_disabled: "provider disabled, skipped", removed: "removed, skipped" };
+const STATES: Record<CandidateState, string> = { available: "available", provider_disabled: "provider disabled, skipped", account_unavailable: "account unavailable in this release, skipped", removed: "removed, skipped" };
 
 export function CombosPanel({ selected }: { selected: string | null }) {
   const [data, setData] = useState<ComboData | null>(null);
@@ -59,11 +59,12 @@ function ComboForm({ data, combo, onSaved }: { data: ComboData; combo: Combo | n
   const [next, setNext] = useState("");
   const { models, profiles } = data;
   const known = new Map(models.map((model) => [model.id, model]));
+  const stored = new Map(combo?.candidates.map((candidate) => [candidate.modelId, candidate]));
   const free = models.filter((model) => !order.includes(model.id));
   const hasRemoved = order.some((id) => !known.has(id));
   const reordered = order.join() !== combo?.candidates.map(({ modelId }) => modelId).join();
-  const labelOf = (id: string, position: number) => known.get(id)?.alias ?? `removed model ${position + 1}`;
-  const stateOf = (id: string): CandidateState => (!known.has(id) ? "removed" : known.get(id)!.enabled ? "available" : "provider_disabled");
+  const labelOf = (id: string, position: number) => known.get(id)?.alias ?? stored.get(id)?.alias ?? `removed model ${position + 1}`;
+  const stateOf = (id: string): CandidateState => (!known.has(id) ? (stored.get(id)?.state === "account_unavailable" ? "account_unavailable" : "removed") : known.get(id)!.enabled ? "available" : "provider_disabled");
   const move = (from: number, to: number) =>
     setOrder((all) => {
       const changed = [...all];
@@ -108,7 +109,7 @@ function ComboForm({ data, combo, onSaved }: { data: ComboData; combo: Combo | n
               );
             })}
           </ol>
-          {hasRemoved && <p>Models that no longer exist are skipped. {reordered ? "Remove them to save the changed list." : "You can keep them while you change other settings."}</p>}
+          {hasRemoved && <p>Models that no longer exist, or whose account is unavailable, are skipped. {reordered ? "Remove them to save the changed list." : "You can keep them while you change other settings."}</p>}
           {models.length === 0 ? (
             <p>There are no direct models yet. <a className="text-teal-800 underline" href="./providers">Select some of a provider first.</a></p>
           ) : (

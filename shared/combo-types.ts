@@ -4,8 +4,11 @@ export const MODIFIER_LIMITS = { profiles: 200, revisions: 500, rules: 32, rules
 /** Pinned sessions. A new one beyond a limit is refused; existing ones are never dropped to make room. */
 export const SESSION_LIMITS = { perKey: 100_000, total: 250_000 } as const;
 
-/** "removed": the model was deselected or its provider deleted. The entry stays until an admin removes it. */
-export type CandidateState = "available" | "provider_disabled" | "removed";
+/**
+ * "removed": the model was deselected or its provider deleted. "account_unavailable": this release cannot use the
+ * account of its provider. The entry stays until an admin removes it.
+ */
+export type CandidateState = "available" | "provider_disabled" | "account_unavailable" | "removed";
 
 export interface CandidateView {
   modelId: string;

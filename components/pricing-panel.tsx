@@ -22,7 +22,8 @@ function PriceList({ provider, model }: { provider: string; model: string }) {
     const search = new URLSearchParams({ ...(provider ? { provider } : {}), ...(model ? { model } : {}) }).toString();
     Promise.all([request<{ providers: Provider[] }>("GET", "providers"), request<{ prices: PriceTemplate[] }>("GET", `pricing?${search}`)]).then(
       ([known, found]) => {
-        setProviders(known.providers);
+        // The use of an account counts against a plan and has no price.
+        setProviders(known.providers.filter(({ account }) => account === null));
         setPrices(found.prices);
       },
       (cause: Error) => setLoadError(cause.message),

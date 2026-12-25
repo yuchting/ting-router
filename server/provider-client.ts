@@ -3,6 +3,7 @@ import type { Readable } from "node:stream";
 import type { Dispatcher } from "undici";
 import type { CredentialGuard } from "./credential-guard.ts";
 import { toEgressError, type Egress } from "./egress.ts";
+import { AppError } from "./errors.ts";
 import { GatewayError, invalidResponse, NO_RETRY, responseTooLarge, type FailureKind, type ProviderCategory } from "./inference/errors.ts";
 import { assertJsonLimits, isObject, parseJsonObject, type JsonObject } from "./inference/json.ts";
 import { closeBody } from "./inference/sse.ts";
@@ -31,6 +32,8 @@ export type ProviderResponse = Dispatcher.ResponseData;
 
 /** Every request with a provider credential is made here. The URL is always below the configured base URL. */
 export async function callProvider(egress: Egress, target: ProviderTarget, call: ProviderCall): Promise<ProviderResponse> {
+  // Nothing is sent without the credential that belongs to it.
+  if (target.account && (target.account.version === undefined || target.apiKey === null)) throw new AppError(503, "account_not_ready", "The account of this provider is not ready.");
   const { endpoint, search, body, stream = false, client, signal, headersTimeoutMs, idleTimeoutMs } = call;
   const response = await egress.request({
     url: { ...target.baseUrl, href: target.baseUrl.href + endpoint, ...(search ? { search } : {}) },
@@ -80,7 +83,7 @@ const STATUS_BY_CODE: Record<string, number> = {
 const TRANSIENT_STATUS: ReadonlySet<unknown> = new Set([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529]);
 /** Refusals by policy, permission or billing. They count whatever the status is. */
 const REFUSALS: ReadonlySet<unknown> = new Set([
-  "authentication_error", "permission_error", "permission_denied", "insufficient_permissions", "invalid_api_key", "billing_error", "insufficient_quota",
+  "authentication_error", "permission_error", "permission_denied", "insufficient_permissions", "invalid_api_key", "billing_error", "insufficient_quota", "subscription_sharing_usage_limit_exceeded",
   "content_policy_violation", "content_filter", "image_content_policy_violation", "policy_violation", "cyber_policy", "invalid_prompt", "safety_error",
 ]);
 /** The same for the detail that Anthropic adds to an error whose type is that of a temporary one. */
@@ -88,6 +91,7 @@ const REFUSAL_DETAILS: ReadonlySet<unknown> = new Set(["enforced_spend_limit_rea
 /** Errors inside a body or stream have no status of their own. An unknown label is not taken for a temporary problem. */
 const TRANSIENT_LABELS: ReadonlySet<unknown> = new Set([
   "rate_limit_error", "rate_limit_exceeded", "overloaded_error", "overloaded", "timeout_error", "timeout", "api_error", "server_error", "internal_error", "internal_server_error", "service_unavailable", "slow_down",
+  "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable",
 ]);
 const REQUEST_LABELS: ReadonlySet<unknown> = new Set(["invalid_request_error", "not_found_error", "request_too_large", "model_not_found", "context_length_exceeded"]);
 
@@ -106,7 +110,7 @@ function failureKind(status: number | null, error: JsonObject): FailureKind {
   return labels.every((label) => label === undefined || label === null || label === "error") ? "transient" : "terminal";
 }
 
-const QUOTA_LABELS: ReadonlySet<unknown> = new Set(["insufficient_quota", "billing_error", "enforced_spend_limit_reached"]);
+const QUOTA_LABELS: ReadonlySet<unknown> = new Set(["insufficient_quota", "billing_error", "enforced_spend_limit_reached", "subscription_sharing_usage_limit_exceeded"]);
 const ACCESS_LABELS: ReadonlySet<unknown> = new Set(["authentication_error", "permission_error", "permission_denied", "insufficient_permissions", "invalid_api_key"]);
 
 /** What records say about a provider's error. The provider's own label can be any text, so it only selects one of these. */

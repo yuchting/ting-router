@@ -2,6 +2,8 @@ import http from "node:http";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import type { AuthorizationOptions } from "../../server/accounts/authorizations.ts";
+import type { VendorAdapter } from "../../server/accounts/vendor.ts";
 import { AdminAuth, INITIAL_PASSWORD } from "../../server/admin-auth.ts";
 import { openDatabase } from "../../server/database.ts";
 import type { History, HistoryConfig } from "../../server/history/history.ts";
@@ -56,6 +58,9 @@ export interface StartOptions {
   rules?: readonly ModifierRule[];
   sessionLimits?: { perKey: number; total: number };
   history?: HistoryConfig;
+  /** Without them the server is as in production, which has none. */
+  vendors?: readonly VendorAdapter[];
+  authorization?: AuthorizationOptions;
   /** Pretends every connection comes from this address, without an external listener. */
   peerAddress?: string;
 }
@@ -74,7 +79,7 @@ export async function startTing(options: StartOptions = {}): Promise<TestInstanc
   };
   const servers = createTingServer({
     config: { host: "127.0.0.1", port, tlsProxyPort: null, dataDir: dir.path, historyDir: dir.path, keyFile: join(dir.path, "provider.key"), privateUpstreams: options.privateUpstreams ?? new Set() }, db, renderer, extraRoutes: options.extraRoutes, inferenceLimits: options.limits,
-    inferenceHooks: options.hooks, modifierRules: options.rules, sessionLimits: options.sessionLimits, historyConfig: options.history,
+    inferenceHooks: options.hooks, modifierRules: options.rules, sessionLimits: options.sessionLimits, historyConfig: options.history, vendorAdapters: options.vendors, authorizationOptions: options.authorization,
   });
   if (options.peerAddress) {
     for (const server of [servers.direct, servers.tlsProxy]) {

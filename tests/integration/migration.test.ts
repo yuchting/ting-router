@@ -14,7 +14,7 @@ import { openDatabase, RESTORED_TABLES } from "../../server/database.ts";
 import { Pricing } from "../../server/pricing.ts";
 import { PublicUrlSetting } from "../../server/public-url.ts";
 import { SecretStore } from "../../server/secret-store.ts";
-import { createPhase1Database, PHASE_1, SCHEMA_2, SCHEMA_3, SCHEMA_4 } from "../support/phase1-database.ts";
+import { createPhase1Database, PHASE_1, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5 } from "../support/phase1-database.ts";
 import { tempDir } from "../support/temp.ts";
 
 const ACCEPT = { acceptCredentialRollback: true };
@@ -48,7 +48,7 @@ test("a phase 1 database is upgraded in place and keeps its data", async () => {
   await createPhase1Database(file);
   const db = openDatabase(file);
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 5);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 6);
     assert.equal(new AdminAuth(db).findSession([PHASE_1.session]), PHASE_1.session, "an in-place upgrade keeps sessions");
     await assertPhase1Data(db);
     addProvider(db);
@@ -325,7 +325,7 @@ test("a phase 3 database gets prices and keeps everything; its backups restore, 
   copyFileSync(phase3, file);
   const db = openDatabase(file);
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 5);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 6);
     assert.equal(new AdminAuth(db).findSession([PHASE_1.session]), PHASE_1.session);
     await assertPhase1Data(db);
     assert.deepEqual(["combos", "combo_candidates", "session_bindings", "provider_models", "price_templates"].map((table) => db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n), [1, 1, 1, 2, 0]);
@@ -346,6 +346,49 @@ test("a phase 3 database gets prices and keeps everything; its backups restore, 
       damaged.close();
       await assert.rejects(restoreDatabase(path, file, ACCEPT), /content is invalid|foreign key/, sql);
     }
+  } finally {
+    db.close();
+  }
+});
+
+test("a phase 4 database gets accounts and keeps everything; its backups restore, and damaged accounts are refused", async () => {
+  const phase4 = join(dir.path, "phase4.db");
+  await createPhase2Database(phase4);
+  const raw = new DatabaseSync(phase4);
+  raw.exec(SCHEMA_4);
+  raw.exec(SCHEMA_5);
+  raw.exec("PRAGMA user_version = 5");
+  raw.exec(`INSERT INTO price_templates VALUES ('${M1}', 'p1', 'model-a', 1); INSERT INTO price_versions VALUES ('${M2}', '${M1}', 1, 5, NULL, NULL, NULL, NULL, 7, 0, 1)`);
+  raw.close();
+  copyFileSync(phase4, file);
+  const db = openDatabase(file);
+  const count = (table: string) => db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n;
+  try {
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 6);
+    assert.equal(new AdminAuth(db).findSession([PHASE_1.session]), PHASE_1.session);
+    await assertPhase1Data(db);
+    assert.deepEqual(["providers", "provider_models", "price_versions", "accounts", "vendor_apps"].map(count), [1, 2, 1, 0, 0]);
+    db.exec(`INSERT INTO accounts VALUES ('${P}', 'chatgpt', 'Mine', 'oaiapp_1', 'http://127.0.0.1:9175/oauth-callback', 'user-1', 'a@example.com', 'active', NULL, ${SEALED}, 1, 5, 1, 7, 3, 1, 1);
+      INSERT INTO vendor_apps VALUES ('synthetic', 'client', ${SEALED}, 'https://example.com/ting/oauth-callback', 1); INSERT INTO provider_accounts VALUES ('p1', '${P}')`);
+    const saved = join(dir.path, "saved.db");
+    await backupDatabase(file, saved);
+    await restoreDatabase(phase4, file, ACCEPT);
+    assert.deepEqual(["accounts", "vendor_apps", "provider_accounts"].map(count), [0, 0, 0]);
+    await restoreDatabase(saved, file, ACCEPT);
+    assert.deepEqual({ ...db.prepare("SELECT status, credential, renewing_until, version FROM accounts").get() }, { status: "authentication_required", credential: null, renewing_until: 0, version: 4 });
+    assert.deepEqual(["accounts", "vendor_apps", "provider_accounts"].map(count), [1, 1, 1]);
+    for (const [index, sql] of [
+      "UPDATE accounts SET id = 'x'", "UPDATE accounts SET vendor = 'Bad Vendor'", "UPDATE accounts SET client_id = 'a b'", "UPDATE accounts SET callback = 'https://example.com/other'", "UPDATE accounts SET callback = 'https://user@example.com/oauth-callback'",
+      "UPDATE accounts SET label = ''", "UPDATE accounts SET identity = 'a' || char(10)", "UPDATE vendor_apps SET callback = 'javascript:x/oauth-callback'", "UPDATE vendor_apps SET secret = x'00'", `UPDATE providers SET secret = ${SEALED}`, "UPDATE provider_accounts SET account_id = 'x'",
+    ].entries()) {
+      const path = join(dir.path, `damaged-account-${index}.db`);
+      copyFileSync(saved, path);
+      const damaged = new DatabaseSync(path, { enableForeignKeyConstraints: false });
+      damaged.exec(sql);
+      damaged.close();
+      await assert.rejects(restoreDatabase(path, file, ACCEPT), /content is invalid|foreign key/, sql);
+    }
+    assert.equal(count("accounts"), 1);
   } finally {
     db.close();
   }

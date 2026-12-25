@@ -129,6 +129,8 @@ OpenAI clients use `<public URL>/v1`; Anthropic clients use `<public URL>`. A cl
 
 [Combos and context modifiers](docs/combos.md) describes when the next model is used, and how client sessions keep their context modifier revision. This release has no context modifier rules yet.
 
+Providers need an API key. **Signing in with a subscription, such as a ChatGPT plan, is unavailable**, and so are quotas. [Accounts and quotas](docs/accounts.md) says why for each vendor, and which alternatives exist.
+
 [Providers and inference](docs/providers.md) describes the exact compatibility, the outgoing proxy, address restrictions, credential storage, and limits.
 
 ## Usage, prices and logs
@@ -152,7 +154,7 @@ npm run admin -- backup /path/to/ting-backup.db
 npm run admin -- restore /path/to/ting-backup.db --accept-credential-rollback
 ```
 
-Both work while the server runs. Backups contain settings, the password hash, key digests, Combos, context modifier profiles, pinned client sessions, and prices, so store them privately. They omit admin sign-ins and bootstrap tokens. Provider credentials in them are encrypted, and **the key file is not included**: keep a separate copy of `provider.key`. See [Stored credentials](docs/providers.md#stored-credentials).
+Both work while the server runs. Backups contain settings, the password hash, key digests, Combos, context modifier profiles, pinned client sessions, and prices, so store them privately. They omit admin sign-ins, bootstrap tokens, and the [sign-ins of accounts](docs/accounts.md#renewal-disconnecting-and-problems), which are needed again after every restore. Provider credentials in them are encrypted, and **the key file is not included**: keep a separate copy of `provider.key`. See [Stored credentials](docs/providers.md#stored-credentials).
 
 **Usage and logs are in a separate file, `history.db`.** The commands above neither save nor change it, so a restore loses no usage record. `backup-usage` and `restore-usage` do that for the usage records; see [Backup of usage records](docs/usage.md#backup-of-usage-records). Detail logs and the console log are in no backup.
 
@@ -177,7 +179,7 @@ How restore protects current data:
 
 - The backup is checked first: application ID, schema version, every table and index, SQLite integrity and constraints, foreign keys, password hash format, key digests, the public URL, provider addresses and model names, Combos and context modifier rules, and the form and consistency of proxy settings. A rejected file changes nothing.
 - Restore then takes SQLite's write lock, saves the current data as `ting.db.before-restore-<time>`, and replaces the contents in one transaction. Other writers, including a running server, wait until it finishes, so no confirmed change can fall between the saved copy and the replacement. The server gives up on a write after 5 seconds and reports an error.
-- All admin sign-ins and bootstrap tokens are removed.
+- All admin sign-ins and bootstrap tokens are removed, and accounts have to be signed in again.
 - The data directory is created if it does not exist.
 
 Delete the saved copy when you no longer need it; it contains the replaced password hash and key digests.
@@ -199,7 +201,7 @@ The server also checks its own database at startup and refuses one with a foreig
 
 The browser tests use `TING_TEST_CHROME` if set, then the revision pinned by `playwright-core`, then `/usr/bin/google-chrome`. To install the pinned one without root access, run `npx playwright-core install chromium`. With `CI` set, the system Chrome is never used. `npm run test:tools` checks the browser and `openssl`.
 
-`server/` is the Node server that owns the mount path, authentication, and API. `app/` and `components/` are the Next.js console. `shared/mount.ts` is the only place that parses public URLs and prefixes. `server/egress.ts` is the only place that opens outgoing connections. `server/credential-guard.ts` keeps provider credentials out of errors and answers. `server/inference/` holds one file per protocol: same-protocol traffic is passed through, `core.ts` defines the small subset used to translate between protocols, and `combo.ts` decides whether another model is tried. `server/modifier-rules.ts` defines what a context modifier rule is. `server/inference/usage.ts` reads token counts from provider answers and `server/cost.ts` prices them. `server/history/` stores usage and logs in threads of its own; `redact.ts` there decides what a detail log may contain.
+`server/` is the Node server that owns the mount path, authentication, and API. `app/` and `components/` are the Next.js console. `shared/mount.ts` is the only place that parses public URLs and prefixes. `server/egress.ts` is the only place that opens outgoing connections. `server/accounts/` holds the sign-in, renewal, and quotas of accounts; the release has no adapter for any vendor, and `vendors.ts` says why. `server/credential-guard.ts` keeps provider credentials out of errors and answers. `server/inference/` holds one file per protocol: same-protocol traffic is passed through, `core.ts` defines the small subset used to translate between protocols, and `combo.ts` decides whether another model is tried. `server/modifier-rules.ts` defines what a context modifier rule is. `server/inference/usage.ts` reads token counts from provider answers and `server/cost.ts` prices them. `server/history/` stores usage and logs in threads of its own; `redact.ts` there decides what a detail log may contain.
 
 Next.js is built with `assetPrefix: "."`, so assets load relative to the current page. This requires every console page to be exactly one path segment below the mount root; use query parameters for detail views, as `keys?status=revoked` does. Navigation uses full page loads instead of client-side transitions.
 

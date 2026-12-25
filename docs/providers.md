@@ -32,7 +32,7 @@ Names in the list come from the provider and are treated as untrusted. Names wit
 
 | Setting | Where | Meaning |
 | --- | --- | --- |
-| Proxy | Settings page | One SOCKS5 or HTTPS proxy for everything sent to providers |
+| Proxy | Settings page | One SOCKS5 or HTTPS proxy for everything sent to providers and, for [accounts](accounts.md), to vendors |
 | `TING_PRIVATE_UPSTREAMS` | Environment | Comma-separated exact origins, such as `http://127.0.0.1:11434`, that may use plain HTTP or a non-public address |
 
 Without a proxy:
@@ -53,7 +53,7 @@ Redirects are never followed. The proxy address itself is not restricted, becaus
 
 ## Stored credentials
 
-Provider API keys, header values, and the proxy credential are encrypted with AES-256-GCM. The key is in a separate file, `provider.key` in the data directory, or the path in `TING_KEY_FILE`. It is created when the first credential is stored, must belong to the server's user, and must not be accessible to others (mode `0600`).
+Provider API keys, header values, the proxy credential, and the tokens of [accounts](accounts.md) are encrypted with AES-256-GCM. The key is in a separate file, `provider.key` in the data directory, or the path in `TING_KEY_FILE`. It is created when the first credential is stored, must belong to the server's user, and must not be accessible to others (mode `0600`).
 
 - **Backups do not contain the key file.** Copy it once and keep it apart from the backups. Whoever has both can read the credentials.
 - To restore on another machine, put the key file in place as well. Backups from before this release restore normally and need no key file.

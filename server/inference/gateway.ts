@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Accounts } from "../accounts/accounts.ts";
 import type { ApiKeys } from "../api-keys.ts";
 import type { ComboRoute, Combos } from "../combos.ts";
 import { CredentialGuard } from "../credential-guard.ts";
@@ -17,6 +18,7 @@ import { isUpstreamModel, type Protocol } from "../../shared/provider-types.ts";
 import { anthropicMessages } from "./anthropic-messages.ts";
 import { BODY_COST, JsonWork, StreamState, WorkBudget, type Reservation, type StreamLimits } from "./budget.ts";
 import { accountReference } from "./account-state.ts";
+import { collectResponse, planBody } from "./chatgpt-plan.ts";
 import { tryInOrder, type ComboLimits } from "./combo.ts";
 import { errorIn, sseMessage, type CoreEvent, type CoreRequest, type Dialect, type Ending, type StreamMessage, type StreamPhase } from "./core.ts";
 import { findSession } from "./downstream-session.ts";
@@ -78,6 +80,7 @@ export interface InferenceServices {
   egress: Egress;
   combos: Combos;
   sessions: SessionBindings;
+  accounts: Accounts;
 }
 
 export interface InferenceOptions {
@@ -174,7 +177,7 @@ interface Running {
  * Serves /v1. Clients choose a public model name; the provider, its URL and
  * its credentials come only from the stored configuration.
  */
-export function createInference({ keys, providers, egress, combos, sessions }: InferenceServices, { limits: overrides = {}, rules = AVAILABLE_RULES, hooks = {} }: InferenceOptions = {}) {
+export function createInference({ keys, providers, egress, combos, sessions, accounts }: InferenceServices, { limits: overrides = {}, rules = AVAILABLE_RULES, hooks = {} }: InferenceOptions = {}) {
   const limits = { ...DEFAULT_LIMITS, ...overrides };
   const work = new WorkBudget(limits.maxWorkBytes);
   let active = 0;
@@ -202,13 +205,17 @@ export function createInference({ keys, providers, egress, combos, sessions }: I
       );
     };
     try {
-      resolved = model();
+      const configured = model();
+      resolved = configured;
+      // An account's access may have to be renewed first. That is no request to the provider yet.
+      resolved = { ...configured, target: await accounts.prepare(configured.target) };
       const answer = await attempt(egress, resolved, request, limits, work, observed);
       const beginning = (readyMs = performance.now() - started);
       notify(() => hooks.ready?.({ ...attempted, readyMs: beginning }));
       return { answer, report };
     } catch (error) {
       const failure = toGatewayError(error);
+      if (resolved && failure.category === "provider_auth_failed") accounts.rejected(resolved.target);
       if (client.aborted) report({ ending: "canceled", failure: null });
       else report({ ending: failure.category === "provider_canceled" ? "canceled" : "failed", failure: describe(failure) }, failure);
       throw failure;
@@ -374,14 +381,16 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
     const provider = DIALECTS[target.format];
     const { stream, signal } = request;
     const native = provider === request.dialect;
-    const body = JSON.stringify(encodeBody(provider, request, upstreamModel, parsedArguments));
+    const encoded = encodeBody(provider, request, upstreamModel, parsedArguments);
+    const isPlan = target.route === "chatgpt-plan";
+    const body = JSON.stringify(isPlan ? planBody(encoded) : encoded);
     parsedArguments.release();
     observed.begin(provider, request, upstreamModel);
     response = await callProvider(egress, target, {
       endpoint: provider.endpoint,
       ...(request.beta ? { search: "?beta=true" } : {}),
       body,
-      stream,
+      stream: stream || isPlan,
       client: native ? request.headers : undefined,
       signal,
       headersTimeoutMs: limits.headersTimeoutMs,
@@ -390,7 +399,7 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
     if (response.statusCode !== 200) throw await failureOf(response, (body) => observed.see("body", body, guard));
     const headers = answerHeaders(response, guard);
     if (!stream) {
-      const { content, end } = await readAnswer(response, provider, request, guard, limits, memory, state.json, observed);
+      const { content, end } = await readAnswer(response, provider, request, guard, limits, memory, state, observed, isPlan);
       return { kind: "json", headers, content, end: () => end, close: async () => giveBack() };
     }
     const processor = native ? nativeStream(provider, request.model, guard, state, observed) : translatedStream(provider, request, guard, state, observed);
@@ -466,11 +475,14 @@ function encodeBody(provider: Dialect, { dialect, body, headers, beta, combo }: 
   }
 }
 
-async function readAnswer(response: ProviderResponse, provider: Dialect, { dialect, model, body: clientBody, combo }: ClientRequest, guard: CredentialGuard, limits: InferenceLimits, memory: Reservation, json: JsonWork, observed: Observation): Promise<{ content: Buffer; end: AnswerEnd }> {
+async function readAnswer(response: ProviderResponse, provider: Dialect, { dialect, model, body: clientBody, combo }: ClientRequest, guard: CredentialGuard, limits: InferenceLimits, memory: Reservation, state: StreamState, observed: Observation, isStreamed: boolean): Promise<{ content: Buffer; end: AnswerEnd }> {
   assertPlainEncoding(response);
-  const text = await readBounded(response.body, limits.maxResponseBytes, (size) => {
+  const { json } = state;
+  const hold = (size: number) => {
     if (!memory.hold(size * BODY_COST)) throw busy({ billed: true });
-  });
+  };
+  const text = isStreamed ? await collectResponse(response, provider, state) : await readBounded(response.body, limits.maxResponseBytes, hold);
+  if (isStreamed) hold(text.length);
   const body = json.parse(text);
   if (!body) throw invalidResponse();
   observed.see("body", body, guard);

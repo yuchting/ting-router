@@ -107,7 +107,7 @@ function ProviderList({ providers }: { providers: Provider[] | null }) {
                   <td className="py-2 pr-4">{FORMAT_LABELS[provider.format]}</td>
                   <td className="py-2 pr-4"><code className="break-all">{provider.baseUrl}</code></td>
                   <td className="py-2 pr-4">{provider.models.length}</td>
-                  <td className="py-2 pr-4">{!provider.credentialsReadable ? "credential unreadable" : provider.enabled ? "enabled" : "disabled"}</td>
+                  <td className="py-2 pr-4">{provider.account?.available === false ? "account unavailable" : !provider.credentialsReadable ? "credential unreadable" : provider.enabled ? "enabled" : "disabled"}</td>
                 </tr>
               ))}
             </tbody>

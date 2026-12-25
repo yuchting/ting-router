@@ -1,7 +1,15 @@
 import http, { type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { LOGIN_PATH, PAGES, type PageContext } from "../shared/pages.ts";
+import { Accounts } from "./accounts/accounts.ts";
+import { Authorizations, CALLBACK_PATH, type AuthorizationOptions } from "./accounts/authorizations.ts";
+import { sendCallbackPage } from "./accounts/callback-page.ts";
+import { hostId } from "./accounts/host-id.ts";
+import { OAuthClient } from "./accounts/oauth-client.ts";
+import { Quotas } from "./accounts/quota.ts";
+import type { VendorAdapter } from "./accounts/vendor.ts";
 import { createAdminApi, publicUrlState, type Services } from "./admin-api.ts";
 import { AdminAuth } from "./admin-auth.ts";
 import { ApiKeys } from "./api-keys.ts";
@@ -42,6 +50,12 @@ export interface TingServerOptions {
   modifierRules?: readonly ModifierRule[] | undefined;
   sessionLimits?: { perKey: number; total: number } | undefined;
   historyConfig?: HistoryConfig | undefined;
+  /**
+   * Vendors whose accounts can be used. The release has none, and server/main.ts
+   * passes none: there is no setting for it. Only tests do, with synthetic vendors.
+   */
+  vendorAdapters?: readonly VendorAdapter[] | undefined;
+  authorizationOptions?: AuthorizationOptions | undefined;
 }
 
 const PAGE_PATHS = new Set([LOGIN_PATH, ...PAGES.map((page) => page.path)]);
@@ -56,11 +70,16 @@ export interface TingServers {
   close(): Promise<void>;
 }
 
-export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig }: TingServerOptions): TingServers {
+export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig, vendorAdapters = [], authorizationOptions }: TingServerOptions): TingServers {
   const secrets = new SecretStore(db, config.keyFile);
-  const providers = new Providers(db, secrets, config.privateUpstreams);
+  const vendors = new Map(vendorAdapters.map((vendor) => [vendor.info.id, vendor]));
+  const providers = new Providers(db, secrets, config.privateUpstreams, new Set(vendorAdapters.filter(({ inference }) => inference !== null).map(({ info }) => info.id)));
   const history = new History(join(config.historyDir, HISTORY_FILE), historyConfig);
   const pricing = new Pricing(db);
+  const egress = new Egress(db, secrets, config.privateUpstreams);
+  const oauth = new OAuthClient(egress);
+  const accounts = new Accounts(db, secrets, providers, oauth, vendors);
+  const authorizations = new Authorizations(accounts, oauth, () => hostId(config.dataDir), authorizationOptions);
   const services: Services = {
     port: config.port,
     auth: new AdminAuth(db),
@@ -68,12 +87,16 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     publicUrl: new PublicUrlSetting(db),
     secrets,
     providers,
-    egress: new Egress(db, secrets, config.privateUpstreams),
+    egress,
     combos: new Combos(db, providers),
     modifiers: new Modifiers(db, modifierRules),
     sessions: new SessionBindings(db, sessionLimits),
     pricing,
     history,
+    vendors,
+    accounts,
+    authorizations,
+    quotas: new Quotas(egress, accounts, vendors),
   };
   const api = createAdminApi(services);
   const inference = createInference(services, { limits: inferenceLimits, rules: modifierRules, hooks: combineHooks(createRecorder(db, pricing, history), inferenceHooks ?? {}) });
@@ -88,12 +111,15 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     if (path.startsWith("/v1/")) return inference(context, transport);
 
     const isAsset = path.startsWith("/_next/static/");
-    if (!isAsset && !PAGE_PATHS.has(path)) return sendError(res, 404, "not_found", "Not found.");
+    const isCallback = path === CALLBACK_PATH && vendors.size > 0;
+    if (!isAsset && !isCallback && !PAGE_PATHS.has(path)) return sendError(res, 404, "not_found", "Not found.");
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.setHeader("Allow", "GET, HEAD");
       return sendError(res, 405, "method_not_allowed", "Method not allowed.");
     }
     if (isAsset) return renderer.asset(req, res, path);
+    // Without a check of the session, which the browser leaves out after a visit to another site.
+    if (isCallback) return sendCallbackPage(res, transport.trusted);
 
     // Untrusted transports still get the login page, which then only explains how to connect.
     const signedIn = transport.trusted && services.auth.findSession(presentedSessions(req)) !== null;
@@ -137,6 +163,8 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     tlsProxy: createServer("tls-proxy"),
     history,
     close: async () => {
+      // What a vendor has already issued is stored or given back, but a stop does not wait for a slow vendor.
+      await Promise.race([Promise.all([authorizations.close(), accounts.close()]), delay(5_000, undefined, { ref: false })]);
       await services.egress.close();
       await history.close();
     },

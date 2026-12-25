@@ -1,4 +1,6 @@
 import { join, resolve } from "node:path";
+import { Accounts } from "./accounts/accounts.ts";
+import { OAuthClient } from "./accounts/oauth-client.ts";
 import { AdminAuth } from "./admin-auth.ts";
 import { backupDatabase, restoreDatabase } from "./backup.ts";
 import { loadConfig } from "./config.ts";
@@ -90,11 +92,13 @@ async function main([command, argument, ...rest]: string[]): Promise<void> {
       return withDatabase(databasePath, (db) => {
         const secrets = new SecretStore(db, config.keyFile);
         const egress = new Egress(db, secrets, config.privateUpstreams);
-        const count = transaction(db, () => {
+        const providers = new Providers(db, secrets, config.privateUpstreams);
+        const [count, accounts] = transaction(db, () => {
           egress.discardCredential();
-          return new Providers(db, secrets, config.privateUpstreams).discardSecrets();
+          return [providers.discardSecrets(), new Accounts(db, secrets, providers, new OAuthClient(egress), new Map()).discardSecrets()];
         });
         console.log(`Stored credentials deleted; ${count} providers were disabled.`);
+        if (accounts > 0) console.log(`${accounts} accounts have to be signed in again. Their earlier sign-ins may still be valid at the vendor; end them there.`);
         const { enabled, credentialRequired } = egress.state();
         if (credentialRequired) {
           console.log(`The proxy credential was deleted too. ${enabled ? "All provider requests are blocked" : "The proxy cannot be enabled"} until you enter it again on the Settings page, or state there that the proxy needs none.`);

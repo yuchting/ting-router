@@ -4,7 +4,7 @@ import { useState } from "react";
 import { PROVIDER_LIMITS, type HeaderMode, type Provider } from "../shared/provider-types.ts";
 import { FormatSelect } from "./provider-fields.tsx";
 import { ProviderModels } from "./provider-models.tsx";
-import { Button, Card, ErrorText, Field, Select } from "./ui.tsx";
+import { Button, Card, ErrorText, Field, Notice, Select } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
 
 export interface EditorProps {
@@ -16,10 +16,58 @@ export function ProviderEditor({ provider, onChange }: EditorProps) {
   return (
     <>
       <h2 className="mb-4 text-xl font-semibold">{provider.name}</h2>
-      <Connection provider={provider} onChange={onChange} />
+      {provider.account ? <AccountConnection provider={provider} account={provider.account} onChange={onChange} /> : <Connection provider={provider} onChange={onChange} />}
       <ProviderModels provider={provider} onChange={onChange} />
-      <Headers key={provider.updatedAt} provider={provider} onChange={onChange} />
+      {!provider.account && <Headers key={provider.updatedAt} provider={provider} onChange={onChange} />}
     </>
+  );
+}
+
+/** Address, format and credential come from the account, so only the rest can be changed. */
+function AccountConnection({ provider, account, onChange }: EditorProps & { account: NonNullable<Provider["account"]> }) {
+  const { busy, error, run } = useAction();
+  const patch = (input: object) => run(async () => onChange((await request<{ provider: Provider }>("PATCH", `providers/${provider.id}`, input)).provider));
+  return (
+    <Card title="Connection">
+      {!account.available && <Notice>Unavailable: this release cannot use accounts of this vendor. The models of this provider are neither listed nor served, and nothing is sent to it. You can delete it here, then remove the account.</Notice>}
+      <p className="mb-4">
+        This provider uses the account <a className="text-teal-800 underline" href="./accounts">{account.label}</a>. {account.available && <>Requests go to <code className="break-all">{provider.baseUrl}</code>. Anyone with an API key of this server can use its models.</>}
+      </p>
+      <form
+        method="post"
+        className="max-w-xl space-y-4"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void patch({ name: formValue(event.currentTarget, "name") });
+        }}
+      >
+        <Field label="Provider name" name="name" defaultValue={provider.name} maxLength={80} autoComplete="off" required />
+        <ErrorText>{error}</ErrorText>
+        <div className="flex flex-wrap gap-2">
+          <Button type="submit" disabled={busy}>Save name</Button>
+          <Button quiet disabled={busy} onClick={() => void patch({ enabled: !provider.enabled })}>{provider.enabled ? "Disable provider" : "Enable provider"}</Button>
+          <DeleteButton provider={provider} busy={busy} run={run} />
+        </div>
+      </form>
+    </Card>
+  );
+}
+
+function DeleteButton({ provider, busy, run }: { provider: Provider; busy: boolean; run(action: () => Promise<void>): Promise<void> }) {
+  return (
+    <Button
+      quiet
+      disabled={busy}
+      onClick={() => {
+        if (!window.confirm(`Delete "${provider.name}" and its ${provider.models.length} public models? This cannot be undone.`)) return;
+        void run(async () => {
+          await request("DELETE", `providers/${provider.id}`);
+          window.location.assign("./providers");
+        });
+      }}
+    >
+      Delete provider
+    </Button>
   );
 }
 
@@ -90,19 +138,7 @@ function Connection({ provider, onChange }: EditorProps) {
         <div className="flex flex-wrap gap-2">
           <Button type="submit" disabled={busy}>{moved ? "Change host and save" : "Save connection"}</Button>
           <Button quiet disabled={busy} onClick={() => void patch({ enabled: !provider.enabled })}>{provider.enabled ? "Disable provider" : "Enable provider"}</Button>
-          <Button
-            quiet
-            disabled={busy}
-            onClick={() => {
-              if (!window.confirm(`Delete "${provider.name}" and its ${provider.models.length} public models? This cannot be undone.`)) return;
-              void run(async () => {
-                await request("DELETE", `providers/${provider.id}`);
-                window.location.assign("./providers");
-              });
-            }}
-          >
-            Delete provider
-          </Button>
+          <DeleteButton provider={provider} busy={busy} run={run} />
         </div>
       </form>
     </Card>

@@ -64,6 +64,9 @@ export class Pricing {
     const id = randomUUID();
     return transaction(this.db, () => {
       if (typeof providerId !== "string" || !this.db.prepare("SELECT 1 FROM providers WHERE id = ?").get(providerId)) throw new AppError(422, "unknown_provider", "Choose an existing provider.");
+      if (this.db.prepare("SELECT 1 FROM provider_accounts WHERE provider_id = ?").get(providerId)) {
+        throw new AppError(409, "provider_uses_account", "This provider uses an account. Its use counts against the plan of that account, so a price per token would show costs that nobody pays.");
+      }
       if (Number(this.db.prepare("SELECT count(*) AS total FROM price_templates").get()?.total) >= PRICE_LIMITS.templates) {
         throw new AppError(409, "too_many_prices", `At most ${PRICE_LIMITS.templates} prices can exist.`);
       }
@@ -92,10 +95,11 @@ export class Pricing {
   /**
    * The current price of a model. The name in the provider's answer counts
    * first, since that is what the provider served, then the configured name.
-   * Both have to match exactly, including upper and lower case.
+   * Both have to match exactly, including upper and lower case. The use of an
+   * account has no price: it counts against a plan and is no payable API cost.
    */
   match(providerId: string, reportedModel: string | null, upstreamModel: string): AppliedPrice | null {
-    const find = this.db.prepare(`SELECT ${VERSION_COLUMNS} FROM price_templates t ${CURRENT} WHERE t.provider_id = ? AND t.model = ?`);
+    const find = this.db.prepare(`SELECT ${VERSION_COLUMNS} FROM price_templates t ${CURRENT} WHERE t.provider_id = ? AND t.model = ? AND NOT EXISTS (SELECT 1 FROM provider_accounts WHERE provider_id = t.provider_id)`);
     for (const model of new Set([reportedModel, upstreamModel])) {
       const row = model === null ? undefined : find.get(providerId, model);
       if (row) return { version: versionOf(row), model: model!, rates: storedRates(row) };

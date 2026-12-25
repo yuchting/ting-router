@@ -13,7 +13,7 @@ const MODELS_BYTES = 2 * 1024 * 1024;
  * origin and session. recheck() repeats the session check, because the
  * session may end while a slow body is still arriving.
  */
-export async function routeProviders({ providers, egress, secrets }: Services, { req, res, path }: RequestContext, recheck: () => void): Promise<boolean> {
+export async function routeProviders({ providers, egress, secrets, accounts }: Services, { req, res, path }: RequestContext, recheck: () => void): Promise<boolean> {
   const method = req.method ?? "";
   const body = async (limit?: number) => {
     const value = await readJsonObject(req, limit);
@@ -60,14 +60,14 @@ export async function routeProviders({ providers, egress, secrets }: Services, {
       return true;
     case "POST discover":
       await body();
-      sendJson(res, 200, await discoverModels(egress, providers.target(id), canceled()));
+      sendJson(res, 200, await discoverModels(egress, await accounts.prepare(providers.target(id)), canceled()));
       return true;
     case "POST test": {
       const input = await body();
       const model = requireString(input, "upstreamModel");
       if (!isUpstreamModel(model)) throw new AppError(422, "invalid_models", "Enter a valid model name.");
       if (input.acceptCost !== true) throw new AppError(422, "cost_not_accepted", "A model test is a real request that the provider can bill. Confirm it first.");
-      sendJson(res, 200, await testModel(egress, providers.target(id), model, canceled()));
+      sendJson(res, 200, await testModel(egress, await accounts.prepare(providers.target(id)), model, canceled()));
       return true;
     }
   }

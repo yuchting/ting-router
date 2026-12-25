@@ -1,6 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
+import { isCallback, isClientId, isVendorId } from "./accounts/stored.ts";
 import { SESSION_SOURCES } from "./inference/downstream-session.ts";
 import { readDescriptors } from "./modifier-rules.ts";
+import { ACCOUNT_LIMITS } from "../shared/account-types.ts";
 import { COMBO_LIMITS, isProfileName, MODIFIER_LIMITS, SESSION_LIMITS } from "../shared/combo-types.ts";
 import { PRICE_LIMITS } from "../shared/pricing-types.ts";
 import { isModelAlias, isUpstreamModel } from "../shared/provider-types.ts";
@@ -70,4 +72,22 @@ export function assertPriceContent(db: DatabaseSync): void {
   const versions = db.prepare("SELECT count(v.version) AS total, max(v.version) AS last FROM price_templates t LEFT JOIN price_versions v ON v.template_id = t.id GROUP BY t.id");
   for (const { total, last } of versions.iterate()) check("price versions", () => Number(total) >= 1 && Number(total) <= PRICE_LIMITS.versions && last === total);
   for (const { id } of db.prepare("SELECT id FROM price_versions").iterate()) check("price version ID", () => UUID.test(String(id)));
+}
+
+/**
+ * Accounts beyond the SQL schema. A vendor that this release does not have is
+ * valid: the account is then shown, but not used. So is an unknown problem code.
+ */
+export function assertAccountContent(db: DatabaseSync): void {
+  for (const { vendor, client_id: clientId, callback } of db.prepare("SELECT vendor, client_id, callback FROM vendor_apps").iterate()) {
+    check("registered application", () => isVendorId(vendor) && isClientId(clientId) && isCallback(callback));
+  }
+  check("number of accounts", () => Number(db.prepare("SELECT count(*) AS total FROM accounts").get()?.total) <= ACCOUNT_LIMITS.accounts);
+  for (const row of db.prepare("SELECT id, vendor, label, client_id, callback, subject, identity FROM accounts").iterate()) {
+    check("account ID", () => UUID.test(String(row.id)));
+    check("vendor of an account", () => isVendorId(row.vendor) && isClientId(row.client_id) && (row.callback === null || isCallback(row.callback)));
+    check("name of an account", () => [row.label, row.identity ?? "-", row.subject ?? "-"].every((text) => String(text).length >= 1 && String(text).length <= 1_024 && !/\p{Cc}/u.test(String(text))));
+  }
+  // The provider of an account has no credential of its own, so that none can be sent in place of the account's.
+  check("credential of a provider that uses an account", () => db.prepare("SELECT 1 FROM provider_accounts a JOIN providers p ON p.id = a.provider_id WHERE p.secret IS NOT NULL OR p.headers IS NOT NULL LIMIT 1").get() === undefined);
 }

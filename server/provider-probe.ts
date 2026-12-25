@@ -1,7 +1,9 @@
 import { CredentialGuard } from "./credential-guard.ts";
 import { EgressError, type Egress } from "./egress.ts";
 import { GatewayError } from "./inference/errors.ts";
-import { DIALECTS } from "./inference/gateway.ts";
+import { StreamState, WorkBudget } from "./inference/budget.ts";
+import { collectResponse, planBody, planModels } from "./inference/chatgpt-plan.ts";
+import { DEFAULT_LIMITS, DIALECTS } from "./inference/gateway.ts";
 import { assertJsonLimits, isObject, parseJson, parseJsonObject } from "./inference/json.ts";
 import { closeBody } from "./inference/sse.ts";
 import { assertPlainEncoding, callProvider, failureOf, providerFailure, readBounded, visibleError, type ProviderResponse } from "./provider-client.ts";
@@ -82,7 +84,7 @@ async function fetchPage(egress: Egress, target: ProviderTarget, cursor: string 
     response.body.destroy();
   }
   // Most servers wrap the list, some return it bare.
-  const entries = Array.isArray(body) ? (body as unknown[]) : isObject(body) && Array.isArray(body.data) ? (body.data as unknown[]) : null;
+  const entries = target.route === "chatgpt-plan" ? planModels(body) : Array.isArray(body) ? (body as unknown[]) : isObject(body) && Array.isArray(body.data) ? (body.data as unknown[]) : null;
   if (!entries) return "unsupported";
   const more = paged && isObject(body) && body.has_more === true && typeof body.last_id === "string" && body.last_id.length <= MAX_CURSOR;
   return { entries, next: more ? String((body as { last_id: string }).last_id) : null };
@@ -108,17 +110,21 @@ export async function testModel(egress: Egress, target: ProviderTarget, model: s
   const result = (outcome: ModelTestResult["outcome"], status: number | null, message: string): ModelTestResult => ({ outcome, status, durationMs: Math.round(performance.now() - started), message });
   let response: ProviderResponse | null = null;
   let status: number | null = null;
+  const isPlan = target.route === "chatgpt-plan";
+  const state = new StreamState({ ...DEFAULT_LIMITS, maxStreamBytes: MAX_TEST_BYTES }, new WorkBudget(DEFAULT_LIMITS.maxWorkBytes));
   try {
     response = await callProvider(egress, target, {
       endpoint: dialect.endpoint,
-      body: JSON.stringify(dialect.testBody(model)),
+      // A plan accepts no output limit, so this test has none either.
+      body: JSON.stringify(isPlan ? planBody({ ...dialect.testBody(model), max_output_tokens: null }) : dialect.testBody(model)),
+      stream: isPlan,
       signal: AbortSignal.any([canceled, AbortSignal.timeout(TEST_TIMEOUT_MS)]),
       headersTimeoutMs: TEST_TIMEOUT_MS,
     });
     status = response.statusCode;
     if (status !== 200) throw await failureOf(response);
     assertPlainEncoding(response);
-    const text = await readBounded(response.body, MAX_TEST_BYTES);
+    const text = isPlan ? await collectResponse(response, dialect, state) : await readBounded(response.body, MAX_TEST_BYTES);
     assertJsonLimits(text);
     const body = parseJsonObject(text);
     if (!body || !dialect.isResult(body)) {

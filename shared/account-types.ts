@@ -57,6 +57,8 @@ export interface VendorSignIn {
   /** Whether the admin first registers an application at the vendor. */
   needsApp: boolean;
   needsAppSecret: boolean;
+  /** True when the vendor ships built-in client credentials and custom registration is optional. */
+  appOptional?: boolean;
   app: AppRegistration | null;
   /** Where the browser returns to, for the address that the console is opened with. */
   callback: string;
@@ -127,6 +129,10 @@ export interface Authorization {
   userCode: string | null;
   /** For the paste flow: whether a full address or a code is expected. */
   paste: "url" | "code" | null;
+  /** For the paste flow with paste="url": whether a raw one-time code (or code#state) is also accepted. */
+  pasteAcceptsCode?: boolean;
+  /** For the paste flow: the localhost redirect URI the browser will land on after approval. */
+  redirectHint?: string | null;
   expiresAt: number;
   message: string | null;
   accountId: string | null;

@@ -3,9 +3,9 @@ import { AppError } from "../errors.ts";
 import { closeBody } from "../inference/sse.ts";
 import { USER_AGENT } from "../outbound-headers.ts";
 import { readBounded } from "../provider-client.ts";
-import { parseUpstreamUrl } from "../upstream-url.ts";
 import type { Account, QuotaItem, QuotaReport, QuotaState } from "../../shared/account-types.ts";
 import type { Accounts } from "./accounts.ts";
+import { parseVendorUrl } from "./oauth-client.ts";
 import type { VendorAdapter } from "./vendor.ts";
 
 const TIMEOUT_MS = 30_000;
@@ -77,12 +77,18 @@ export class Quotas {
       this.readings.set(id, { items: before?.items ?? [], readAt: before?.readAt ?? null, problem: { state, message }, failures, nextAt: this.now() + Math.min(Math.max(backoff, wait), BACKOFF_MS.longest) });
     };
     try {
-      const { token } = await this.accounts.access(id);
-      // The request consists of the token. Nothing about clients or their requests is part of it.
+      const access = await this.accounts.access(id);
+      const spec = source.buildRequest?.({ token: access.token, refreshToken: access.grant.refreshToken, meta: access.grant.meta });
+      const rawUrl = spec?.url ?? source.url;
+      const baseOrigin = new URL(source.url).origin;
+      if (!URL.canParse(rawUrl) || new URL(rawUrl).origin !== baseOrigin) {
+        return failed("failed", "The quota endpoint did not match the vendor origin.");
+      }
       const response = await this.egress.request({
-        url: parseUpstreamUrl(source.url),
-        method: "GET",
-        headers: { accept: "application/json", authorization: `Bearer ${token}`, "user-agent": USER_AGENT, "accept-encoding": "identity" },
+        url: parseVendorUrl(rawUrl),
+        method: spec?.method ?? source.method ?? "GET",
+        headers: { accept: "application/json", authorization: `Bearer ${access.token}`, "user-agent": USER_AGENT, "accept-encoding": "identity", ...spec?.headers },
+        ...(spec?.body === undefined ? {} : { body: spec.body }),
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
       response.body.on("error", () => undefined);

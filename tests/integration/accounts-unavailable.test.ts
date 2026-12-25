@@ -1,7 +1,7 @@
 // The server as it is released, without any adapter, but with everything that an
 // adapter of a development version could have left in the database.
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { startSocksProxy, type TunnelProxy } from "../support/egress-fixtures.ts";
@@ -22,7 +22,7 @@ beforeEach(async () => {
   proxy = await startSocksProxy();
   upstream = await startUpstream();
   upstream.reply = json(TOOL_ANSWER["openai-chat"].body);
-  ting = await startTing({ privateUpstreams: new Set([upstream.origin]) });
+  ting = await startTing({ privateUpstreams: new Set([upstream.origin]), vendors: [] });
   addStaleAccounts(ting.db, ting.dataDir);
   ting.publicUrl.set("https://example.com/ting");
   // Through the TLS listener, as a remote browser and remote clients arrive.
@@ -140,10 +140,30 @@ test("an admin can clean everything up, and is told that nothing was revoked", a
   assert.deepEqual([accounts, unusedApps, proxy.connections], [[], [], 0]);
 });
 
-test("no file of the server refers to the dormant adapter, and the process passes no vendors", () => {
-  const files = readdirSync(new URL("../../server", import.meta.url), { recursive: true, encoding: "utf8" }).filter((name) => name.endsWith(".ts"));
-  assert.ok(files.includes("accounts/chatgpt.ts"));
-  const text = (name: string) => readFileSync(new URL(`../../server/${name}`, import.meta.url), "utf8");
-  assert.deepEqual(files.filter((name) => /accounts\/chatgpt\.ts"|"\.\/chatgpt\.ts"/.test(text(name))), []);
-  assert.deepEqual(files.filter((name) => text(name).includes("vendorAdapters")), ["ting-server.ts"]);
+test("default createTingServer wires all 8 production OAuth vendors prioritizing device and paste over BasePath", async () => {
+  const defaultTing = await startTing();
+  try {
+    const remote = new Client(`${defaultTing.tlsOrigin}/ting`, "https://example.com", { "x-forwarded-proto": "https" });
+    defaultTing.publicUrl.set("https://example.com/ting");
+    assert.equal((await remote.login()).status, 200);
+    const { vendors } = (await remote.send("GET", "/api/accounts")).json;
+    assert.deepEqual(
+      vendors.map(({ id }: any) => id),
+      ["chatgpt", "codex", "github-copilot", "claude", "google-ai-ultra", "google-antigravity", "google-gemini-cli", "xai"],
+    );
+    for (const vendor of vendors) {
+      assert.ok(vendor.signIn !== null, vendor.id);
+      assert.ok(["device", "paste"].includes(vendor.signIn.flows[0]), `${vendor.id} first flow should be device or paste`);
+      if (vendor.signIn.flows.includes("paste") || vendor.signIn.flows.includes("callback")) {
+        assert.ok(!vendor.signIn.callback.includes("https://example.com"), `${vendor.id} should not use BasePath callback`);
+        assert.ok(vendor.signIn.callback.startsWith("http://localhost:") || vendor.signIn.callback.startsWith("http://127.0.0.1:"), `${vendor.id} should use localhost redirect`);
+      }
+    }
+    const ultra = vendors.find(({ id }: any) => id === "google-ai-ultra");
+    assert.equal(ultra.signIn.appOptional, true);
+    const copilot = vendors.find(({ id }: any) => id === "github-copilot");
+    assert.deepEqual(copilot.signIn.flows, ["device"]);
+  } finally {
+    await defaultTing.stop();
+  }
 });

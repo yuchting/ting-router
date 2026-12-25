@@ -125,11 +125,14 @@ test("the production process has no fixture routes at root or under a prefix", a
       assert.match(response.json.error.message, /model "fixture" does not exist/);
     }
     assert.deepEqual((await client.send("GET", "/v1/models", undefined, { "x-api-key": secret })).json.data, []);
-    // The release has no adapter at all.
+    // Production wires all 8 OAuth vendor adapters by default.
     const { vendors, accounts } = (await client.send("GET", "/api/accounts")).json;
-    assert.deepEqual(vendors.map(({ id, signIn }: any) => [id, signIn]), [["chatgpt", null], ["github-copilot", null], ["claude", null], ["google-ai", null], ["xai", null]]);
+    assert.deepEqual(
+      vendors.map(({ id }: any) => id),
+      ["chatgpt", "codex", "github-copilot", "claude", "google-ai-ultra", "google-antigravity", "google-gemini-cli", "xai"],
+    );
     assert.deepEqual([accounts, (await client.send("GET", "/api/quota")).json.reports], [[], []]);
-    for (const vendor of ["chatgpt", "synthetic"]) assert.equal((await client.send("POST", "/api/accounts/authorizations", { vendor, flow: "callback", label: "x", confirmed: true })).json.error.code, "unsupported_vendor");
+    assert.equal((await client.send("POST", "/api/accounts/authorizations", { vendor: "synthetic", flow: "callback", label: "x", confirmed: true })).json.error.code, "unsupported_vendor");
   }
 });
 
@@ -144,6 +147,8 @@ test("the production process starts with accounts of an earlier version, contact
     const token = await cli("bootstrap-token");
     const db = openDatabase(join(dir.path, "ting.db"));
     addStaleAccounts(db, dir.path);
+    // ChatGPT is now a production vendor, so move the stale fixture to a removed vendor ID.
+    db.prepare("UPDATE accounts SET vendor = 'removed-vendor' WHERE id = ?").run(STALE.fresh);
     db.close();
     await start();
     const client = new Client(`http://127.0.0.1:${port}/ting`, "https://example.com", { "x-forwarded-proto": "https" });
@@ -159,7 +164,6 @@ test("the production process starts with accounts of an earlier version, contact
     for (const id of Object.values(STALE)) {
       assert.equal((await client.send("POST", `/api/accounts/${id}/check`, {})).json.error.code, "account_unsupported");
       assert.equal((await client.send("POST", `/api/quota/${id}/refresh`, {})).json.report.state, "unsupported");
-      assert.equal((await client.send("POST", "/api/accounts/authorizations", { vendor: "chatgpt", flow: "callback", accountId: id, confirmed: true })).json.error.code, "unsupported_vendor");
       assert.equal((await client.send("POST", `/api/accounts/${id}/disconnect`, {})).json.revocation, "unconfirmed");
     }
     for (const id of ["p-plan", "p-other"]) {

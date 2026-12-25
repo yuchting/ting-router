@@ -8,7 +8,11 @@ import { LINK, time } from "./usage-format.ts";
 import { formValue, request, useAction } from "./use-request.ts";
 
 const POLL_MS = 1_500;
-const FLOW_LABELS: Record<FlowKind, string> = { callback: "Return to this server in the browser", paste: "Copy the result from the vendor's page", device: "Enter a code on the vendor's page" };
+const FLOW_LABELS: Record<FlowKind, string> = {
+  device: "Enter a device code on the vendor's page",
+  paste: "Sign in in browser and paste the completed localhost URL",
+  callback: "Automatic localhost callback (on this machine)",
+};
 
 const isOpen = (authorization: Authorization) => authorization.state === "waiting" || authorization.state === "exchanging";
 
@@ -74,7 +78,7 @@ export function AuthorizationDialog({ vendor, account, onClose }: Props) {
       }}
     >
       <h2 id="authorization-title" className="mb-4 text-lg font-semibold">{account ? `Sign in to ${account.label} again` : `Add an account: ${vendor.name}`}</h2>
-      {!current && signIn.callbackProblem && <Notice>{signIn.callbackProblem}</Notice>}
+      {!current && flows.length === 0 && signIn.callbackProblem && <Notice>{signIn.callbackProblem}</Notice>}
       {!current && flow && (
         <form
           method="post"
@@ -141,14 +145,16 @@ export function AuthorizationDialog({ vendor, account, onClose }: Props) {
   );
 }
 
-function Steps({ authorization: { url, flow, userCode, paste } }: { authorization: Authorization }) {
+function Steps({ authorization: { url, flow, userCode, paste, pasteAcceptsCode, redirectHint } }: { authorization: Authorization }) {
   if (url === "") return null;
   return (
     <>
       <p>
         {flow === "callback" && "Open the vendor's page in this browser and sign in there. The browser then returns to this server."}
         {flow === "device" && "Open the vendor's page on any device and enter the code there. Enter it only on that page."}
-        {flow === "paste" && (paste === "url" ? "Open the vendor's page and sign in there. The page at the end may not load. Copy its complete address." : "Open the vendor's page and sign in there. Copy the one-time code that it shows at the end.")}
+        {flow === "paste" && (paste === "url"
+          ? `Open the vendor's page and sign in there. The final browser redirect (${redirectHint ?? "to localhost"}) does not need to load — copy its complete URL from the address bar and paste it below.${pasteAcceptsCode ? " You can also paste the one-time code or code#state." : ""}`
+          : "Open the vendor's page and sign in there. Copy the one-time code that it shows at the end.")}
       </p>
       {userCode && <p>Code: <code data-testid="user-code" className="rounded bg-slate-100 px-3 py-2 text-xl font-semibold tracking-widest">{userCode}</code></p>}
       <p><a data-testid="authorization-url" className={LINK} href={url} target="_blank" rel="noopener noreferrer">Open the sign-in page at {new URL(url).host}</a></p>

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import type { GrantMeta, VendorRoute } from "./accounts/vendor.ts";
 import { transaction } from "./database.ts";
 import { AppError } from "./errors.ts";
 import { describeHeaders, parseManagedHeaders, type HeaderOwner, type ManagedHeaderValue } from "./outbound-headers.ts";
@@ -15,9 +16,9 @@ export interface ProviderTarget extends HeaderOwner {
    * Set when the provider uses an account instead of an API key. Without a
    * version the target is not ready: Accounts.prepare() fills in the token.
    */
-  account?: { id: string; version?: number };
-  /** Special rules of the endpoint, see inference/chatgpt-plan.ts. No vendor of the release has one. */
-  route?: "chatgpt-plan" | null;
+  account?: { id: string; version?: number; meta?: GrantMeta | undefined };
+  /** Special rules of the endpoint for account-backed vendors. */
+  route?: VendorRoute | null;
 }
 
 export interface ResolvedModel {

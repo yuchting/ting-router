@@ -11,6 +11,8 @@ export interface HeaderOwner {
   format: Protocol;
   apiKey: string | null;
   headers: readonly ManagedHeaderValue[];
+  vendorHeaders?: Readonly<Record<string, string>> | undefined;
+  bearerAuth?: boolean | undefined;
 }
 
 export interface HeaderOptions {
@@ -61,7 +63,7 @@ export function describeHeaders(owner: HeaderOwner): EffectiveHeader[] {
   });
 }
 
-function resolve({ format, apiKey, headers }: HeaderOwner, { client = {}, body, stream }: HeaderOptions): EffectiveHeader[] {
+function resolve({ format, apiKey, headers, vendorHeaders, bearerAuth }: HeaderOwner, { client = {}, body, stream }: HeaderOptions): EffectiveHeader[] {
   const result = new Map<string, EffectiveHeader>();
   const set = (source: EffectiveHeader["source"], name: string, value: string) => result.set(name, { name, value, source });
 
@@ -78,12 +80,23 @@ function resolve({ format, apiKey, headers }: HeaderOwner, { client = {}, body, 
   for (const { name, mode, value } of headers) {
     if (mode === "override" || result.get(name)?.source !== "client") set("managed", name, value);
   }
+  if (vendorHeaders) {
+    for (const [rawName, value] of Object.entries(vendorHeaders)) {
+      const name = rawName.toLowerCase();
+      if (name === "anthropic-beta" && result.has(name)) {
+        const merged = [...new Set([...value.split(","), ...result.get(name)!.value.split(",")].map((token) => token.trim()).filter(Boolean))].join(",");
+        set("protected", name, merged);
+      } else {
+        set("protected", name, value);
+      }
+    }
+  }
   if (apiKey !== null) {
-    if (format === "anthropic-messages") set("protected", "x-api-key", apiKey);
+    if (format === "anthropic-messages" && !bearerAuth) set("protected", "x-api-key", apiKey);
     else set("protected", "authorization", `Bearer ${apiKey}`);
   }
   if (body) set("protected", "content-type", "application/json");
-  set("protected", "user-agent", USER_AGENT);
+  if (!result.has("user-agent")) set("protected", "user-agent", USER_AGENT);
   set("protected", "accept-encoding", "identity");
   return [...result.values()];
 }

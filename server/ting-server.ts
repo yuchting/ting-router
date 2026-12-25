@@ -8,6 +8,7 @@ import { Authorizations, CALLBACK_PATH, type AuthorizationOptions } from "./acco
 import { sendCallbackPage } from "./accounts/callback-page.ts";
 import { hostId } from "./accounts/host-id.ts";
 import { OAuthClient } from "./accounts/oauth-client.ts";
+import { PRODUCTION_VENDORS } from "./accounts/providers.ts";
 import { Quotas } from "./accounts/quota.ts";
 import type { VendorAdapter } from "./accounts/vendor.ts";
 import { createAdminApi, publicUrlState, type Services } from "./admin-api.ts";
@@ -51,8 +52,8 @@ export interface TingServerOptions {
   sessionLimits?: { perKey: number; total: number } | undefined;
   historyConfig?: HistoryConfig | undefined;
   /**
-   * Vendors whose accounts can be used. The release has none, and server/main.ts
-   * passes none: there is no setting for it. Only tests do, with synthetic vendors.
+   * Vendors whose accounts can be used. Defaults to all 8 production OAuth
+   * vendors; tests may pass [] or synthetic adapters.
    */
   vendorAdapters?: readonly VendorAdapter[] | undefined;
   authorizationOptions?: AuthorizationOptions | undefined;
@@ -70,7 +71,7 @@ export interface TingServers {
   close(): Promise<void>;
 }
 
-export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig, vendorAdapters = [], authorizationOptions }: TingServerOptions): TingServers {
+export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig, vendorAdapters = PRODUCTION_VENDORS, authorizationOptions }: TingServerOptions): TingServers {
   const secrets = new SecretStore(db, config.keyFile);
   const vendors = new Map(vendorAdapters.map((vendor) => [vendor.info.id, vendor]));
   const providers = new Providers(db, secrets, config.privateUpstreams, new Set(vendorAdapters.filter(({ inference }) => inference !== null).map(({ info }) => info.id)));

@@ -74,9 +74,9 @@ async function vendorPage(context: BrowserContext, page: Page): Promise<Page> {
 const dialogOf = (page: Page) => page.getByRole("dialog");
 const settle = (page: Page) => dialogOf(page).getByRole("button", { name: "Close" }).click();
 
-test("in the browser, as released: no sign-in and no quota is offered, and what is left can be deleted", async () => {
+test("without vendors: no sign-in and no quota is offered, and what is left can be deleted", async () => {
   const injected = ting;
-  ting = await startTing({ renderer });
+  ting = await startTing({ renderer, vendors: [] });
   addStaleAccounts(ting.db, ting.dataDir);
   try {
     const { context, page, problems } = await openConsole("/ting", "ChatGPT plans");
@@ -210,8 +210,37 @@ test("in the browser: sign in with ChatGPT, use the plan, disconnect and remove,
     await page.goto(`${base}/accounts`);
     await account.getByRole("button", { name: "Remove" }).click();
     await page.getByText("No accounts yet.").waitFor();
-    assert.deepEqual([vendor.live.size, problems, buildId()], [0, [], initialBuildId]);
+  assert.deepEqual([vendor.live.size, problems, buildId()], [0, [], initialBuildId]);
+  await context.close();
+  }
+});
+
+test("in the browser: default server renders all 8 OAuth vendors and opens paste/device dialog under a BasePath", async () => {
+  const injected = ting;
+  ting = await startTing({ renderer });
+  try {
+    const { context, page, problems } = await openConsole("/ting", "ChatGPT (SIWC Plan)");
+    for (const name of [
+      "ChatGPT (SIWC Plan)",
+      "ChatGPT (Codex CLI)",
+      "GitHub Copilot",
+      "Claude (Claude Code)",
+      "Google AI Ultra",
+      "Google Antigravity",
+      "Google Gemini CLI",
+      "xAI / Grok",
+    ]) {
+      await page.getByRole("heading", { name, exact: true }).waitFor();
+    }
+    await page.getByRole("button", { name: "Sign in with Claude" }).click();
+    await dialogOf(page).getByText("Risk Notice").waitFor();
+    await dialogOf(page).getByLabel("Kind of sign-in").selectOption("paste");
+    await dialogOf(page).getByRole("button", { name: "Cancel" }).click();
+    assert.deepEqual(problems, []);
     await context.close();
+  } finally {
+    await ting.stop();
+    ting = injected;
   }
 });
 

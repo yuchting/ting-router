@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { transaction } from "../database.ts";
 import { EgressError } from "../egress.ts";
 import { AppError } from "../errors.ts";
+import { vendorRequestProfile } from "../inference/vendor-routes.ts";
 import type { ProviderTarget, Providers } from "../providers.ts";
 import type { SecretStore } from "../secret-store.ts";
 import { parseUpstreamUrl } from "../upstream-url.ts";
@@ -58,6 +59,7 @@ export interface Access {
   /** Changes with every new token. */
   version: number;
   vendor: VendorAdapter;
+  grant: Grant;
 }
 
 /** Where a completed sign-in goes. */
@@ -175,10 +177,21 @@ export class Accounts {
    */
   async prepare(target: ProviderTarget): Promise<ProviderTarget> {
     if (!target.account) return target;
-    const { token, version, vendor } = await this.access(target.account.id);
+    const { token, version, vendor, grant } = await this.access(target.account.id);
     if (!vendor.inference) throw unsupported();
-    const { format, baseUrl, route } = vendor.inference;
-    return { id: target.id, format, baseUrl: parseUpstreamUrl(baseUrl), apiKey: token, headers: [], account: { id: target.account.id, version }, route };
+    const { format, route } = vendor.inference;
+    const profile = vendorRequestProfile(vendor, grant);
+    return {
+      id: target.id,
+      format,
+      baseUrl: parseUpstreamUrl(profile.baseUrl),
+      apiKey: token,
+      headers: [],
+      ...(profile.vendorHeaders ? { vendorHeaders: profile.vendorHeaders } : {}),
+      ...(profile.bearerAuth ? { bearerAuth: profile.bearerAuth } : {}),
+      account: { id: target.account.id, version, ...(grant.meta ? { meta: grant.meta } : {}) },
+      route,
+    };
   }
 
   /** The provider refused a token. The next use renews it, unless that was done just now. */
@@ -191,8 +204,8 @@ export class Accounts {
   /** A valid token, renewed before if necessary. */
   async access(id: string): Promise<Access> {
     const row = this.row(id);
-    this.vendor(row);
-    if (this.isFresh(row)) return this.open(row);
+    const vendor = this.vendor(row);
+    if (this.isFresh(row, vendor)) return this.open(row);
     const access = await this.renewOnce(row, null);
     // Many requests share one renewal, and the account can have changed before this one goes on.
     if (this.current(id, access.version)) return access;
@@ -317,7 +330,8 @@ export class Accounts {
 
   /** An omitted secret is kept as long as the client ID stays the same. */
   saveApp(vendor: VendorAdapter, input: Record<string, unknown>, callback: string): void {
-    if (vendor.client.kind !== "registered") throw unsupported();
+    const allowSave = vendor.client.kind === "registered" || (vendor.client.kind === "public" && vendor.client.allowOverride === true);
+    if (!allowSave) throw unsupported();
     const { clientId, clientSecret } = input;
     if (!isClientId(clientId)) throw new AppError(422, "invalid_client_id", "Enter the client ID as shown by the vendor.");
     if (clientSecret !== undefined && (typeof clientSecret !== "string" || !/^[\x21-\x7e]{1,1024}$/.test(clientSecret))) throw new AppError(422, "invalid_client_secret", "Enter the client secret as printable ASCII characters without spaces.");
@@ -339,7 +353,17 @@ export class Accounts {
 
   /** What a request to the vendor's token endpoint needs for an account. */
   credentials(vendor: VendorAdapter, clientId: string): AppCredentials {
-    if (vendor.client.kind === "issued" || !vendor.client.secret) return { clientId, secret: null };
+    if (vendor.client.kind === "issued") return { clientId, secret: null };
+    if (vendor.client.kind === "public") {
+      if (vendor.client.allowOverride) {
+        const row = this.db.prepare("SELECT client_id, secret FROM vendor_apps WHERE vendor = ?").get(vendor.info.id);
+        if (row?.client_id === clientId && row.secret !== null) {
+          return { clientId, secret: this.secrets.open(row.secret as Uint8Array, appContext(vendor.info.id, clientId, vendor.server.issuer)) };
+        }
+      }
+      return { clientId: vendor.client.clientId, secret: vendor.client.clientSecret ?? null };
+    }
+    if (!vendor.client.secret) return { clientId, secret: null };
     const row = this.db.prepare("SELECT client_id, secret FROM vendor_apps WHERE vendor = ?").get(vendor.info.id);
     if (row?.client_id !== clientId || row.secret === null) throw new AppError(409, "app_required", "Enter the client ID and secret of the application that is registered at the vendor.");
     return { clientId, secret: this.secrets.open(row.secret as Uint8Array, appContext(vendor.info.id, clientId, vendor.server.issuer)) };
@@ -367,7 +391,8 @@ export class Accounts {
       const step = transaction(this.db, (): { ready: Access } | { row: Row } | "wait" => {
         const row = this.row(id);
         this.assertActive(row);
-        if (this.isFresh(row) && row.version !== seen) return { ready: this.open(row) };
+        const vendor = this.vendors.get(String(row.vendor));
+        if (this.isFresh(row, vendor) && row.version !== seen) return { ready: this.open(row) };
         if (Number(row.renewing_until) > this.now()) return this.isValid(row) && seen === null ? { ready: this.open(row) } : "wait";
         if (row.renewable !== 1) {
           if (this.isValid(row)) return { ready: this.open(row) };
@@ -408,6 +433,12 @@ export class Accounts {
       this.db.prepare("UPDATE accounts SET renewing_until = 0, problem = coalesce(?, problem) WHERE id = ? AND version = ?").run(problem, id, row.version!);
       throw error;
     }
+    if (before.meta?.earliestRefreshAt !== undefined && before.meta.earliestRefreshAt > this.now()) {
+      this.db.prepare("UPDATE accounts SET renewing_until = 0 WHERE id = ? AND version = ?").run(id, row.version!);
+      if (this.isValid(row)) return this.open(row);
+      const waitSeconds = Math.ceil((before.meta.earliestRefreshAt - this.now()) / 1000);
+      throw new AppError(503, "account_retry_later", `The vendor asks not to refresh this access yet. Try again in ${waitSeconds} seconds.`);
+    }
     const key = grantKey(row);
     const { promise, resolve } = Promise.withResolvers<Leftover>();
     this.exchanges.set(key, promise);
@@ -431,19 +462,20 @@ export class Accounts {
         }
         return this.postpone(row, failure);
       }
-      const problem = next.subject !== null && row.subject !== null && next.subject !== row.subject ? "identity_changed" : hasScopes(vendor, next) ? null : "permission_missing";
+      const merged: IssuedTokens = before.meta || next.meta ? { ...next, meta: { ...before.meta, ...next.meta } } : next;
+      const problem = merged.subject !== null && row.subject !== null && merged.subject !== row.subject ? "identity_changed" : hasScopes(vendor, merged) ? null : "permission_missing";
       let stored = false;
       try {
-        if (problem === null) stored = this.replace(row, vendor, next);
+        if (problem === null) stored = this.replace(row, vendor, merged);
         else this.fail(row, problem);
       } finally {
         // Nobody will know these tokens: the account was changed or disconnected meanwhile, or they could not be stored.
-        if (!stored) left = await this.oauth.revoke(vendor, app, next);
+        if (!stored) left = await this.oauth.revoke(vendor, app, merged);
       }
       if (!stored) throw this.superseded(id);
       left = "none";
       this.failures.delete(id);
-      return { token: next.accessToken, version: Number(row.version) + 1, vendor };
+      return { token: merged.accessToken, version: Number(row.version) + 1, vendor, grant: merged };
     } finally {
       resolve(left);
       this.exchanges.delete(key);
@@ -496,8 +528,18 @@ export class Accounts {
 
   // --- Records ---
 
-  private isFresh(row: Row): boolean {
-    return row.status === "active" && row.expires_at !== null && Number(row.expires_at) - this.now() > RENEW_BEFORE_MS;
+  private isFresh(row: Row, vendor?: VendorAdapter): boolean {
+    const lead = vendor?.refreshLeadMs ?? RENEW_BEFORE_MS;
+    if (!(row.status === "active" && row.expires_at !== null && Number(row.expires_at) - this.now() > lead)) return false;
+    if (vendor?.maxRefreshAgeMs) {
+      try {
+        const last = this.unseal(row, vendor).meta?.lastRefreshAt;
+        if (typeof last === "number" && this.now() - last >= vendor.maxRefreshAgeMs) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** An access without a known end counts as ended. */
@@ -511,10 +553,10 @@ export class Accounts {
 
   private open(row: Row): Access {
     const vendor = this.vendor(row);
-    const { accessToken, expiresAt } = this.unseal(row, vendor);
+    const grant = this.unseal(row, vendor);
     // The column can bring the end forward, never put it off.
-    if (expiresAt <= this.now()) throw authenticationRequired();
-    return { token: accessToken, version: Number(row.version), vendor };
+    if (grant.expiresAt <= this.now()) throw authenticationRequired();
+    return { token: grant.accessToken, version: Number(row.version), vendor, grant };
   }
 
   private vendor(row: Row): VendorAdapter {
@@ -524,8 +566,9 @@ export class Accounts {
   }
 
   /** The tokens together with what was validated about them. */
-  private seal(id: string, vendor: VendorAdapter, { accessToken, refreshToken, scopes, expiresAt }: Grant): Uint8Array {
-    return this.secrets.seal(JSON.stringify({ accessToken, refreshToken, scopes, expiresAt } satisfies Grant), context(id, vendor));
+  private seal(id: string, vendor: VendorAdapter, { accessToken, refreshToken, scopes, expiresAt, meta }: Grant): Uint8Array {
+    const payload: Grant = meta ? { accessToken, refreshToken, scopes, expiresAt, meta } : { accessToken, refreshToken, scopes, expiresAt };
+    return this.secrets.seal(JSON.stringify(payload), context(id, vendor));
   }
 
   private unseal(row: Row, vendor: VendorAdapter): Grant {

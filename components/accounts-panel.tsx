@@ -59,9 +59,28 @@ export function AccountsPanel() {
       )}
       {usable.map((vendor) => (
         <VendorCard key={vendor.id} vendor={vendor}>
-          {vendor.signIn!.needsApp && <AppForm key={vendor.signIn!.app?.clientId ?? ""} vendor={vendor} busy={busy} act={act} />}
+          {vendor.signIn!.needsApp && !vendor.signIn!.appOptional && <AppForm key={vendor.signIn!.app?.clientId ?? ""} vendor={vendor} busy={busy} act={act} />}
           {vendor.signIn!.riskNotice && <Notice>{vendor.signIn!.riskNotice}</Notice>}
-          {vendor.signIn!.needsApp && !vendor.signIn!.app ? <p>Save the registered application first. Then you can sign in.</p> : <Button disabled={busy} onClick={() => setDialog({ vendor, account: null })}>{vendor.signIn!.action}</Button>}
+          {vendor.signIn!.needsApp && !vendor.signIn!.appOptional && !vendor.signIn!.app ? (
+            <p>Save the registered application first. Then you can sign in.</p>
+          ) : (
+            <Button disabled={busy} onClick={() => setDialog({ vendor, account: null })}>{vendor.signIn!.action}</Button>
+          )}
+          {vendor.signIn!.needsApp && vendor.signIn!.appOptional && (
+            <details className="rounded border border-slate-200 p-3">
+              <summary className="cursor-pointer font-medium">Custom OAuth client (optional)</summary>
+              <div className="mt-3 space-y-3">
+                <p className="text-sm text-slate-600">Built-in desktop client credentials are used by default. Save a custom client ID and secret here only if you want to override them.</p>
+                <AppForm key={vendor.signIn!.app?.clientId ?? ""} vendor={vendor} busy={busy} act={act} />
+                {vendor.signIn!.app && (
+                  <Button quiet disabled={busy} onClick={() => act(async () => {
+                    await request("DELETE", `accounts/apps/${vendor.id}`);
+                    return "Reset to the built-in OAuth client.";
+                  })}>Reset to built-in client</Button>
+                )}
+              </div>
+            </details>
+          )}
         </VendorCard>
       ))}
       {state && state.unusedApps.length > 0 && (
@@ -188,7 +207,7 @@ function VendorCard({ vendor, children }: { vendor: Vendor; children?: ReactNode
 }
 
 function AppForm({ vendor, busy, act }: ActionProps & { vendor: Vendor }) {
-  const { app, callback, needsAppSecret, flows } = vendor.signIn!;
+  const { app, callback, needsAppSecret, appOptional, flows } = vendor.signIn!;
   const returns = flows.some((flow) => flow !== "device");
   return (
     <form
@@ -206,8 +225,8 @@ function AppForm({ vendor, busy, act }: ActionProps & { vendor: Vendor }) {
         });
       }}
     >
-      {returns && <p>Register an application at the vendor with exactly this callback address: <code data-testid="callback" className="break-all">{callback}</code></p>}
-      {returns && app && !app.callbackCurrent && <Notice>The public address changed. The vendor still has <code className="break-all">{app.callback}</code> and refuses new sign-ins. Change it there to the address above, then save here again. Accounts that are signed in keep working.</Notice>}
+      {returns && !appOptional && <p>Register an application at the vendor with exactly this callback address: <code data-testid="callback" className="break-all">{callback}</code></p>}
+      {returns && !appOptional && app && !app.callbackCurrent && <Notice>The public address changed. The vendor still has <code className="break-all">{app.callback}</code> and refuses new sign-ins. Change it there to the address above, then save here again. Accounts that are signed in keep working.</Notice>}
       <Field label="Client ID" name="clientId" defaultValue={app?.clientId ?? ""} autoComplete="off" maxLength={256} required />
       {needsAppSecret && <Field label="Client secret" name="clientSecret" type="password" autoComplete="new-password" maxLength={1024} placeholder={app?.hasSecret ? "A secret is stored. Leave empty to keep it." : ""} required={!app?.hasSecret} />}
       <Button type="submit" quiet disabled={busy}>Save application</Button>

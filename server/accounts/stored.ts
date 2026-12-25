@@ -8,9 +8,18 @@ export function isVendorId(value: unknown): value is string {
   return typeof value === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(value);
 }
 
-/** Written by this server from the public URL. */
+const CALLBACK_PATH = /\/(?:oauth-callback|auth\/callback|callback|oauth2callback)$/;
+
+/** Written by this server from the public URL or a vendor's fixed localhost redirect. */
 export function isCallback(value: unknown): value is string {
-  return typeof value === "string" && value.length <= 1_024 && /^https?:\/\/[^\s?#@\\]+\/oauth-callback$/.test(value) && URL.canParse(value) && new URL(value).href === value;
+  return (
+    typeof value === "string" &&
+    value.length <= 1_024 &&
+    /^https?:\/\/[^\s?#@\\]+$/.test(value) &&
+    URL.canParse(value) &&
+    CALLBACK_PATH.test(new URL(value).pathname) &&
+    new URL(value).href === value
+  );
 }
 
 /** Binds the secret of a registered application to where it may be sent. */

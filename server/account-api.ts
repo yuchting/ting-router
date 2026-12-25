@@ -28,12 +28,15 @@ export async function routeAccounts(services: Services, { req, res, path }: Requ
   const callback = (vendor: VendorAdapter) => callbackFor(vendor, publicUrlState(services).effective, services.port, requester);
   const describe = (vendor: VendorAdapter): Vendor => {
     const { info, action, confirmation, riskNotice, flows, client, inference, server, manageUrl } = vendor;
-    const app = client.kind === "registered" ? accounts.app(info.id) : null;
+    const appOptional = client.kind === "public" && Boolean(client.allowOverride);
+    const needsApp = client.kind === "registered" || appOptional;
+    const needsAppSecret = (client.kind === "registered" && client.secret) || appOptional;
+    const app = needsApp ? accounts.app(info.id) : null;
     const { address, problem } = callback(vendor);
     return {
       ...info,
       signIn: {
-        flows: [...flows], action, confirmation, riskNotice, needsApp: client.kind === "registered", needsAppSecret: client.kind === "registered" && client.secret, app: app && { ...app, callbackCurrent: app.callback === address }, callback: address, callbackProblem: problem,
+        flows: [...flows], action, confirmation, riskNotice, needsApp, needsAppSecret, appOptional, app: app && { ...app, callbackCurrent: Boolean(vendor.fixedRedirect) || app.callback === address }, callback: address, callbackProblem: problem,
         inference: inference !== null, revocable: server.revocation_endpoint !== undefined, manageUrl,
       },
     };
@@ -45,8 +48,11 @@ export async function routeAccounts(services: Services, { req, res, path }: Requ
   };
 
   switch (`${method} ${path}`) {
-    case "GET /api/accounts":
-      return send({ keyState: secrets.state(), vendors: [...[...vendors.values()].map(describe), ...UNAVAILABLE_VENDORS.filter(({ id }) => !vendors.has(id)).map((info) => ({ ...info, signIn: null }))], accounts: accounts.list(), unusedApps: accounts.unusedApps() });
+    case "GET /api/accounts": {
+      const hasGoogle = ["google-ai-ultra", "google-antigravity", "google-gemini-cli"].some((id) => vendors.has(id));
+      const unavailable = UNAVAILABLE_VENDORS.filter(({ id }) => !vendors.has(id) && !(id === "google-ai" && hasGoogle)).map((info) => ({ ...info, signIn: null }));
+      return send({ keyState: secrets.state(), vendors: [...[...vendors.values()].map(describe), ...unavailable], accounts: accounts.list(), unusedApps: accounts.unusedApps() });
+    }
     case "POST /api/accounts/authorizations": {
       const input = await body();
       const vendor = vendorOf(input.vendor);

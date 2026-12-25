@@ -19,16 +19,20 @@ import { anthropicMessages } from "./anthropic-messages.ts";
 import { BODY_COST, JsonWork, StreamState, WorkBudget, type Reservation, type StreamLimits } from "./budget.ts";
 import { accountReference } from "./account-state.ts";
 import { collectResponse, planBody } from "./chatgpt-plan.ts";
+import { claudeOAuthBody } from "./claude-oauth.ts";
 import { tryInOrder, type ComboLimits } from "./combo.ts";
-import { errorIn, sseMessage, type CoreEvent, type CoreRequest, type Dialect, type Ending, type StreamMessage, type StreamPhase } from "./core.ts";
+import { errorIn, sseMessage, type CoreEvent, type CoreRequest, type CoreResult, type Dialect, type Ending, type StreamMessage, type StreamPhase } from "./core.ts";
 import { findSession } from "./downstream-session.ts";
 import { accountBound, asCandidateProblem, busy, canceledByProvider, GatewayError, invalidParameter, invalidResponse, NO_RETRY, providerUnavailable, requestTooLarge, unknownKey, unknownModel, unsupportedParameter } from "./errors.ts";
+import { CLOUDCODE_GENERATE_ENDPOINT, CLOUDCODE_STREAM_ENDPOINT, CloudCodeEventDecoder, decodeCloudCodeResult, encodeCloudCodeBody } from "./google-cloudcode.ts";
+import { collectInteractionsResult, encodeInteractionsBody, INTERACTIONS_ENDPOINT, InteractionsEventDecoder } from "./google-interactions.ts";
 import { isObject, JSON_LIMITS, type JsonObject } from "./json.ts";
 import { openaiChat } from "./openai-chat.ts";
 import { openaiResponses } from "./openai-responses.ts";
 import { closeBody, isComment, readMessages, release } from "./sse.ts";
 import { notify, type AttemptRecord, type DetailCapture, type Failure, type InferenceHooks, type RequestRecord } from "./telemetry.ts";
 import { UsageMeter } from "./usage.ts";
+import { codexBody, xaiGrokBody } from "./vendor-routes.ts";
 
 export const DIALECTS: Record<Protocol, Dialect> = { "openai-chat": openaiChat, "openai-responses": openaiResponses, "anthropic-messages": anthropicMessages };
 
@@ -380,17 +384,94 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
   try {
     const provider = DIALECTS[target.format];
     const { stream, signal } = request;
+    const route = target.route ?? null;
+    if (route === "google-ai-ultra" || route === "google-antigravity" || route === "google-gemini-cli") {
+      const core = request.combo ? request.combo.core() : request.dialect.decodeRequest(request.body);
+      const isUltra = route === "google-ai-ultra";
+      const encoded = isUltra
+        ? encodeInteractionsBody(core, upstreamModel)
+        : encodeCloudCodeBody(core, upstreamModel, { projectId: target.account?.meta?.googleProjectId, antigravity: route === "google-antigravity" });
+      const endpoint = isUltra ? INTERACTIONS_ENDPOINT : stream ? CLOUDCODE_STREAM_ENDPOINT : CLOUDCODE_GENERATE_ENDPOINT;
+      const search = !isUltra && stream ? "?alt=sse" : undefined;
+      parsedArguments.release();
+      observed.begin(provider, request, upstreamModel);
+      response = await callProvider(egress, target, {
+        endpoint,
+        ...(search ? { search } : {}),
+        body: JSON.stringify(encoded),
+        stream: isUltra || stream,
+        signal,
+        headersTimeoutMs: limits.headersTimeoutMs,
+        idleTimeoutMs: limits.idleTimeoutMs,
+      });
+      if (response.statusCode !== 200) throw await failureOf(response, (body) => observed.see("body", body, guard));
+      const headers = answerHeaders(response, guard);
+      if (!stream) {
+        assertPlainEncoding(response);
+        let result: CoreResult;
+        if (isUltra) {
+          result = await collectInteractionsResult(response, state);
+        } else {
+          const text = await readBounded(response.body, limits.maxResponseBytes, (size) => {
+            if (!memory.hold(size * BODY_COST)) throw busy({ billed: true });
+          });
+          const body = state.json.parse(text);
+          if (!body) throw invalidResponse();
+          result = decodeCloudCodeResult(body);
+        }
+        const answer = request.dialect.encodeResult(result, request.model, request.body, state.json);
+        guard.check(answer);
+        notify(() => observed.capture?.answer(answer));
+        const content = Buffer.from(JSON.stringify(answer));
+        state.json.release();
+        if (!memory.hold(content.length)) throw busy({ billed: true });
+        const ending: Ending = result.finish === "length" || result.finish === "refusal" ? "incomplete" : "completed";
+        return { kind: "json", headers, content, end: () => ({ ending, failure: null }), close: async () => giveBack() };
+      }
+      const decoder = isUltra ? new InteractionsEventDecoder() : new CloudCodeEventDecoder();
+      const processor = customTranslatedStream(decoder, request, guard, state);
+      const rest = relay(response, processor, guard, state);
+      const first = await rest.next();
+      if (first.done) throw invalidResponse();
+      return {
+        kind: "stream",
+        headers,
+        first: first.value,
+        rest: visibleFailures(rest, guard),
+        end: () => processor.outcome(),
+        close: async () => {
+          await rest.return(undefined);
+          giveBack();
+        },
+      };
+    }
     const native = provider === request.dialect;
     const encoded = encodeBody(provider, request, upstreamModel, parsedArguments);
-    const isPlan = target.route === "chatgpt-plan";
-    const body = JSON.stringify(isPlan ? planBody(encoded) : encoded);
+    const isPlan = route === "chatgpt-plan";
+    const isStreamedUpstream = stream || isPlan || route === "codex" || route === "xai-grok";
+    let effectiveTarget = target;
+    let body: string;
+    if (isPlan) {
+      body = JSON.stringify(planBody(encoded));
+    } else if (route === "codex") {
+      body = JSON.stringify(codexBody(encoded));
+    } else if (route === "xai-grok") {
+      body = JSON.stringify(xaiGrokBody(encoded));
+    } else if (route === "claude-oauth") {
+      const claude = claudeOAuthBody(encoded, target.account?.meta);
+      body = claude.serialized;
+      effectiveTarget = { ...target, vendorHeaders: { ...target.vendorHeaders, "x-claude-code-session-id": claude.sessionId } };
+    } else {
+      body = JSON.stringify(encoded);
+    }
     parsedArguments.release();
     observed.begin(provider, request, upstreamModel);
-    response = await callProvider(egress, target, {
+    const search = route === "claude-oauth" || request.beta ? "?beta=true" : undefined;
+    response = await callProvider(egress, effectiveTarget, {
       endpoint: provider.endpoint,
-      ...(request.beta ? { search: "?beta=true" } : {}),
+      ...(search ? { search } : {}),
       body,
-      stream: stream || isPlan,
+      stream: isStreamedUpstream,
       client: native ? request.headers : undefined,
       signal,
       headersTimeoutMs: limits.headersTimeoutMs,
@@ -399,7 +480,7 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
     if (response.statusCode !== 200) throw await failureOf(response, (body) => observed.see("body", body, guard));
     const headers = answerHeaders(response, guard);
     if (!stream) {
-      const { content, end } = await readAnswer(response, provider, request, guard, limits, memory, state, observed, isPlan);
+      const { content, end } = await readAnswer(response, provider, request, guard, limits, memory, state, observed, isStreamedUpstream);
       return { kind: "json", headers, content, end: () => end, close: async () => giveBack() };
     }
     const processor = native ? nativeStream(provider, request.model, guard, state, observed) : translatedStream(provider, request, guard, state, observed);
@@ -553,6 +634,33 @@ function nativeStream(dialect: Dialect, model: string, guard: CredentialGuard, s
     },
     end: () => monitor.end(),
     outcome: () => ({ ending: monitor.ending(), failure }),
+  };
+}
+
+function customTranslatedStream(
+  decoder: { step(message: StreamMessage, value: JsonObject | null): CoreEvent[]; end(): CoreEvent[] },
+  { dialect, model, body }: ClientRequest,
+  guard: CredentialGuard,
+  state: StreamState,
+): StreamProcessor {
+  const encode = dialect.createEncoder(model, body, state);
+  let started = false;
+  let ending: Ending = "unknown";
+  const write = (events: CoreEvent[]) => {
+    const last = events.at(-1);
+    if (last?.type === "finish") ending = last.finish === "length" || last.finish === "refusal" ? "incomplete" : "completed";
+    return events.map(encode).join("");
+  };
+  return {
+    step(message) {
+      const value = state.json.parse(message.data);
+      const events = decoder.step(message, value);
+      const hold = guard.inspect(null, "", value);
+      started ||= events.length > 0;
+      return { output: write(events), phase: events.at(-1)?.type === "finish" ? "done" : started ? "open" : "waiting", hold };
+    },
+    end: () => write(decoder.end()),
+    outcome: () => ({ ending, failure: null }),
   };
 }
 

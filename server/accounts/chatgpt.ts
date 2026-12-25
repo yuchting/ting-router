@@ -1,26 +1,47 @@
-import type { VendorAdapter } from "./vendor.ts";
+import type { FlowKind, VendorInfo } from "../../shared/account-types.ts";
+import type { FixedRedirect, VendorAdapter } from "./vendor.ts";
+
+export interface ChatgptAdapterOptions {
+  issuer: string;
+  api: string;
+  info?: VendorInfo;
+  confirmation?: string;
+  flows?: readonly FlowKind[];
+  paste?: "url" | "code" | null;
+  loopback?: boolean;
+  fixedRedirect?: FixedRedirect | null;
+  tolerateOmittedRefreshScope?: boolean;
+  refreshLeadMs?: number;
+}
 
 /**
- * NOT PART OF THE RELEASE. No file of the server imports this; tests pass it to
- * the server factory with the addresses of a synthetic vendor.
- *
- * It follows OpenAI's documentation of "Sign in with ChatGPT" with plan usage
- * for open-source apps, and was never used with a real account. Its presence is
- * no approval: docs/accounts.md lists what is missing before it could be used.
- * No identity of another application is used, and no endpoint of ChatGPT itself.
+ * OpenAI "Sign in with ChatGPT" (SIWC) plan-usage adapter.
+ * Defaults preserve the synthetic test configuration (local /oauth-callback);
+ * chatgptSiwc() in providers.ts configures the fixed localhost redirect + paste flow.
  */
-export function chatgpt({ issuer, api }: { issuer: string; api: string }): VendorAdapter {
+export function chatgpt({
+  issuer,
+  api,
+  info,
+  confirmation,
+  flows = ["callback"],
+  paste = null,
+  loopback = true,
+  fixedRedirect = null,
+  tolerateOmittedRefreshScope = false,
+  refreshLeadMs,
+}: ChatgptAdapterOptions): VendorAdapter {
   return {
-    info: {
+    info: info ?? {
       id: "chatgpt",
       name: "ChatGPT",
-      summary: "Dormant adapter for tests. No release offers it.",
+      summary: "Sign in with ChatGPT plan usage (SIWC).",
       capabilities: [{ area: "Quota", state: "unavailable", detail: "OpenAI documents no way for an application to read the limits of a plan." }],
       alternative: "An API key from the OpenAI Platform.",
       sources: [],
     },
     action: "Continue with ChatGPT",
-    confirmation: "This is my own ChatGPT account, and I run this server for my own use. Requests with its models use my plan or credits.",
+    confirmation: confirmation ?? "This is my own ChatGPT account, and I run this server for my own use. Requests with its models use my plan or credits.",
     riskNotice: null,
     manageUrl: "https://chatgpt.com/settings/usage",
     server: {
@@ -31,16 +52,20 @@ export function chatgpt({ issuer, api }: { issuer: string; api: string }): Vendo
       jwks_uri: `${issuer}/.well-known/jwks.json`,
       id_token_signing_alg_values_supported: ["RS256"],
     },
-    flows: ["callback"],
-    paste: null,
+    flows,
+    paste,
     client: { kind: "issued", entry: "dynamic_agent_client", parameters: { agent_name_hint: "ting-router" } },
-    loopback: true,
+    loopback,
+    fixedRedirect,
     scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
     requiredScopes: ["offline_access", "resource.invoke", "chatgpt.tokens.use.direct"],
     strictRenewal: true,
+    tolerateOmittedRefreshScope,
     parameters: { resource: "https://api.openai.com/v1" },
     hostParameter: "ext_agent_host_id",
     openid: true,
+    sendNonce: true,
+    ...(refreshLeadMs === undefined ? {} : { refreshLeadMs }),
     verificationOrigins: [],
     endedCodes: ["invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"],
     inference: { format: "openai-responses", baseUrl: api, route: "chatgpt-plan" },

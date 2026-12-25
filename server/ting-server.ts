@@ -32,7 +32,7 @@ import { sendRecoveryPage } from "./recovery-page.ts";
 import { SecretStore } from "./secret-store.ts";
 import { SessionBindings } from "./session-bindings.ts";
 import { presentedSessions } from "./session-cookie.ts";
-import { classifyTransport, type Ingress } from "./transport.ts";
+import { allowsAdmin, classifyTransport, type Ingress } from "./transport.ts";
 
 export interface Renderer {
   page(req: IncomingMessage, res: ServerResponse, context: PageContext, search: string): Promise<void>;
@@ -64,7 +64,7 @@ const PAGE_PATHS = new Set([LOGIN_PATH, ...PAGES.map((page) => page.path)]);
 export interface TingServers {
   /** For TING_HOST and TING_PORT. */
   direct: Server;
-  /** For a TLS reverse proxy on this machine. Must listen on loopback only. */
+  /** Optional, for a TLS reverse proxy on this machine that states the protocol. Must listen on loopback only. */
   tlsProxy: Server;
   history: History;
   /** Ends provider connections and stores the last history entries. Call it after both servers were closed. */
@@ -110,7 +110,6 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     if (extraRoutes && (await extraRoutes(context))) return;
     const transport = transportOf(req, ingress);
     if (path.startsWith("/api/")) return api(context, transport);
-    // The same transport rule as for admin access: API keys are credentials too.
     if (path.startsWith("/v1/")) {
       const request = inference(context, transport).finally(() => running.delete(request));
       running.add(request);
@@ -126,17 +125,18 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     }
     if (isAsset) return renderer.asset(req, res, path);
     // Without a check of the session, which the browser leaves out after a visit to another site.
-    if (isCallback) return sendCallbackPage(res, transport.trusted);
+    if (isCallback) return sendCallbackPage(res, allowsAdmin(transport));
 
-    // Untrusted transports still get the login page, which then only explains how to connect.
-    const signedIn = transport.trusted && services.auth.findSession(presentedSessions(req)) !== null;
+    // Without admin access there is still the login page, which then only explains how to connect.
+    const signInAllowed = allowsAdmin(transport);
+    const signedIn = signInAllowed && services.auth.findSession(presentedSessions(req)) !== null;
     if (signedIn === (path === LOGIN_PATH)) {
       res.writeHead(303, { Location: basePath + (signedIn ? "/" : LOGIN_PATH) }).end();
       return;
     }
     const page = {
       path,
-      signInAllowed: transport.trusted,
+      signInAllowed,
       initialized: services.auth.isInitialized(),
       publicUrl: publicUrlState(services),
     };
@@ -147,7 +147,7 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     const { req, res, path } = context;
     const transport = transportOf(req, ingress);
     if (path.startsWith("/api/")) return api(context, transport);
-    if (path === "/" && (req.method === "GET" || req.method === "HEAD")) return sendRecoveryPage(res, transport.trusted);
+    if (path === "/" && (req.method === "GET" || req.method === "HEAD")) return sendRecoveryPage(res, allowsAdmin(transport));
     sendError(res, 404, "not_found", "Not found.");
   };
 

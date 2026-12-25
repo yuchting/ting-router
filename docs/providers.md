@@ -75,7 +75,7 @@ Provider API keys, header values, the proxy credential, and the tokens of [accou
 | `POST /v1/responses` | `<public URL>/v1` |
 | `POST /v1/messages` | `<public URL>` |
 
-Send an API key from the console as `Authorization: Bearer` or `X-API-Key`. Two different credentials in one request are refused, and so is a repeated `Authorization` or `X-API-Key` header, even with the same value. Keys are accepted only from this machine or through the configured HTTPS address, by the same rules as admin access. A request over plain HTTP from the network gets status 403; replace a key that was sent that way.
+Send an API key from the console as `Authorization: Bearer` or `X-API-Key`. Two different credentials in one request are refused, and so is a repeated `Authorization` or `X-API-Key` header, even with the same value. Keys are accepted at every address that reaches the server, also over plain HTTP. There, everyone on the network between can read the key; see [Network access and encryption](../README.md#network-access-and-encryption). Only the optional listener for TLS proxies answers with status 403 if the proxy does not say that the client used HTTPS.
 
 `/v1/messages` accepts `anthropic-version` `2023-06-01` and `2026-10-21`. `/v1/models` answers in the Anthropic format when that header is present.
 

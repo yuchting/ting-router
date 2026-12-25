@@ -32,7 +32,7 @@ a { color: #115e59; }
 <body>
 <main>
 <h1>Account sign-in</h1>
-<p id="message" role="status">${trusted ? "Finishing the sign-in." : "This connection may not be encrypted, so the sign-in was not finished. Open the console at its configured address and start again."}</p>
+<p id="message" role="status">${trusted ? "Finishing the sign-in." : "The sign-in cannot be finished at this address. Open the console at its configured address and start again."}</p>
 <p><a href="./accounts">Back to accounts</a></p>
 </main>
 ${trusted ? script(nonce) : ""}

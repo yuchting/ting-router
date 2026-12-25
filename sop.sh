@@ -90,7 +90,7 @@ load_settings() {
   done
 
   # The settings of the next start. A running server keeps its own, which are in the PID file.
-  TARGET=("TING_HOST=${TING_HOST:-0.0.0.0}" "TING_PORT=${TING_PORT:-9175}" "TING_DATA_DIR=$data" "TING_HISTORY_DIR=$history" "TING_KEY_FILE=$key")
+  TARGET=("TING_HOST=${TING_HOST:-127.0.0.1}" "TING_PORT=${TING_PORT:-9175}" "TING_DATA_DIR=$data" "TING_HISTORY_DIR=$history" "TING_KEY_FILE=$key")
   for name in TING_TLS_PROXY_PORT TING_PRIVATE_UPSTREAMS; do
     if [[ -n ${!name} ]]; then TARGET+=("$name=${!name}"); fi
   done

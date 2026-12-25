@@ -215,7 +215,7 @@ test("everything about accounts and quotas needs an admin session; an inference 
   for (const [method, path, body] of routes) {
     for (const headers of [{}, { authorization: `Bearer ${secret}` }]) assert.equal((await anonymous.send(method, path, body, headers)).status, 401, `${method} ${path}`);
     assert.equal((await recovery.send(method, path, body)).status, 404, `${method} /setup${path}`);
-    assert.equal((await admin.send(method, path, body, { "x-forwarded-for": "192.0.2.1" })).status, 403, `${method} ${path}`);
+    assert.equal((await new Client(ting.tlsOrigin, ting.origin).send(method, path, body, { cookie: admin.cookie })).status, 403, `${method} ${path}`);
     if (method !== "GET") assert.equal((await admin.send(method, path, body, { origin: "https://other.example" })).status, 403, `${method} ${path}`);
   }
   assert.equal((await view(id)).state, "waiting");
@@ -233,7 +233,7 @@ test("the callback page changes nothing itself, is served without a session, and
   assert.doesNotMatch(page.text, /synthetic-/);
   assert.equal(page.headers.get("referrer-policy"), "no-referrer");
   assert.match(page.headers.get("content-security-policy")!, /default-src 'none'.*connect-src 'self'.*form-action 'none'/);
-  const untrusted = await new Client(ting.origin).send("GET", "/oauth-callback?code=x", undefined, { "x-forwarded-for": "192.0.2.1" });
+  const untrusted = await new Client(ting.tlsOrigin).send("GET", "/oauth-callback?code=x");
   assert.doesNotMatch(untrusted.text, /<script/);
   assert.equal((await admin.send("POST", "/oauth-callback", {})).status, 405);
   assert.equal(vendor.requests.length, 0);

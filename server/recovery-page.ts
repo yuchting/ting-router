@@ -14,8 +14,8 @@ export function sendRecoveryPage(res: ServerResponse, signInAllowed: boolean): v
   res.end(render(nonce, signInAllowed ? controls(nonce) : NOTICE));
 }
 
-const NOTICE = `<p>Sign-in and setup are disabled on this connection because it may not be encrypted.</p>
-<p>Open the configured HTTPS address, or connect through an SSH tunnel and use the loopback address of this server.</p>
+const NOTICE = `<p>Sign-in and setup are not available at this address.</p>
+<p>Open the configured public URL or, if there is none, the IP address of the server. On the server itself and through an SSH tunnel, its loopback address always works.</p>
 </main>`;
 
 const render = (nonce: string, content: string) => `<!doctype html>
@@ -60,7 +60,7 @@ const controls = (nonce: string) => `<form id="bootstrap" hidden>
 <form id="url-form" hidden>
 <p>Current public URL: <code id="current"></code></p>
 <label for="url">Public base URL</label><input id="url" type="url" placeholder="https://example.com/ting" required aria-describedby="hint">
-<p id="hint">Your reverse proxy must forward this path unchanged. Saving signs out every admin session.</p>
+<p id="hint">A reverse proxy must forward this path unchanged. With <code>http://</code>, everyone on the network between can read passwords and keys. Saving signs out every admin session.</p>
 <button>Save public URL</button><button type="button" class="plain" id="reset">Reset to loopback root</button><button type="button" class="plain" id="logout">Sign out</button>
 </form>
 <p id="message" role="status"></p>
@@ -69,8 +69,6 @@ const controls = (nonce: string) => `<form id="bootstrap" hidden>
 const $ = (id) => document.getElementById(id);
 const say = (text) => { $("message").textContent = text; };
 async function call(method, path, body) {
-  // A misconfigured proxy can hide plain HTTP from the server, not from the browser.
-  if (!window.isSecureContext) throw new Error("This connection is not encrypted. Use HTTPS or an SSH tunnel.");
   const response = await fetch("/setup/api/" + path, {
     method,
     headers: body ? { "Content-Type": "application/json" } : {},

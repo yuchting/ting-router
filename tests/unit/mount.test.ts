@@ -17,7 +17,17 @@ test("splits a public URL into origin and mount path", () => {
   assert.equal(parsePublicBaseUrl("http://[::1]:9175").origin, "http://[::1]:9175");
 });
 
-test("rejects ambiguous, encoded, reserved and insecure public URLs", () => {
+test("accepts plain HTTP for a LAN address with the same rules", () => {
+  assert.deepEqual(parsePublicBaseUrl("http://192.168.1.4:9175/tools/ting/"), {
+    origin: "http://192.168.1.4:9175",
+    mountPath: "/tools/ting",
+    href: "http://192.168.1.4:9175/tools/ting",
+  });
+  assert.equal(parsePublicBaseUrl("http://Router.lan:80/ting").href, "http://router.lan/ting");
+  assert.equal(parsePublicBaseUrl("http://[fd00::4]:9175").href, "http://[fd00::4]:9175");
+});
+
+test("rejects ambiguous, encoded and reserved public URLs", () => {
   const invalid = [
     "", " https://example.com", "example.com", "/ting", "ftp://example.com", "javascript:alert(1)",
     "https://user:pw@example.com", "https://example.com/?a=1", "https://example.com/#x",
@@ -26,7 +36,7 @@ test("rejects ambiguous, encoded, reserved and insecure public URLs", () => {
     "https://example.com/a;b", "https://example.com/\u00e9", "https://example.com/.well-known",
     "https://example.com/setup", "https://example.com/_next", "https://example.com/x/_next/y",
     "https://example.com/api", "https://example.com/v1", "https://example.com/SETUP", "https://example.com/a/API",
-    "http://example.com", "http://192.168.1.4:9175", "http://0x7f.1", "http://127.0.0.2",
+    "http://0x7f.1", "http://192.168.1", "http://user@192.168.1.4", "http://192.168.1.4/a/../b", "http://192.168.1.4/setup", "http://192.168.1.4/%2e",
     `https://example.com/${"a".repeat(300)}`, "https://example.com/a/b/c/d/e/f/g/h/i",
   ];
   for (const value of invalid) {

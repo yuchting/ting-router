@@ -8,8 +8,6 @@ interface ErrorBody {
 
 /** Paths are relative to the current page, so requests stay inside the mount. */
 export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  // A misconfigured proxy can hide plain HTTP from the server, not from the browser.
-  if (!window.isSecureContext) throw new Error("This connection is not encrypted. Use HTTPS or an SSH tunnel.");
   const response = await fetch(`./api/${path}`, {
     method,
     ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),

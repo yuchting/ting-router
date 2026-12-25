@@ -4,14 +4,18 @@ import { AppError } from "./errors.ts";
 const MAX_BODY_BYTES = 16 * 1024;
 
 /**
- * Rejects state changes that do not come from the one browser origin belonging
- * to the transport in use.
+ * Rejects state changes that do not come from a browser origin belonging to the
+ * transport in use. Returns the one that was used.
  */
-export function requireOrigin(req: IncomingMessage, expected: string): void {
+export function requireOrigin(req: IncomingMessage, allowed: readonly string[]): string {
   const site = req.headers["sec-fetch-site"];
-  if (req.headers.origin !== expected || (site !== undefined && site !== "same-origin")) {
-    throw new AppError(403, "origin_rejected", "This address is not the configured public URL. Open the configured URL, or use /setup over an SSH tunnel.");
-  }
+  const origin = allowed.find((candidate) => candidate === req.headers.origin);
+  if (origin === undefined || (site !== undefined && site !== "same-origin")) throw originRejected();
+  return origin;
+}
+
+export function originRejected(): AppError {
+  return new AppError(403, "origin_rejected", "Admin access is not possible at this address. Open the configured public URL or, if there is none, the IP address of the server. /setup always works on the server itself and through an SSH tunnel.");
 }
 
 export async function readJsonObject(req: IncomingMessage, limit = MAX_BODY_BYTES): Promise<Record<string, unknown>> {

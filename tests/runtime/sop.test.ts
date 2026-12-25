@@ -128,6 +128,8 @@ test("wrong usage, wrong settings, and lines that sop.env does not allow are ref
   expect("status", 3, /^Listen: +127\.0\.0\.9 port \d+, for the TLS proxy 127\.0\.0\.1 port 1234$/m, { TING_HOST: "" });
   expect("status", 3, /^Listen: +127\.0\.0\.1 port /m);
   rmSync(file);
+  expect("status", 3, /^Listen: +127\.0\.0\.1 port 9175$/m, { TING_HOST: "", TING_PORT: "" });
+  for (const host of ["0.0.0.0", "::", "192.0.2.1"]) assert.ok(expect("status", 3, /(?:)/, { TING_HOST: host }).includes(`Listen:   ${host} port `));
   expect("status", 1, /outside the checkout/, { TING_SOP_HOME: join(REPO, "home") });
   assert.equal(existsSync(HOME), false, "nothing was created");
 });

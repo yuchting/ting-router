@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import http from "node:http";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -18,7 +17,7 @@ import { PAGES } from "../../shared/pages.ts";
 import { launchOptions } from "../support/browser.ts";
 import { chatChunk, data, sse, startUpstream, type FakeUpstream } from "../support/fake-upstream.ts";
 import { createFixtureRoutes, type FixtureState } from "../support/fixture-routes.ts";
-import { listenLoopback, startProxy, type ProxyFixture } from "../support/proxy.ts";
+import { startProxy, type ProxyFixture } from "../support/proxy.ts";
 import { tempDir } from "../support/temp.ts";
 import { Client, PASSWORD, startTing, type TestInstance } from "../support/ting.ts";
 
@@ -227,45 +226,57 @@ test("server-rendered pages receive the exact query under every mount", async ()
   assert.equal(buildId(), initialBuildId);
 });
 
-test("credentials are never sent from an unencrypted remote page", async () => {
-  mount = "";
-  new PublicUrlSetting(ting.db).set(null);
-  const upstream = new URL(ting.origin);
-  let forwarded: Record<string, string> = {};
-  // A plaintext proxy that rewrites Host, like nginx does by default.
-  const plain = await listenLoopback(http.createServer((req, res) => {
-    const options = { method: req.method ?? "GET", headers: { ...req.headers, host: upstream.host, ...forwarded } };
-    req.pipe(http.request(ting.origin + req.url, options, (incoming) => {
-      res.writeHead(incoming.statusCode ?? 502, incoming.headers);
-      incoming.pipe(res);
-    }));
-  }));
-  const remoteView = await chromium.launch({ ...launchOptions(), args: ["--host-resolver-rules=MAP ting.test 127.0.0.1"] });
+test("a LAN browser sets up, signs in and creates a key over plain HTTP", async () => {
+  const fresh = await startTing({ renderer, bootstrapped: false, peerAddress: "192.0.2.10" });
+  // Neither address is loopback for the browser, so it treats the pages as insecure, as on a real LAN.
+  const lan = await chromium.launch({ ...launchOptions(), args: ["--host-resolver-rules=MAP 192.0.2.1 127.0.0.1, MAP router.test 127.0.0.1"] });
   try {
-    const page = await remoteView.newPage();
-    const posts: string[] = [];
-    page.on("request", (request) => void (request.method() === "POST" && posts.push(request.url())));
-    const address = `http://ting.test:${new URL(plain.origin).port}`;
-    await page.goto(`${address}/login`);
+    const page = await lan.newPage();
+    const problems: string[] = [];
+    page.on("pageerror", (error) => problems.push(error.message));
+    await page.goto(`http://192.0.2.1:${fresh.port}/setup`);
+    assert.equal(await page.evaluate("window.isSecureContext"), false);
+    await page.getByLabel("Bootstrap token").fill(fresh.auth.issueBootstrapToken());
+    await page.getByLabel("Initial password").fill(INITIAL_PASSWORD);
+    await page.getByLabel("New password (at least 12 characters)").fill(PASSWORD);
+    await page.getByRole("button", { name: "Set admin password" }).click();
+    await page.getByLabel("Admin password").fill(PASSWORD);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    const publicUrl = `http://router.test:${fresh.port}/tools/ting`;
+    await page.getByLabel("Public base URL").fill(publicUrl);
+    await page.getByRole("button", { name: "Save public URL" }).click();
+    await page.locator("#entry").click();
+    await page.waitForURL(`${publicUrl}/login`);
     await page.getByLabel("Password").fill(PASSWORD);
     await page.getByRole("button", { name: "Sign in" }).click();
-    await page.getByText("This connection is not encrypted.").waitFor();
-    await page.goto(`${address}/setup`);
-    await page.getByText("This connection is not encrypted.").waitFor();
-    assert.equal(await page.getByLabel("Admin password").isVisible(), false);
-
-    // Any forwarding header is enough for the server itself to withhold the forms.
-    forwarded = { "x-forwarded-for": "192.0.2.10" };
-    await page.goto(`${address}/login`);
-    await page.getByRole("heading", { name: "Secure connection required" }).waitFor();
-    assert.equal(await page.locator("input").count(), 0);
-    await page.goto(`${address}/setup`);
-    await page.getByText("Sign-in and setup are disabled").waitFor();
-    assert.equal(await page.locator("input").count(), 0);
-    assert.deepEqual(posts, []);
+    await page.waitForURL(`${publicUrl}/`);
+    const cookies = (await page.context().cookies(publicUrl)).map(({ name, path, secure }) => ({ name, path, secure }));
+    assert.deepEqual(cookies, [{ name: "ting_session", path: "/tools/ting", secure: false }]);
+    await page.goto(`${publicUrl}/keys`);
+    await page.getByLabel("Key name").fill("lan");
+    await page.getByRole("button", { name: "Create key" }).click();
+    assert.match((await page.getByTestId("new-key").textContent()) ?? "", /^tr_/);
+    assert.deepEqual(problems, []);
   } finally {
-    await remoteView.close();
-    await plain.close();
+    await lan.close();
+    await fresh.stop();
+  }
+});
+
+test("a page at an address that is not accepted says so and has no form", async () => {
+  mount = "";
+  new PublicUrlSetting(ting.db).set(null);
+  const other = await chromium.launch({ ...launchOptions(), args: ["--host-resolver-rules=MAP ting.test 127.0.0.1"] });
+  try {
+    const page = await other.newPage();
+    await page.goto(`http://ting.test:${ting.port}/login`);
+    await page.getByRole("heading", { name: "Sign-in is not available here" }).waitFor();
+    assert.equal(await page.locator("input").count(), 0);
+    await page.goto(`http://ting.test:${ting.port}/setup`);
+    await page.getByText("Sign-in and setup are not available at this address").waitFor();
+    assert.equal(await page.locator("input").count(), 0);
+  } finally {
+    await other.close();
   }
 });
 
@@ -274,7 +285,8 @@ test("behind a TLS proxy the browser keeps a Secure cookie scoped to the mount",
   const dir = tempDir();
   const files = { key: join(dir.path, "key.pem"), cert: join(dir.path, "cert.pem") };
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-keyout", files.key, "-out", files.cert], { stdio: "ignore" });
-  const tlsProxy = await startProxy(() => ting.tlsOrigin, () => mount, { key: readFileSync(files.key, "utf8"), cert: readFileSync(files.cert, "utf8") });
+  // To the main listener, without any header from the proxy.
+  const tlsProxy = await startProxy(() => ting.origin, () => mount, { key: readFileSync(files.key, "utf8"), cert: readFileSync(files.cert, "utf8") }, {});
   const publicUrl = tlsProxy.origin + mount;
   new PublicUrlSetting(ting.db).set(publicUrl);
   const context = await browser.newContext({ ignoreHTTPSErrors: true });

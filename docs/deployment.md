@@ -7,8 +7,8 @@ One Linux machine with systemd, a TLS reverse proxy on the same machine, and one
 | You need | Why |
 | --- | --- |
 | Node.js 24.12 or newer at `/usr/bin/node` | Change `ExecStart=` if it is elsewhere. With `ProtectHome=yes`, a Node.js below `/home` cannot be used. |
-| A domain name and a certificate | Admin access and inference over the network need HTTPS. ting-router does not obtain certificates. |
-| nginx or Caddy on the same machine | The listener for the proxy is on `127.0.0.1` only. |
+| A domain name and a certificate | ting-router does not encrypt and does not obtain certificates. Without TLS, passwords, keys, and prompts are [readable on the network](../README.md#network-access-and-encryption). |
+| nginx or Caddy on the same machine | The service listens on `127.0.0.1` only, and the way from the proxy is not encrypted. |
 | Trusted local users | See [Ports](#ports). |
 | 2 GB of memory for the process, and disk space for the history | See [Limits](providers.md#limits) and [Disk space](usage.md#disk-space). |
 | API keys of your providers | [Subscriptions cannot be used](accounts.md). |
@@ -93,7 +93,7 @@ echo "OK: installed, not started"
    sudo -u ting-router /usr/bin/node --env-file=/etc/ting-router.env server/cli.ts bootstrap-token
    ```
 
-5. Configure the [proxy](../README.md#public-base-url-and-reverse-proxy), then open `https://example.com/ting/` and enter the token, the initial password `123456`, and a new password. With an SSH tunnel to `TING_PORT`, `/setup` does the same without the proxy.
+5. Configure the [proxy](../README.md#https-with-a-reverse-proxy), then open `https://example.com/ting/` and enter the token, the initial password `123456`, and a new password. Without the public address from step 4, setup through the proxy is refused, because forwarding headers are not trusted. With an SSH tunnel to `TING_PORT`, `/setup` does the same without the proxy.
 
 **Admin commands.** Always run them as in step 4: as the service user, from the release directory, and with the environment file. `/usr/bin/node --env-file=/etc/ting-router.env server/cli.ts` does the same as `npm run admin --`, but with the settings of the service. Without the file, a command would look for `./data`. Variables that are already set in the shell win over the file.
 
@@ -101,10 +101,12 @@ echo "OK: installed, not started"
 
 | Port | Reachable from | Who may use it |
 | --- | --- | --- |
-| `TING_PORT`, 9175 | this machine, with `TING_HOST=127.0.0.1` | SSH tunnels and local clients. Never a proxy. |
-| `TING_TLS_PROXY_PORT`, 9176 | this machine, always | the TLS proxy only |
+| `TING_PORT`, 9175 | this machine, with `TING_HOST=127.0.0.1` | the TLS proxy, SSH tunnels, and local clients |
+| `TING_TLS_PROXY_PORT`, off, for example 9176 | this machine, always | only a TLS proxy that sends `X-Forwarded-Proto: https`. [Optional](../README.md#the-extra-listener-for-tls-proxies) |
 
-- **Whoever listens on 9176 gets the passwords, keys, and prompts that the proxy forwards.** While ting-router is stopped, any local user can open that port. Local users must therefore be trusted. If they are not, use a machine of its own.
+- **The port speaks plain HTTP.** With another `TING_HOST`, the network can reach it without encryption, past the TLS proxy. [Plain HTTP in a LAN](../README.md#plain-http-in-a-lan) is a different setup from this one.
+- Installations whose proxy uses `TING_TLS_PROXY_PORT` keep working as they are. Keep that line in `/etc/ting-router.env`, or change the proxy to `TING_PORT` first.
+- **Whoever listens on the port of the proxy gets the passwords, keys, and prompts that the proxy forwards.** While ting-router is stopped, any local user can open that port. Local users must therefore be trusted. If they are not, use a machine of its own.
 - If a port is taken, the server prints `Cannot listen on ...` and ends with status 1. systemd tries again every 5 seconds. Find the owner with `ss -ltnp` before you do anything else.
 - Run one server per data directory. A second one needs its own ports and its own `TING_DATA_DIR`.
 
@@ -123,7 +125,7 @@ set -eux
 . /etc/ting-router.env
 sudo systemctl start ting-router
 curl -fsS --retry 30 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$TING_PORT$BASE_PATH/login"
-curl -fsS -o /dev/null -H 'X-Forwarded-Proto: https' "http://127.0.0.1:$TING_TLS_PROXY_PORT$BASE_PATH/login"
+if [ -n "${TING_TLS_PROXY_PORT:-}" ]; then curl -fsS -o /dev/null -H 'X-Forwarded-Proto: https' "http://127.0.0.1:$TING_TLS_PROXY_PORT$BASE_PATH/login"; fi
 pid=$(systemctl show --property=MainPID --value ting-router)
 test "$(sudo readlink "/proc/$pid/cwd")" = "/opt/ting-router/$REVISION"
 sudo -u ting-router env BASE_PATH="$BASE_PATH" /usr/bin/node --env-file=/etc/ting-router.env --input-type=module - <<'EOF'
@@ -158,7 +160,7 @@ Then check what needs a sign-in, through an SSH tunnel to `TING_PORT`: the Setti
 
 Closing means that the TLS proxy answers itself and forwards nothing. In nginx, replace the content of the `location` with `return 503;`; in Caddy, replace the `reverse_proxy` line with `respond @ting 503`. Reload the proxy, and make sure that `curl -sS -o /dev/null -w '%{http_code}\n' https://example.com/ting/login` prints 503.
 
-**Close it before the service is stopped.** Otherwise the proxy forwards passwords and keys to whoever opens port 9176 in the meantime. Local clients of `TING_PORT` have to stop too.
+**Close it before the service is stopped.** Otherwise the proxy forwards passwords and keys to whoever opens its port in the meantime. Local clients of `TING_PORT` have to stop too.
 
 **Open it only after "Start and check" ended with `OK:` and the checks with a sign-in succeeded.** Restore the rule, reload the proxy, and check from outside:
 
@@ -169,7 +171,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://example.com/ting/login
 curl -sS https://example.com/ting/v1/models
 ```
 
-Expected: both ports on `127.0.0.1` only, status 200, and an error with the code `invalid_api_key`. If the last command reports that the connection is not secure, the proxy does not send `X-Forwarded-Proto: https`, uses the wrong port, or no public HTTPS address is set.
+Expected: 9175, and 9176 if it is in use, on `127.0.0.1` only, status 200, and an error with the code `invalid_api_key`. The code `insecure_transport` comes only from the optional port 9176: the proxy does not send `X-Forwarded-Proto: https`, or no public HTTPS address is set. If signing in fails with `origin_rejected`, the public address differs from the one in the browser.
 
 nginx can keep a large request body in a temporary file until it was forwarded.
 
@@ -285,23 +287,80 @@ Now install changed `deploy/` files, if there are any, and run `sudo systemctl d
 
 ## Rollback
 
+**First find out whether the old release is from before HTTP ingress.** Those are commit `390df25` and everything older. In their `deploy/ting-router.env`, the line `TING_TLS_PROXY_PORT=9176` is active; in newer releases it is turned off with a `#`.
+
+- **Both releases are newer:** the public URL, `/etc/ting-router.env`, and the proxy rule fit both. Leave them as they are, also an `http://` LAN address, and skip what is marked "before HTTP ingress" below. Only a rollback to another schema brings back the public URL of its recovery point; compare that one with the proxy.
+- **The old one is from before HTTP ingress:** it needs its old settings back, with the same schema and with another one. Read [Return to a release from before HTTP ingress](#return-to-a-release-from-before-http-ingress) before you begin.
+
+Then:
+
 1. [Close the ingress](#close-and-open-the-ingress).
-2. Run [Stop and save](#stop-and-save) again. It makes a new recovery point of the present state and does not touch the one from before the upgrade. If it fails because the new state is damaged, go on with [another schema](#rollback-to-another-schema), which keeps the files themselves.
-3. Compare `schema=` and `history_schema=` in the two manifests:
+2. *Before HTTP ingress only:* while the newer release still runs, [set the old HTTPS public URL](#return-to-a-release-from-before-http-ingress). The recovery point of the next step then fits the old release too. If the newer release no longer works, go on; the URL is set later.
+3. Run [Stop and save](#stop-and-save) again. It makes a new recovery point of the present state and does not touch the one from before the upgrade. If it fails because the new state is damaged, go on with [another schema](#rollback-to-another-schema), which keeps the files themselves.
+4. Compare `schema=` and `history_schema=` in the two manifests:
 
    ```sh
    sudo -u ting-router sh -c 'grep schema= /var/lib/ting-router/maintenance/*/manifest'
    ```
 
-4. If `schema=` is the same, follow [the same schema](#rollback-with-the-same-schema), otherwise [another schema](#rollback-to-another-schema). If only `history_schema=` differs, follow the first one, and [set the history aside](#set-the-history-aside) before the start, with the recovery point from before the upgrade.
+5. If `schema=` is the same, follow [the same schema](#rollback-with-the-same-schema), otherwise [another schema](#rollback-to-another-schema). If only `history_schema=` differs, follow the first one, and [set the history aside](#set-the-history-aside) before the start, with the recovery point from before the upgrade.
+
+### Return to a release from before HTTP ingress
+
+These releases accept passwords and API keys from a proxy only on `TING_TLS_PROXY_PORT`, and only with an HTTPS public URL. They have no plain HTTP for a LAN.
+
+- **They cannot use a saved `http://` LAN address.** They start, but treat it as if no public URL were set: the prefix answers 404, and access through the proxy is refused.
+- **They refuse a backup that contains one,** and cannot make one from such data. Both end with `The database content is invalid: public base URL.` A recovery point that the newer release made with a LAN address is therefore no way back to them.
+- A recovery point holds the public URL, but neither `/etc/ting-router.env` nor the proxy rule. No rollback block restores those two.
+
+**Restore all three settings while the ingress is closed, before you open it or check anything through the public address:**
+
+| Setting | Value for the old release | When |
+| --- | --- | --- |
+| Public URL | the earlier `https://` address **with its original prefix**, such as `https://example.com/ting` | before "Stop and save", or once the old release is activated and before its start |
+| `/etc/ting-router.env` | the earlier `TING_TLS_PROXY_PORT`, such as `9176`, and `TING_HOST=127.0.0.1`. Without `TING_HOST`, these releases listen on every interface | before the start of the old release |
+| Proxy rule | HTTPS to `TING_TLS_PROXY_PORT`, not to `TING_PORT`, with the path unchanged and `X-Forwarded-Proto` overwritten with `https` | prepare it now, and use it only when the ingress is opened |
+
+**Public URL.** Run this from `/opt/ting-router/current`, like every [admin command](#first-installation): `sudo -u ting-router /usr/bin/node --env-file=/etc/ting-router.env server/cli.ts set-public-url https://example.com/ting`. It works with the newer release and, after "Activate" or "Restore the old release", with the old one, also if a LAN address is saved. Do not run it between "Stop and save" and "Activate": the recovery point would be older than `ting.db`, and "Activate" would refuse it. Do not use `reset-public-url` of the old release instead. It reports success, but leaves a saved LAN address in the file, and backups go on failing.
+
+**Environment file.** Edit the lines in place. The sample of the old release would remove your own settings, such as `TING_HISTORY_DIR`.
+
+**Proxy rule.** Best is the one that you used with the old release. Otherwise, with your prefix and port, for nginx inside the `server` block that listens with `ssl`:
+
+```nginx
+location /ting/ {
+    proxy_pass http://127.0.0.1:9176;           # TING_TLS_PROXY_PORT; no trailing slash: keep the path
+    proxy_set_header X-Forwarded-Proto https;   # replaces what the client sent
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_read_timeout 1h;
+    client_max_body_size 16m;
+}
+```
+
+For Caddy, inside an HTTPS site block:
+
+```caddy
+@ting path /ting /ting/*
+reverse_proxy @ting 127.0.0.1:9176 {
+    header_up X-Forwarded-Proto https
+}
+```
+
+Use these rules only where the client connection is HTTPS, because they always claim it. Never point the proxy of an old release at `TING_PORT`: a proxy that adds no headers looks like a local browser there.
+
+**Check it before you open the ingress.** "Start and check" can end with `OK:` although these settings are wrong. After it, run this on the server, with your port and prefix: `curl -sS -H 'X-Forwarded-Proto: https' http://127.0.0.1:9176/ting/v1/models`. The code must be `invalid_api_key`. `insecure_transport` means that no HTTPS public URL is in effect, `not_found` that the prefix is wrong or the URL is not usable, and a refused connection that `TING_TLS_PROXY_PORT` is not set.
+
+Clients that used the LAN address have to change to the HTTPS address, or to an SSH tunnel.
 
 ### Rollback with the same schema
 
-The old release reads the present files. No data is restored, so nothing is lost.
+The old release reads the present files. No data is restored, so nothing is lost. That includes the public URL: a LAN address that the newer release saved is still there.
 
 1. [Activate](#activate) with the **old** release as `REVISION` and the **new** recovery point as `SET`.
-2. [Start and check](#start-and-check) the old release. The rollback is not finished before that.
-3. [Open the ingress](#close-and-open-the-ingress).
+2. *Before HTTP ingress only:* [restore the old settings](#return-to-a-release-from-before-http-ingress). Set the public URL now if that was not done before "Stop and save", and correct `/etc/ting-router.env`.
+3. [Start and check](#start-and-check) the old release, with the prefix of its public URL as `BASE_PATH`. The rollback is not finished before that. *Before HTTP ingress only:* check the port for the proxy too, as described there.
+4. [Open the ingress](#close-and-open-the-ingress). *Before HTTP ingress only:* with the old proxy rule, not the one that was closed.
 
 ### Rollback to another schema
 
@@ -311,6 +370,7 @@ This returns `ting.db` to the recovery point from before the upgrade. **It also 
 - API keys, providers, Combos, prices, client sessions, and passwords that were added or changed since then are gone.
 - Provider credentials are the earlier ones. If you replaced one at the provider in the meantime, enter the new one again.
 - The outgoing proxy, or its absence, is the earlier one.
+- The public URL is the earlier one too. `/etc/ting-router.env` and the proxy rule are not changed.
 
 Usage stays, because it is in `history.db`. Read [Backup and restore](../README.md#backup-and-restore) too.
 
@@ -373,10 +433,11 @@ EOF
 ```
 
 3. If `history_schema=` differs too, [set the history aside](#set-the-history-aside).
-4. Install the `deploy/` files of the old release if they differ, and run `sudo systemctl daemon-reload`.
-5. [Start and check](#start-and-check) the old release.
-6. **Before you open the ingress,** sign in through the SSH tunnel. Check the outgoing proxy, change the password, and revoke keys again if they were withdrawn for a reason. Nobody is signed in after a restore. Bootstrap tokens and the sign-ins of [accounts](accounts.md) are never in a backup.
-7. [Open the ingress](#close-and-open-the-ingress).
+4. Install the unit files of the old release if they differ, and run `sudo systemctl daemon-reload`. Do not replace `/etc/ting-router.env` with the sample; change single lines.
+5. *Before HTTP ingress only:* [restore the old settings](#return-to-a-release-from-before-http-ingress). A recovery point that the old release made itself never contains a LAN address, but its public URL can be missing or out of date. Set the HTTPS address that the proxy serves now, and correct `/etc/ting-router.env`.
+6. [Start and check](#start-and-check) the old release, with the prefix of its public URL as `BASE_PATH`. *Before HTTP ingress only:* check the port for the proxy too, as described there.
+7. **Before you open the ingress,** sign in through the SSH tunnel. Check the outgoing proxy, change the password, and revoke keys again if they were withdrawn for a reason. Nobody is signed in after a restore. Bootstrap tokens and the sign-ins of [accounts](accounts.md) are never in a backup.
+8. [Open the ingress](#close-and-open-the-ingress). *Before HTTP ingress only:* with the old proxy rule, not the one that was closed.
 
 The quarantined files belong to the newer release. Keep them until you are sure that nothing in them is needed.
 
@@ -484,6 +545,7 @@ Everything ran on one x86-64 machine with Ubuntu 24.04, on loopback, with synthe
 | The same blocks with a real `npm ci` and build, separate users, and a real mount | In a private mount namespace of an ordinary user, with stand-ins for `sudo` and `systemctl`. The upgrade came from an earlier development version with an older schema of `ting.db` |
 | nginx sample from the README | nginx 1.24.0: `/ting`, `/tools/ting`, and the domain root |
 | Caddy sample from the README | Caddy 2.6.2: `/ting` |
+| [Proxy rules for a release from before HTTP ingress](#return-to-a-release-from-before-http-ingress) | The same nginx and Caddy with commit `390df25`: `/ting`, API requests only |
 | Unit and drop-in | Syntax with `systemd-analyze verify`. The process settings (environment, start, restart, stop, `UMask=`) and the two checks of the drop-in ran in temporary units of a user's systemd |
 | `User=`, `StateDirectory=`, `ProtectSystem=`, `ProtectHome=`, `PrivateTmp=`, `ReadWritePaths=` | not under systemd, because they need root. Instead, the server ran in a mount namespace with a read-only file system, in which only the paths that the unit and the drop-in name are writable |
 | `RequiresMountsFor=` with a real `/etc/fstab`, the real `sudo`, `useradd`, and system-wide `systemctl`, closing the ingress | not run |

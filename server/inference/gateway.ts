@@ -319,9 +319,9 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
       traceId: randomUUID(), startedAt: Date.now(), protocol: dialect.protocol, stream: false, keyId: null, route: null, alias: null, session: null, modifier: null, attempts: 0, outcome: "failed", status: null, code: null, durationMs: 0,
     };
     try {
-      // First of all, so that a key is never evaluated on a plaintext connection.
+      // First of all, so that a key is never evaluated if the TLS proxy does not say that it was encrypted.
       if (!transport.trusted) {
-        throw new GatewayError(403, "insecure_transport", "API keys are accepted only over the HTTPS public URL or from this machine. A key sent over plain HTTP should be replaced.", { headers: NO_RETRY });
+        throw new GatewayError(403, "insecure_transport", "This port is for a TLS proxy only. The proxy must state that the client used HTTPS, and an HTTPS public URL must be configured.", { headers: NO_RETRY });
       }
       assertRoute(path, req, res);
       record.keyId = authenticate(keys, req).id;

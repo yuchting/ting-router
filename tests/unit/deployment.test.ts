@@ -14,12 +14,13 @@ const config = loadConfig(env);
 
 test("the environment file is valid, binds to loopback, and has an absolute data path", () => {
   assert.equal(config.host, "127.0.0.1");
-  assert.equal(config.tlsProxyPort, 9176);
+  assert.equal(config.tlsProxyPort, null, "the proxy uses the main port");
   assert.ok(isAbsolute(env.TING_DATA_DIR!));
   // systemd and Node read quotes, "export" and comments after a value differently.
   for (const line of read("deploy/ting-router.env").split("\n")) assert.match(line, /^(?:|#.*|[A-Z_]+=[^\s"'\\#$]+)$/);
   const optional = parseEnv(read("deploy/ting-router.env").replace(/^#(?=TING_)/gm, "")) as Record<string, string>;
   assert.equal(loadConfig(optional).privateUpstreams.size, 1, "the lines that are turned off are valid too");
+  assert.equal(loadConfig(optional).tlsProxyPort, 9176);
 });
 
 test("the unit starts the production entry with the environment file and the data directory", () => {
@@ -48,11 +49,10 @@ test("the drop-in for a history volume names the directory of the environment fi
   assert.ok(read("docs/deployment.md").includes(`TING_HISTORY_DIR=${history}`));
 });
 
-test("the proxy samples use the listener for TLS proxies, never the direct one", () => {
+test("the proxy samples use the main port and keep the path", () => {
   const readme = read("README.md");
   for (const language of ["nginx", "caddy"]) {
     const [, sample] = new RegExp(`^\`\`\`${language}\\n(.*?)^\`\`\``, "ms").exec(readme)!;
-    assert.match(sample!, new RegExp(`127\\.0\\.0\\.1:${config.tlsProxyPort}\\b`));
-    assert.doesNotMatch(sample!, new RegExp(`:${config.port}\\b`));
+    assert.match(sample!, new RegExp(`127\\.0\\.0\\.1:${config.port}(?:;|$)`, "m"));
   }
 });

@@ -19,15 +19,15 @@ npm start
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `TING_HOST` | `0.0.0.0` | Listen address. Use `::` for IPv6. |
+| `TING_HOST` | `127.0.0.1` | Listen address. `0.0.0.0` or `::` opens the port on every interface, [without encryption](#network-access-and-encryption). |
 | `TING_PORT` | `9175` | Listen port |
-| `TING_TLS_PROXY_PORT` | not set | Extra listener on `127.0.0.1` for a TLS reverse proxy, for example `9176` |
+| `TING_TLS_PROXY_PORT` | not set | Optional [extra listener](#the-extra-listener-for-tls-proxies) on `127.0.0.1` for a TLS reverse proxy, for example `9176` |
 | `TING_DATA_DIR` | `./data` | Directory of the SQLite databases `ting.db` and `history.db`. A relative path counts from the directory in which the command is started. |
 | `TING_HISTORY_DIR` | the data directory | Directory of `history.db`. On a file system of its own, usage and logs [cannot use up the space](docs/usage.md#disk-space) of `ting.db`. |
 | `TING_KEY_FILE` | `provider.key` in the data directory | Key that encrypts provider credentials |
 | `TING_PRIVATE_UPSTREAMS` | not set | Exact origins of providers on plain HTTP or non-public addresses, for example `http://127.0.0.1:11434` |
 
-The default listens on every interface over plain HTTP. Remote visitors on that port see only a page that explains how to connect; sign-in, setup, admin sessions, and API keys are refused there. On a VPS, `TING_HOST=127.0.0.1` closes the port to them entirely.
+By default, only the machine itself can connect. Earlier versions listened on every interface; set `TING_HOST` if other machines have to reach the port. Read [Network access and encryption](#network-access-and-encryption) first.
 
 For one user on one machine, [`sop.sh`](#one-user-one-command) does the build, the start, and later updates.
 
@@ -58,10 +58,10 @@ The other commands end with 0 or 1, and wrong usage with 2. Only one of them wor
 
 Everything is kept in `~/.local/share/ting-router`: `releases/`, `data/`, `backups/`, `log/server.log`, and `run/`. Each release has its own `node_modules` and takes about 600 MB. The releases `current` and `previous` are kept, and two older ones.
 
-Set the variables above in the environment or in a file `sop.env` beside the script. Paths must be absolute here. The file takes plain `NAME=value` lines without quotes, is never executed, and is ignored by Git. The environment wins over it. New settings apply at the next `restart`.
+`sop.sh` has the same defaults and listens on `127.0.0.1:9175`. Set the variables above in the environment or in a file `sop.env` beside the script. Paths must be absolute here. The example opens the port to a LAN. The file takes plain `NAME=value` lines without quotes, is never executed, and is ignored by Git. The environment wins over it. New settings apply at the next `restart`.
 
 ```sh
-TING_HOST=127.0.0.1
+TING_HOST=192.168.1.4
 TING_PORT=9175
 ```
 
@@ -90,25 +90,34 @@ cd releases/RELEASE
 TING_DATA_DIR=~/.local/share/ting-router/data npm run admin -- restore ~/.local/share/ting-router/backups/BACKUP/ting.db --accept-credential-rollback
 ```
 
+If that release is from before HTTP ingress (commit `390df25` or older), it cannot use an `http://` LAN address and needs its old HTTPS address, `TING_TLS_PROXY_PORT`, and proxy rule. [Restore these settings](docs/deployment.md#return-to-a-release-from-before-http-ingress) before the start, with the port and `TING_HOST=127.0.0.1` in `sop.env`.
+
 Check out the source of that release, whose commit is in the `manifest` too, and run `./sop.sh start`. If it was built with uncommitted changes, they are needed as well; `releases/RELEASE` holds a copy of the source.
 
-## Where admin access works
+## Network access and encryption
 
-Passwords, bootstrap tokens, and admin sessions are accepted on two paths only. API keys for inference follow the same rule:
+ting-router speaks plain HTTP and does not encrypt anything itself. By default it listens on `127.0.0.1` only. There are three ways to use it:
 
-| Path | Conditions |
+| Way | Settings |
 | --- | --- |
-| Local browser or SSH tunnel to `TING_PORT` | Both socket ends are loopback; the address opened is `127.0.0.1`, `localhost`, or `[::1]` with the server's port, or a configured loopback public URL; and the request carries no proxy header. |
-| TLS reverse proxy to `TING_TLS_PROXY_PORT` | The proxy runs on the same machine and network namespace and sends exactly `X-Forwarded-Proto: https`; an HTTPS public base URL is configured. |
+| On the server itself, or through an SSH tunnel | none; open `http://127.0.0.1:9175` |
+| [HTTPS reverse proxy](#https-with-a-reverse-proxy) on the same machine | keep `TING_HOST=127.0.0.1`, send the proxy to `TING_PORT`, and configure the `https://` public URL |
+| [Directly from a LAN](#plain-http-in-a-lan) over plain HTTP | set `TING_HOST` to the LAN address, or to `0.0.0.0` or `::`, and preferably configure an `http://` public URL |
 
-Admin state changes also need an `Origin` header that matches that path exactly. On `TING_PORT`, proxy headers can only remove trust. `Host`, `Forwarded`, and other `X-Forwarded-*` headers never add trust or change URLs.
+**Over plain HTTP, everyone on the network between can read and change everything: the admin password, sessions, bootstrap tokens, API keys, prompts, and answers.** Sign-in and keys are still required, but they do not protect against that. TLS is your responsibility. Use HTTPS or an SSH tunnel on every network that you do not fully trust, and never open the port to the internet.
 
-What this means for deployment:
+The server cannot see whether a proxy in front of it uses TLS. It therefore does not refuse plain HTTP, and gives no warning if a proxy forwards it.
 
-- **Send only HTTPS traffic to `TING_TLS_PROXY_PORT`,** and make the proxy overwrite `X-Forwarded-Proto`. The server cannot check the proxy's claim. Any local process can make the same claim, so local users must be trusted.
-- **Never point a proxy at `TING_PORT`.** A proxy that rewrites `Host` and adds no headers looks like a local browser to the server. The console then refuses to send credentials from an unencrypted page, but that check runs in the browser and cannot stop someone who modifies traffic.
-- A proxy on another machine or in a separate container network cannot provide admin access, because the listener is on loopback only. Run it on the same host or share the network namespace.
-- Direct access from a LAN over plain HTTP works neither for administration nor for inference.
+Admin changes, including sign-in and setup, need an `Origin` header that is exactly one of these. Browsers send it by themselves:
+
+| Public URL | Accepted browser addresses |
+| --- | --- |
+| not set | `http://` with the port of `TING_PORT` and any IP address of the server, or `localhost`. Other names have to be configured, because everybody can point a name of their own at your server. |
+| set | The origin of the public URL. For [recovery](#recovery), also `http://` with `127.0.0.1`, `localhost`, or `[::1]` and the port of `TING_PORT`. |
+
+- `Forwarded`, `X-Forwarded-*`, and similar headers never change which address is accepted, a redirect, or a cookie. Neither does the `Origin` of a request.
+- The session cookie is `Secure` if the browser is at the configured `https://` address, and not over plain HTTP.
+- API keys work at every address that reaches the port.
 
 ## First run
 
@@ -120,7 +129,7 @@ The initial password is `123456`. It never signs anyone in: it is accepted once,
    npm run admin -- bootstrap-token
    ```
 
-2. If the server is remote, open an SSH tunnel. Keep the local port equal to `TING_PORT`, because the server accepts only its exact loopback addresses.
+2. If the server is remote, open an SSH tunnel. Keep the local port equal to `TING_PORT`, because the server accepts only its own port in a loopback address.
 
    ```sh
    ssh -L 9175:127.0.0.1:9175 user@server
@@ -129,22 +138,32 @@ The initial password is `123456`. It never signs anyone in: it is accepted once,
 3. Open `http://127.0.0.1:9175/setup`. Enter the token, `123456`, and a new password of at least 12 characters.
 4. Sign in and set the public base URL.
 
-To initialize over trusted TLS instead of a tunnel, first run `npm run admin -- set-public-url https://example.com/ting`, set `TING_TLS_PROXY_PORT`, configure the proxy, then open that address. The token, the initial password, and a new password are still required.
+In a LAN without a tunnel, `http://192.168.1.4:9175/setup` does the same at the IP address of the server, over plain HTTP.
+
+**Behind an HTTPS proxy, the public URL has to be configured before the first setup works there.** Until then the server does not know that address, and it does not take it from forwarding headers. Either use `/setup` on loopback as above, or run this on the server and then open that address:
+
+```sh
+npm run admin -- set-public-url https://example.com/ting
+```
+
+The token, the initial password, and a new password are required in every case.
 
 Run CLI commands as the same user and with the same `TING_DATA_DIR` and `TING_HISTORY_DIR` as the server.
 
 ## Public base URL and reverse proxy
 
-Set the full address, such as `https://example.com` or `https://example.com/tools/ting`, on the Settings page, at `/setup`, or with the CLI. It applies immediately, without a rebuild or restart, and signs out every admin session.
+Set the full address, such as `https://example.com`, `https://example.com/tools/ting`, or `http://192.168.1.4:9175/ting`, on the Settings page, at `/setup`, or with the CLI. It applies immediately, without a rebuild or restart, and signs out every admin session.
 
-Start the server with `TING_TLS_PROXY_PORT=9176` and send the proxy there. The proxy must **forward the path unchanged**. Proxies that strip the prefix are not supported. DNS, certificates, and proxy rules remain yours to configure.
+### HTTPS with a reverse proxy
+
+Run the proxy on the same machine, keep `TING_HOST=127.0.0.1`, and send the proxy to `TING_PORT`. The proxy must **forward the path unchanged**. Proxies that strip the prefix are not supported. No forwarding header is needed. DNS, certificates, and proxy rules remain yours to configure; do not offer the same location over plain HTTP.
 
 nginx, inside the `server` block that listens with `ssl`:
 
 ```nginx
 location /ting/ {
-    proxy_pass http://127.0.0.1:9176;   # no trailing slash: keep the path
-    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_pass http://127.0.0.1:9175;   # no trailing slash: keep the path
+    proxy_set_header Host $http_host;   # recommended, see below
     proxy_http_version 1.1;
     proxy_buffering off;                # deliver streams immediately
     proxy_read_timeout 1h;
@@ -152,23 +171,40 @@ location /ting/ {
 }
 ```
 
-Caddy, inside an HTTPS site block (Caddy sets `X-Forwarded-Proto` itself):
+Caddy, inside an HTTPS site block:
 
 ```caddy
 @ting path /ting /ting/*
-reverse_proxy @ting 127.0.0.1:9176
+reverse_proxy @ting 127.0.0.1:9175
 ```
+
+By default nginx replaces `Host` with the loopback address. Everything works like that too, but the Accounts page then offers sign-ins that return to this machine, and refuses them only when you start one.
+
+If the proxy is on another machine, `TING_HOST` has to be an address that it can reach. The way between the two is then plain HTTP; protect it, for example with a VPN.
+
+#### The extra listener for TLS proxies
+
+Existing installations with `TING_TLS_PROXY_PORT` keep working, and nothing has to be changed. That listener is always on `127.0.0.1`. Unlike the main port, it refuses admin access and API keys unless an `https://` public URL is configured and the proxy sends exactly `X-Forwarded-Proto: https`. Make the proxy overwrite that header (`proxy_set_header X-Forwarded-Proto $scheme;` in nginx; Caddy does it by itself). This catches a proxy that also forwards plain HTTP. The server cannot check the claim, and any local process can make it.
+
+### Plain HTTP in a LAN
+
+1. Set `TING_HOST` to the LAN address of the server, or to `0.0.0.0` or `::` for every interface, and restart. Allow the port in the firewall for the LAN only.
+2. Set the public URL to the address that the clients use, for example `http://192.168.1.4:9175/ting` or `http://router.lan:9175`. The prefix is optional and works without a proxy.
+
+Step 2 is optional if you use the IP address. Without it, the console shows loopback addresses for clients, and names such as `router.lan` are not accepted.
+
+With an `https://` public URL, the console does not accept sign-ins at the LAN address any more. API keys go on working there.
 
 Rules:
 
-- Only HTTPS is accepted, except for `localhost`, `127.0.0.1`, and `[::1]`.
+- `https://` and `http://` are accepted. With `http://`, [nothing is encrypted](#network-access-and-encryption).
 - Path segments use letters, digits, `.`, `_`, `~`, and `-`. The names `_next`, `api`, `v1`, and `setup` are reserved. Encoded paths are rejected.
 - `/ting` redirects to `/ting/`. Other pages have no trailing slash.
 - After a change, the old prefix returns 404. There is no redirect from old to new.
 
 ### Recovery
 
-`/setup` always stays at the server root, whatever the public URL is. If the public address is wrong, open `/setup` through the SSH tunnel and sign in, or run:
+`/setup` always stays at the server root, whatever the public URL is. If the public address is wrong, open `http://127.0.0.1:9175/setup` on the server or through the SSH tunnel and sign in, or run the command below. This also works while an `https://` URL is configured. If `TING_HOST` is a single address other than loopback, there is nothing to open on loopback; use the command.
 
 ```sh
 npm run admin -- reset-public-url
@@ -176,7 +212,7 @@ npm run admin -- reset-public-url
 
 `/setup` is plain HTML served before Next.js. If the frontend build is missing or fails to load, the server still starts, logs the reason, and serves `/setup` and the admin API; console pages answer 503 until you rebuild and restart. If the server process itself cannot start, for example because of a port conflict, there is no web recovery: use the CLI, which needs neither the server nor the build. If the database itself is refused, see [Backup and restore](#backup-and-restore).
 
-With a prefix such as `/ting`, do not route `/setup` through the proxy. With a root mount it is publicly reachable over the TLS proxy and still requires the password.
+With a prefix such as `/ting`, do not route `/setup` through the proxy. With a root mount it is publicly reachable over the proxy and still requires the password.
 
 ### Sharing a domain
 
@@ -250,7 +286,7 @@ Both work while the server runs. Backups contain settings, the password hash, ke
 
 Backups from earlier releases can be restored. The database is upgraded at the first start, after which older releases refuse it; make a backup before you upgrade. [Upgrade](docs/deployment.md#upgrade) and [rollback](docs/deployment.md#rollback) have the exact steps.
 
-**Restore rolls credentials back to the time of the backup.** API keys revoked or disabled since then work again, keys created since then stop working, and an older admin password returns. The flag confirms that you accept this. If you changed the password or revoked keys because they leaked, change the password and revoke those keys again immediately after the restore. To avoid any gap, stop the server, restore, and start it with `TING_HOST=127.0.0.1` and no TLS proxy port until that is done.
+**Restore rolls credentials back to the time of the backup.** API keys revoked or disabled since then work again, keys created since then stop working, and an older admin password returns. The flag confirms that you accept this. If you changed the password or revoked keys because they leaked, change the password and revoke those keys again immediately after the restore. To avoid any gap, stop the server, restore, and start it with `TING_HOST=127.0.0.1` and [without the proxy](docs/deployment.md#close-and-open-the-ingress) until that is done.
 
 **Restore also replaces the provider and proxy settings, Combos, context modifier profiles, and prices.** Costs that are recorded already do not change. A running server uses the restored settings for its next request. Client sessions that began after the backup are treated as new ones; those in the backup keep their context modifier revision.
 
@@ -261,7 +297,7 @@ The command prints the route in use afterwards and warns when it changed. If you
 
 1. Stop the server, or at least keep clients away from it.
 2. Restore the backup, and put the matching `provider.key` in place.
-3. Start the server with `TING_HOST=127.0.0.1` and no TLS proxy port.
+3. Start the server with `TING_HOST=127.0.0.1`, and keep the reverse proxy [closed](docs/deployment.md#close-and-open-the-ingress).
 4. On the Settings page, check or enter the proxy and use "Test saved settings". The test shows whether the proxy was used.
 5. Only then let clients connect again.
 

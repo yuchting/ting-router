@@ -67,7 +67,7 @@ const STRUCTURE_DAMAGE: Record<string, [sql: string, message: RegExp]> = {
 const CONTENT_DAMAGE: Record<string, string> = {
   "unusable password hash": "UPDATE admin SET password_hash = 'plain'",
   "wrong digest size": "INSERT INTO api_keys VALUES ('id', 'n', x'00', 'abcd', 'active', 1, 1)",
-  "invalid public URL": `INSERT INTO settings VALUES ('public_base_url', '"http://example.com"', 1)`,
+  "invalid public URL": `INSERT INTO settings VALUES ('public_base_url', '"http://example.com/setup"', 1)`,
 };
 
 test("restore rejects inconsistent data and leaves the destination unchanged", async () => {

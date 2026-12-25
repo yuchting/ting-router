@@ -4,7 +4,7 @@ import { loadConfig } from "../../server/config.ts";
 
 test("defaults come from the real configuration loader", () => {
   const config = loadConfig({});
-  assert.equal(config.host, "0.0.0.0");
+  assert.equal(config.host, "127.0.0.1", "other machines reach it only if the operator says so");
   assert.equal(config.port, 9175);
   assert.equal(config.tlsProxyPort, null, "the TLS proxy listener is opt-in");
 });
@@ -14,7 +14,7 @@ test("host and port are configurable, including the IPv6 wildcard", () => {
     host: "::", port: 8080, tlsProxyPort: null, dataDir: "/srv/ting", historyDir: "/srv/ting", keyFile: "/srv/ting/provider.key", privateUpstreams: new Set(),
   });
   assert.equal(loadConfig({ TING_DATA_DIR: "/srv/ting", TING_HISTORY_DIR: "/mnt/history" }).historyDir, "/mnt/history");
-  assert.equal(loadConfig({ TING_HOST: "localhost" }).host, "localhost");
+  for (const host of ["localhost", "0.0.0.0", "192.168.1.4", "::1", "2001:db8::1"]) assert.equal(loadConfig({ TING_HOST: host }).host, host);
 });
 
 test("invalid settings fail loudly", () => {

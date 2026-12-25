@@ -124,7 +124,7 @@ test("refused requests are kept without an invented key or attempt, and only a l
   const { post } = setup;
   const minimalBody = { ...minimal(CHAT), model: "direct-a" };
   assert.equal((await post(CHAT, minimalBody, { headers: { authorization: "Bearer wrong-synthetic-key" } })).status, 401);
-  assert.equal((await post(CHAT, minimalBody, { headers: { "x-forwarded-for": "192.0.2.1" } })).status, 403);
+  assert.equal((await fetch(setup.ting.tlsOrigin + "/v1/chat/completions", { method: "POST", body: "{}" })).status, 403);
   assert.equal((await post(CHAT, minimalBody, { headers: { "content-type": "text/plain" } })).status, 415);
   assert.equal((await post(CHAT, { ...minimalBody, model: "private-unknown-name" })).status, 404);
   assert.equal((await post(CHAT, "{")).status, 400);

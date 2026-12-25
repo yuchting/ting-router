@@ -181,6 +181,18 @@ test("the production process starts with accounts of an earlier version, contact
   }
 });
 
+test("without TING_HOST the server listens on 127.0.0.1 only", async () => {
+  delete env.TING_HOST;
+  await start();
+  assert.match(output, /is listening on 127\.0\.0\.1 port/);
+  // A wildcard would answer on every loopback address.
+  await assert.rejects(fetch(`${origin.replace("127.0.0.1", "127.0.0.2")}/setup`));
+  await stop();
+  env.TING_HOST = "0.0.0.0";
+  await start();
+  assert.equal((await fetch(`${origin.replace("127.0.0.1", "127.0.0.2")}/setup`)).status, 200);
+});
+
 test("the TLS proxy listener serves admin access only with the proxy header", async () => {
   const port = await freePort();
   env.TING_TLS_PROXY_PORT = String(port);
@@ -195,7 +207,7 @@ test("the TLS proxy listener serves admin access only with the proxy header", as
   const plain = new Client(ingress, "https://example.com");
   assert.equal((await plain.login()).json.error.code, "insecure_transport");
   const page = (await plain.send("GET", "/login")).text;
-  assert.match(page, /Secure connection required/);
+  assert.match(page, /Sign-in is not available here/);
   assert.doesNotMatch(page, /<input/);
 });
 
@@ -277,7 +289,7 @@ test("a stop of npm start stops the server too, and frees its port", async () =>
 
 test("invalid commands and configuration exit with a clear error", async () => {
   await assert.rejects(cli("nonsense"), /Usage/);
-  await assert.rejects(cli("set-public-url", "http://example.com"), /HTTPS/);
+  await assert.rejects(cli("set-public-url", "http://192.168.1.4:9175/setup"), /reserved/);
   await assert.rejects(cli("restore", join(dir.path, "missing.db"), "--accept-credential-rollback"), /missing\.db|unable to open/);
   env.TING_PORT = "99999";
   await assert.rejects(cli("reset-public-url"), /TING_PORT/);

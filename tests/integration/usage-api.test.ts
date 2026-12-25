@@ -19,12 +19,12 @@ const settled = () => ting.history.status();
 const PRICE = { providerId: "p1", model: "m", rates: { input: "1" } };
 const READS = ["/api/usage", "/api/usage/requests", "/api/usage/requests/0f8fad5b-d9cb-469f-a165-70867728950e", "/api/console", "/api/history", "/api/pricing", "/api/pricing/x"];
 
-test("usage, prices, logs and settings need an admin session over a trusted connection; an inference key is no substitute", async () => {
+test("usage, prices, logs and settings need an admin session at an accepted address; an inference key is no substitute", async () => {
   const { secret } = new ApiKeys(ting.db).create("client");
   const anonymous = new Client(ting.origin);
   for (const path of READS) {
     for (const headers of [{}, { authorization: `Bearer ${secret}` }, { "x-api-key": secret }]) assert.equal((await anonymous.send("GET", path, undefined, headers)).status, 401, path);
-    assert.equal((await admin.send("GET", path, undefined, { "x-forwarded-for": "192.0.2.1" })).status, 403, path);
+    assert.equal((await new Client(ting.tlsOrigin).send("GET", path, undefined, { cookie: admin.cookie })).status, 403, path);
     assert.equal((await fetch(`${ting.origin}/setup${path}`)).status, 404, "not on the recovery surface");
   }
   for (const [method, path] of [["PUT", "/api/history"], ["POST", "/api/pricing"], ["PUT", "/api/pricing/x"]] as const) {

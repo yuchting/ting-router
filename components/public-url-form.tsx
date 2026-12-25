@@ -29,7 +29,7 @@ export function PublicUrlForm({ configured }: { configured: string | null }) {
     >
       <Field label="Public base URL" name="url" type="url" defaultValue={configured ?? ""} placeholder="https://example.com/ting" required />
       <p>
-        The reverse proxy must forward this path unchanged. Saving signs out every session. If the address is wrong, open{" "}
+        A reverse proxy must forward this path unchanged. With <code>http://</code>, everyone on the network between can read passwords and keys. Saving signs out every session. If the address is wrong, open{" "}
         <code>/setup</code> on the server itself or through an SSH tunnel.
       </p>
       <ErrorText>{error}</ErrorText>

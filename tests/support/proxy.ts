@@ -30,9 +30,10 @@ export interface ProxyFixture extends Listening {
  * A prefix-preserving reverse proxy sharing its origin with another service.
  * Anything outside the prefix is answered by that service and recorded, so a
  * test can prove the application never leaks a request out of its mount. With
- * TLS it follows the documented contract and overwrites X-Forwarded-Proto.
+ * TLS it follows the contract of TING_TLS_PROXY_PORT and overwrites
+ * X-Forwarded-Proto, unless other headers to overwrite are given.
  */
-export async function startProxy(upstream: () => string, prefix: () => string, tls?: { key: string; cert: string }): Promise<ProxyFixture> {
+export async function startProxy(upstream: () => string, prefix: () => string, tls?: { key: string; cert: string }, overwrite: Record<string, string> = tls ? { "x-forwarded-proto": "https" } : {}): Promise<ProxyFixture> {
   const strayRequests: string[] = [];
   const forward = (req: http.IncomingMessage, res: http.ServerResponse) => {
     const target = req.url ?? "/";
@@ -43,7 +44,7 @@ export async function startProxy(upstream: () => string, prefix: () => string, t
       res.writeHead(418, { "content-type": "text/plain" }).end("other service");
       return;
     }
-    const headers = tls ? { ...req.headers, "x-forwarded-proto": "https" } : req.headers;
+    const headers = { ...req.headers, ...overwrite };
     const outgoing = http.request(upstream() + target, { method: req.method ?? "GET", headers }, (incoming) => {
       res.writeHead(incoming.statusCode ?? 502, incoming.headers);
       res.flushHeaders();

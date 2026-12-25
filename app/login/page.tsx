@@ -5,22 +5,22 @@ import { pageContext } from "../page-context.ts";
 
 export default async function LoginPage() {
   const { initialized, signInAllowed } = await pageContext();
-  const title = !signInAllowed ? "Secure connection required" : initialized ? "Sign in" : "First-time setup";
+  const title = !signInAllowed ? "Sign-in is not available here" : initialized ? "Sign in" : "First-time setup";
   return (
     <main className="mx-auto max-w-lg p-8">
       <h1 className="mb-6 text-2xl font-semibold">ting-router</h1>
       <Card title={title}>
-        {!signInAllowed ? <InsecureNotice /> : initialized ? <LoginForm /> : <BootstrapForm />}
+        {!signInAllowed ? <AddressNotice /> : initialized ? <LoginForm /> : <BootstrapForm />}
       </Card>
     </main>
   );
 }
 
-function InsecureNotice() {
+function AddressNotice() {
   return (
     <p>
-      Sign-in is disabled on this connection because it may not be encrypted. Open the configured HTTPS address, or connect
-      through an SSH tunnel and use the loopback address of this server.
+      Open the configured public URL or, if there is none, the IP address of the server. You can also connect through an SSH
+      tunnel and use the loopback address of the server.
     </p>
   );
 }

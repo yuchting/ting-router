@@ -6,7 +6,6 @@ import { loadConfig } from "./config.ts";
 import { openDatabase } from "./database.ts";
 import { HISTORY_FILE } from "./history/format.ts";
 import { loadRenderer } from "./next-renderer.ts";
-import { PublicUrlSetting } from "./public-url.ts";
 import { createTingServer } from "./ting-server.ts";
 
 process.umask(0o077);
@@ -39,8 +38,6 @@ console.log(`Database: ${databasePath}`);
 if (config.historyDir !== config.dataDir) console.log(`Usage and logs: ${join(config.historyDir, HISTORY_FILE)}`);
 if (config.tlsProxyPort !== null) {
   console.log(`The TLS proxy listener is on 127.0.0.1 port ${config.tlsProxyPort}.`);
-} else if (new PublicUrlSetting(db).get()?.origin.startsWith("https:")) {
-  console.log("TING_TLS_PROXY_PORT is not set, so admin sign-in over the public URL is disabled.");
 }
 if (!new AdminAuth(db).isInitialized()) {
   console.log("No admin password is set. On this machine run: npm run admin -- bootstrap-token");

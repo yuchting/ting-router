@@ -18,7 +18,6 @@ export const RECOVERY_PATH = "/setup";
 
 export const RESERVED_SEGMENTS: ReadonlySet<string> = new Set(["_next", "api", "v1", "setup"]);
 
-const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._~-]*$/;
 const MAX_URL_LENGTH = 512;
 const MAX_PATH_LENGTH = 200;
@@ -42,9 +41,6 @@ export function parsePublicBaseUrl(input: unknown): PublicBaseUrl {
   const rawHost = (match[2] ?? "").toLowerCase().replace(match[1] === "https" ? /:443$/ : /:80$/, "");
   if (rawHost !== url.host) {
     throw new InvalidPublicUrlError("Write the host in canonical form (punycode for international names).");
-  }
-  if (url.protocol === "http:" && !LOOPBACK_HOSTNAMES.has(url.hostname)) {
-    throw new InvalidPublicUrlError("Plain HTTP is allowed only for localhost, 127.0.0.1 or [::1]. Use HTTPS.");
   }
   const mountPath = normalizeMountPath(match[3] ?? "");
   return { origin: url.origin, mountPath, href: url.origin + mountPath };

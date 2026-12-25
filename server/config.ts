@@ -18,7 +18,7 @@ export interface Config {
 const HOSTNAME = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
 
 export function loadConfig(env: Record<string, string | undefined>): Config {
-  const host = env.TING_HOST ?? "0.0.0.0";
+  const host = env.TING_HOST ?? "127.0.0.1";
   if (isIP(host) === 0 && !HOSTNAME.test(host)) {
     throw new Error("TING_HOST must be an IP address (IPv6 without brackets, for example ::) or a host name.");
   }

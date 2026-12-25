@@ -18,9 +18,9 @@ export default async function EndpointPage() {
           </div>
         </dl>
         <p className="mt-4">
-          Use an API key from this console and a public model name. Keys are accepted over the HTTPS public address and from this machine only.
+          Use an API key from this console and a public model name. Over plain HTTP, everyone on the network between can read keys and prompts.
         </p>
-        {!publicUrl.configured && <p className="mt-4">No public URL is configured, so the loopback default is shown.</p>}
+        {!publicUrl.configured && <p className="mt-4">No public URL is configured, so the loopback default is shown. For access from other machines, set the public URL in the settings.</p>}
       </Card>
     </>
   );

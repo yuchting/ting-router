@@ -89,23 +89,24 @@ test("a key revoked while the request is still being sent is refused", async () 
   assert.equal(setup.upstream.requests.length, 0);
 });
 
-test("keys are refused on every transport that may be plaintext", async () => {
+test("a client on the network uses a model over plain HTTP, but only with a valid key", async () => {
   setup = await startInference({ peerAddress: "192.0.2.10" });
-  const { ting, secret } = setup;
-  for (const headers of [{}, { "x-forwarded-proto": "https" }] as Record<string, string>[]) {
-    const error = await errorOf(await setup.post("openai-chat", minimal("openai-chat"), { headers }));
-    assert.deepEqual([error.status, error.code], [403, "insecure_transport"]);
-    assert.equal((await fetch(`${ting.origin}/v1/models`, { headers: { authorization: `Bearer ${secret}`, ...headers } })).status, 403);
+  setup.upstream.reply = json(TOOL_ANSWER["openai-chat"].body);
+  for (const headers of [{}, { "x-forwarded-proto": "http", "x-forwarded-for": "192.0.2.10" }] as Record<string, string>[]) {
+    assert.equal((await setup.post("openai-chat", minimal("openai-chat"), { headers })).status, 200);
+    const error = await errorOf(await setup.post("openai-chat", minimal("openai-chat"), { headers: { ...headers, authorization: "Bearer wrong" } }));
+    assert.deepEqual([error.status, error.code], [401, "invalid_api_key"]);
   }
+  assert.equal(setup.upstream.requests.length, 2);
 });
 
-test("local clients work directly, and proxied clients only through the TLS listener", async () => {
+test("the main listener ignores proxy headers and Host, and the TLS listener needs the proxy's statement", async () => {
   setup = await startInference();
   const { ting, secret } = setup;
   const list = (origin: string, headers: Record<string, string> = {}) => fetch(`${origin}/v1/models`, { headers: { authorization: `Bearer ${secret}`, ...headers } }).then((r) => r.status);
   assert.equal(await list(ting.origin), 200);
-  for (const name of ["x-forwarded-for", "x-forwarded-proto", "forwarded", "via"]) assert.equal(await list(ting.origin, { [name]: "https" }), 403, name);
-  assert.equal((await rawRequest(ting.origin, { path: "/v1/models", headers: { host: "lan.example", authorization: `Bearer ${secret}` } })).status, 403);
+  for (const name of ["x-forwarded-for", "x-forwarded-proto", "forwarded", "via"]) assert.equal(await list(ting.origin, { [name]: "https" }), 200, name);
+  assert.equal((await rawRequest(ting.origin, { path: "/v1/models", headers: { host: "lan.example", authorization: `Bearer ${secret}` } })).status, 200);
   assert.equal(await list(ting.tlsOrigin, { "x-forwarded-proto": "https" }), 403, "no public HTTPS URL is configured");
   ting.publicUrl.set("https://example.com");
   assert.equal(await list(ting.tlsOrigin, { "x-forwarded-proto": "https" }), 200);

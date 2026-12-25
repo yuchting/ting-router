@@ -23,14 +23,11 @@ function rawLogin(origin: string, headers: Record<string, string>) {
 }
 const errorCode = (response: { body: string }) => JSON.parse(response.body).error?.code;
 
-test("a remote plaintext peer gets a landing page but no credential or session use", async () => {
-  ting = await startTing({ renderer, peerAddress: REMOTE_PEER });
+test("the TLS ingress without the proxy's statement gives a landing page but no credential or session use", async () => {
+  ting = await startTing({ renderer });
+  ting.publicUrl.set(PUBLIC_ORIGIN);
   const { token } = await ting.auth.login(PASSWORD);
-  const local = { host: new URL(ting.origin).host, origin: ting.origin };
-  assert.equal(errorCode(await rawLogin(ting.origin, local)), "insecure_transport", "local Host and Origin text prove nothing");
-  assert.equal(errorCode(await rawLogin(ting.origin, { ...local, ...HTTPS })), "insecure_transport");
-
-  const client = new Client(ting.origin);
+  const client = new Client(ting.tlsOrigin, PUBLIC_ORIGIN);
   client.cookie = `ting_session=${token}`;
   for (const path of ["/api/session", "/api/keys", "/api/public-url", "/setup/api/session", "/setup/api/public-url"]) {
     const response = await client.send("GET", path);
@@ -47,19 +44,6 @@ test("a remote plaintext peer gets a landing page but no credential or session u
   assert.doesNotMatch(setup.text, /<form|<input|<script/);
   assert.match(setup.text, /SSH tunnel/);
   assert.equal((await client.send("GET", "/_next/static/a.js")).text, "asset");
-});
-
-test("a loopback peer alone does not prove a local browser", async () => {
-  ting = await startTing({ renderer });
-  const { host } = new URL(ting.origin);
-  const local = { host, origin: ting.origin };
-  assert.equal((await rawLogin(ting.origin, local)).status, 200);
-  for (const name of ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "forwarded", "x-real-ip", "via"]) {
-    assert.equal(errorCode(await rawLogin(ting.origin, { ...local, [name]: "https" })), "insecure_transport", name);
-  }
-  for (const foreign of ["example.com", "192.0.2.10:9175", "127.0.0.1:1", `127.0.0.1.example.com:${ting.port}`]) {
-    assert.equal(errorCode(await rawLogin(ting.origin, { ...local, host: foreign })), "insecure_transport", foreign);
-  }
 });
 
 test("a local Origin must match the address that was opened", async () => {

@@ -17,11 +17,11 @@ import { routeProviders } from "./provider-api.ts";
 import type { Providers } from "./providers.ts";
 import type { PublicUrlSetting } from "./public-url.ts";
 import { AttemptLimiter } from "./rate-limit.ts";
-import { readJsonObject, requireString, requireOrigin } from "./request-guards.ts";
+import { originRejected, readJsonObject, requireString, requireOrigin } from "./request-guards.ts";
 import type { SecretStore } from "./secret-store.ts";
 import type { SessionBindings } from "./session-bindings.ts";
 import { clearedCookies, presentedSessions, sessionCookie } from "./session-cookie.ts";
-import type { Transport } from "./transport.ts";
+import { allowsAdmin, type Transport } from "./transport.ts";
 import { routeUsage } from "./usage-api.ts";
 import type { PublicUrlState } from "../shared/api-types.ts";
 
@@ -77,20 +77,22 @@ export function createAdminApi(services: Services) {
 }
 
 function auditable({ auth }: Services, { req }: RequestContext, transport: Transport, error: AppError): boolean {
-  return transport.trusted && error.code !== "too_many_attempts" && auth.findSession(presentedSessions(req)) !== null;
+  return allowsAdmin(transport) && error.code !== "too_many_attempts" && auth.findSession(presentedSessions(req)) !== null;
 }
 
 async function route(services: Services, limiter: AttemptLimiter, context: RequestContext, transport: Transport): Promise<void> {
   if (!transport.trusted) {
-    throw new AppError(403, "insecure_transport", "Admin access needs the HTTPS public URL or an SSH tunnel to this server.");
+    throw new AppError(403, "insecure_transport", "This port is for a TLS proxy only. The proxy must state that the client used HTTPS, and an HTTPS public URL must be configured.");
   }
-  const { origin } = transport;
+  const [opened] = transport.origins;
+  if (opened === undefined) throw originRejected();
   const { req, res, path, basePath, surface } = context;
   const { auth, keys, publicUrl } = services;
   if (surface === "recovery" && !RECOVERY_PATHS.has(path)) throw notFound();
 
   const method = req.method ?? "";
-  if (method !== "GET") requireOrigin(req, origin);
+  // Browsers send no Origin with a GET request, which changes nothing.
+  const origin = method === "GET" ? opened : requireOrigin(req, transport.origins);
   const presented = presentedSessions(req);
   const client = req.socket.remoteAddress ?? "unknown";
   const limitAttempts = () => {

@@ -9,18 +9,35 @@ import { loadConfig } from "../../server/config.ts";
 
 const root = new URL("../../", import.meta.url);
 const read = (name: string) => readFileSync(new URL(name, root), "utf8");
-const env = parseEnv(read("deploy/ting-router.env")) as Record<string, string>;
+const LOCAL = "deploy/.env_example";
+const SYSTEMD = "deploy/ting-router.systemd.env";
+const env = parseEnv(read(SYSTEMD)) as Record<string, string>;
 const config = loadConfig(env);
 
-test("the environment file is valid, binds to loopback, and has an absolute data path", () => {
-  assert.equal(config.host, "127.0.0.1");
-  assert.equal(config.tlsProxyPort, null, "the proxy uses the main port");
-  assert.ok(isAbsolute(env.TING_DATA_DIR!));
-  // systemd and Node read quotes, "export" and comments after a value differently.
-  for (const line of read("deploy/ting-router.env").split("\n")) assert.match(line, /^(?:|#.*|[A-Z_]+=[^\s"'\\#$]+)$/);
-  const optional = parseEnv(read("deploy/ting-router.env").replace(/^#(?=TING_)/gm, "")) as Record<string, string>;
-  assert.equal(loadConfig(optional).privateUpstreams.size, 1, "the lines that are turned off are valid too");
-  assert.equal(loadConfig(optional).tlsProxyPort, 9176);
+for (const name of [LOCAL, SYSTEMD]) {
+  test(`${name} is valid and binds to loopback`, () => {
+    const { host, tlsProxyPort } = loadConfig(parseEnv(read(name)) as Record<string, string>);
+    assert.equal(host, "127.0.0.1");
+    assert.equal(tlsProxyPort, null, "the proxy uses the main port");
+    // systemd and Node read quotes, "export" and comments after a value differently.
+    for (const line of read(name).split("\n")) assert.match(line, /^(?:|#.*|[A-Z_]+=[^\s"'\\#$]+)$/);
+    const optional = loadConfig(parseEnv(read(name).replace(/^#(?=TING_)/gm, "")) as Record<string, string>);
+    assert.equal(optional.privateUpstreams.size, 1, "the lines that are turned off are valid too");
+    assert.equal(optional.tlsProxyPort, 9176);
+  });
+}
+
+test("only the systemd sample has an absolute data path, and only that one is installed as /etc/ting-router.env", () => {
+  assert.equal(env.TING_DATA_DIR, "/var/lib/ting-router");
+  assert.equal(parseEnv(read(LOCAL)).TING_DATA_DIR, "./data");
+  assert.doesNotMatch(read(LOCAL), /\/etc\/|history-volume/);
+  const installed = [...read("docs/deployment.md").matchAll(/^sudo install .* (\S+) \/etc\/ting-router\.env$/gm)].map(([, name]) => name);
+  assert.deepEqual(installed, [SYSTEMD]);
+});
+
+test("the README starts a first deployment with a copy of the local sample", () => {
+  assert.match(read("README.md"), /^```sh\ncp deploy\/\.env_example \.env\n\.\/sop\.sh start\n```$/m);
+  assert.equal(existsSync(new URL("deploy/ting-router.env", root)), false, "the earlier name is gone");
 });
 
 test("the unit starts the production entry with the environment file and the data directory", () => {
@@ -28,7 +45,7 @@ test("the unit starts the production entry with the environment file and the dat
   const value = (name: string) => new RegExp(`^${name}=(.*)$`, "m").exec(unit)?.[1];
   const [, script] = /^\S+\/node (\S+)$/.exec(value("ExecStart")!)!;
   assert.ok(existsSync(fileURLToPath(new URL(script!, root))));
-  assert.ok(JSON.parse(read("package.json")).scripts.start.endsWith(`node ${script}`));
+  assert.ok(JSON.parse(read("package.json")).scripts.start.endsWith(`node --env-file-if-exists=.env ${script}`), "only npm start reads .env");
   assert.equal(value("Environment"), "NODE_ENV=production");
   assert.equal(value("EnvironmentFile"), "/etc/ting-router.env");
   assert.equal(`/var/lib/${value("StateDirectory")}`, env.TING_DATA_DIR);
@@ -36,7 +53,7 @@ test("the unit starts the production entry with the environment file and the dat
 });
 
 test("the drop-in for a history volume names the directory of the environment file everywhere, and the main unit does not", () => {
-  const history = /^#TING_HISTORY_DIR=(.*)$/m.exec(read("deploy/ting-router.env"))![1]!;
+  const history = /^#TING_HISTORY_DIR=(.*)$/m.exec(read(SYSTEMD))![1]!;
   const settings = read("deploy/history-volume.conf").split("\n").filter((line) => line !== "" && !line.startsWith("#"));
   assert.deepEqual(settings, [
     "[Unit]", `RequiresMountsFor=${history}`, `AssertPathIsMountPoint=${dirname(history)}`,

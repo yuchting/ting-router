@@ -18,7 +18,7 @@ One Linux machine with systemd, a TLS reverse proxy on the same machine, and one
 - **Each block ends with a line that begins with `OK:`. If it does not appear, the block stopped at a failed step. Stop there too.** Do not go on with the next block. The blocks print each command after a `+`, so the last one shows where it stopped.
 - Run the blocks as one administrator with `sudo`, always the same one, in `sh` or `bash`. That user owns `/opt/ting-router`. Do not use `ting-router` or root.
 - Replace the values in capital letters, such as `FULL_COMMIT_SHA`. The blocks refuse them as they are.
-- The blocks read the data paths from `/etc/ting-router.env`. Keep that file to plain `NAME=value` lines.
+- The blocks read the data paths from `/etc/ting-router.env`. Keep that file to plain `NAME=value` lines, and its paths absolute: a relative one would point into the release directory. Its sample is `deploy/ting-router.systemd.env`. `deploy/.env_example` is only for running from a checkout; do not install it here.
 
 ## Install
 
@@ -63,7 +63,7 @@ The file `FULL_COMMIT_SHA.prepared` says that the directory is complete. Without
 ### First installation
 
 1. Create the directory with `sudo install -d -o "$USER" /opt/ting-router`, and [prepare a release](#prepare-a-release).
-2. Create the service user, and install the [environment file](../deploy/ting-router.env) and the [unit](../deploy/ting-router.service). The block refuses if there is an installation already; then [upgrade](#upgrade) it.
+2. Create the service user, and install the [environment file](../deploy/ting-router.systemd.env) and the [unit](../deploy/ting-router.service). The block refuses if there is an installation already; then [upgrade](#upgrade) it.
 
 ```sh
 # Install the service.
@@ -75,7 +75,7 @@ test "$(git rev-parse HEAD)" = "$REVISION"
 cmp .next/BUILD_ID "../$REVISION.prepared"
 test ! -e /opt/ting-router/current
 id ting-router || sudo useradd --system --home-dir /var/lib/ting-router --shell /usr/sbin/nologin ting-router
-sudo install -m 0644 deploy/ting-router.env /etc/ting-router.env
+sudo install -m 0644 deploy/ting-router.systemd.env /etc/ting-router.env
 sudo install -m 0644 deploy/ting-router.service /etc/systemd/system/ting-router.service
 sudo systemctl daemon-reload
 ln -sT "/opt/ting-router/$REVISION" /opt/ting-router/current
@@ -287,7 +287,7 @@ Now install changed `deploy/` files, if there are any, and run `sudo systemctl d
 
 ## Rollback
 
-**First find out whether the old release is from before HTTP ingress.** Those are commit `390df25` and everything older. In their `deploy/ting-router.env`, the line `TING_TLS_PROXY_PORT=9176` is active; in newer releases it is turned off with a `#`.
+**First find out whether the old release is from before HTTP ingress.** Those are commit `390df25` and everything older. In their `deploy/ting-router.env`, the line `TING_TLS_PROXY_PORT=9176` is active; in the systemd sample of newer releases it is turned off with a `#`.
 
 - **Both releases are newer:** the public URL, `/etc/ting-router.env`, and the proxy rule fit both. Leave them as they are, also an `http://` LAN address, and skip what is marked "before HTTP ingress" below. Only a rollback to another schema brings back the public URL of its recovery point; compare that one with the proxy.
 - **The old one is from before HTTP ingress:** it needs its old settings back, with the same schema and with another one. Read [Return to a release from before HTTP ingress](#return-to-a-release-from-before-http-ingress) before you begin.

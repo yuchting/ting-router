@@ -266,12 +266,14 @@ test("an upgrade request cannot bypass the boundary", async () => {
   assert.match(response, /^HTTP\/1\.1 404 /);
 });
 
-test("a stop of npm start stops the server too, and frees its port", async () => {
-  const npm = spawn("npm", ["start"], { cwd: root, env, stdio: "ignore", detached: true });
+/** Runs npm start until the work is done, then stops it. The copy has no .env of the operator, which npm start would read. */
+async function withNpmStart(app: string, work: () => Promise<void>, cwd = app): Promise<void> {
+  const npm = spawn("npm", ["start"], { cwd, env, stdio: "ignore", detached: true });
   const isServing = () => fetch(`${origin}/setup`).then((response) => response.ok, () => false);
   try {
     for (let i = 0; i < 200 && !(await isServing()); i++) await delay(50);
     assert.equal(await isServing(), true);
+    await work();
     const exit = once(npm, "exit");
     npm.kill("SIGTERM");
     await exit;
@@ -285,6 +287,40 @@ test("a stop of npm start stops the server too, and frees its port", async () =>
       // Everything has ended.
     }
   }
+}
+
+test("a stop of npm start stops the server too, and frees its port, without a .env file", async () => {
+  const app = installWithoutBuild();
+  symlinkSync(join(root, ".next"), join(app, ".next"));
+  await withNpmStart(app, async () => assert.equal(existsSync(join(dir.path, "ting.db")), true));
+});
+
+test("npm start and npm run admin read .env of the checkout, exported variables win, and the plain entries ignore the file", async () => {
+  const app = installWithoutBuild();
+  const port = env.TING_PORT!;
+  const admin = async (...args: string[]) => (await run("npm", ["run", "--silent", "admin", "--", ...args], { cwd: app, env })).stdout.trim();
+  const setUp = async () => (await new Client(origin).send("POST", "/api/bootstrap", { token: await admin("bootstrap-token"), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status;
+  const sample = readFileSync(join(root, "deploy/.env_example"), "utf8");
+  writeFileSync(join(app, ".env"), sample.replace("TING_PORT=9175", `TING_PORT=${port}`));
+  env = { PATH: env.PATH, NODE_ENV: "production" };
+  // From a subdirectory, npm still runs in the checkout.
+  await withNpmStart(app, async () => assert.equal(await setUp(), 200, "both use the same data"), join(app, "server"));
+  assert.equal(existsSync(join(app, "data/ting.db")), true);
+  assert.equal(existsSync(join(app, "server/data")), false);
+
+  writeFileSync(join(app, ".env"), "TING_PORT=99999\nTING_DATA_DIR=./unused\n");
+  await assert.rejects(admin("reset-public-url"), /TING_PORT/);
+  env = { ...env, TING_PORT: port, TING_DATA_DIR: join(dir.path, "exported") };
+  await withNpmStart(app, async () => assert.equal(await setUp(), 200));
+  assert.deepEqual([existsSync(join(dir.path, "exported/ting.db")), existsSync(join(app, "unused"))], [true, false]);
+
+  // As systemd and sop.sh start them.
+  env = { PATH: env.PATH, NODE_ENV: "production", TING_DATA_DIR: join(dir.path, "plain") };
+  await run(process.execPath, ["server/cli.ts", "reset-public-url"], { cwd: app, env });
+  assert.equal(existsSync(join(dir.path, "plain/ting.db")), true);
+  env.TING_PORT = port;
+  await start(app);
+  assert.equal(existsSync(join(app, "unused")), false);
 });
 
 test("invalid commands and configuration exit with a clear error", async () => {

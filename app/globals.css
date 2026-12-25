@@ -1,4 +1,7 @@
 @import "tailwindcss";
+/* The releases of sop.sh are in a directory that Git ignores. There, Tailwind does not apply .gitignore. */
+@source not "../node_modules";
+@source not "../.next";
 
 @layer base {
   :focus-visible {

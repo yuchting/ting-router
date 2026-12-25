@@ -17,12 +17,14 @@ npm run build
 npm start
 ```
 
+`npm start` and `npm run admin` take the variables below from the environment and from the optional file [`.env`](#settings-in-env) at the top of the checkout. The environment wins. Without the file, Node.js says that it was not found and goes on.
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `TING_HOST` | `127.0.0.1` | Listen address. `0.0.0.0` or `::` opens the port on every interface, [without encryption](#network-access-and-encryption). |
 | `TING_PORT` | `9175` | Listen port |
 | `TING_TLS_PROXY_PORT` | not set | Optional [extra listener](#the-extra-listener-for-tls-proxies) on `127.0.0.1` for a TLS reverse proxy, for example `9176` |
-| `TING_DATA_DIR` | `./data` | Directory of the SQLite databases `ting.db` and `history.db`. A relative path counts from the directory in which the command is started. |
+| `TING_DATA_DIR` | `./data` | Directory of the SQLite databases `ting.db` and `history.db`. A relative path counts from the top of the checkout. |
 | `TING_HISTORY_DIR` | the data directory | Directory of `history.db`. On a file system of its own, usage and logs [cannot use up the space](docs/usage.md#disk-space) of `ting.db`. |
 | `TING_KEY_FILE` | `provider.key` in the data directory | Key that encrypts provider credentials |
 | `TING_PRIVATE_UPSTREAMS` | not set | Exact origins of providers on plain HTTP or non-public addresses, for example `http://127.0.0.1:11434` |
@@ -37,8 +39,16 @@ For one user on one machine, [`sop.sh`](#one-user-one-command) does the build, t
 
 `sop.sh` runs this checkout as your own user, without root and without systemd. It needs Linux, Bash 4.4, Git, and `flock` and `setsid` from util-linux.
 
+For the first deployment, create the settings file at the top of the checkout, then start. **If there is a `.env` already, skip the `cp` and edit that file.**
+
 ```sh
+cp deploy/.env_example .env
 ./sop.sh start
+```
+
+`start` builds first if needed. To build separately, run `./sop.sh build`, then `./sop.sh start`. Later:
+
+```sh
 ./sop.sh status
 ./sop.sh restart
 ./sop.sh stop
@@ -56,18 +66,44 @@ The other commands end with 0 or 1, and wrong usage with 2. Only one of them wor
 
 **Any change of a tracked file, or of an untracked one that Git does not ignore, makes a new release,** committed or not. After `git pull` or an edit, run `./sop.sh restart`.
 
-Everything is kept in `~/.local/share/ting-router`: `releases/`, `data/`, `backups/`, `log/server.log`, and `run/`. Each release has its own `node_modules` and takes about 600 MB. The releases `current` and `previous` are kept, and two older ones.
+Everything is kept in `./data` of the checkout, which Git ignores: the databases and the key, `releases/` with the links `current` and `previous`, `backups/`, `log/server.log`, `log/build.log`, and `run/` with the PID file and the lock. **Deleting the checkout or running `git clean -x` deletes all of it, also the backups.** Keep copies of important backups elsewhere. Nothing in `data/` is ever part of a release, even if it was added to Git. Each release has its own `node_modules` and takes about 600 MB. The releases `current` and `previous` are kept, and two older ones.
 
-`sop.sh` has the same defaults and listens on `127.0.0.1:9175`. Set the variables above in the environment or in a file `sop.env` beside the script. Paths must be absolute here. The example opens the port to a LAN. The file takes plain `NAME=value` lines without quotes, is never executed, and is ignored by Git. The environment wins over it. New settings apply at the next `restart`.
+`./sop.sh status` shows the data directory in use, or while stopped, the one for the next start.
+
+### Coming from ~/.local/share/ting-router
+
+Earlier versions kept their releases, backups, logs, and PID file in `~/.local/share/ting-router`. `sop.sh` does not look there, and never moves, copies, or deletes anything there. **A server that was started from there goes on running, but `status` says `stopped`, and `stop` and `restart` do not reach it.** Stop it yourself before the first start with the new layout:
+
+```sh
+TING_SOP_HOME="$HOME/.local/share/ting-router" ./sop.sh status
+TING_SOP_HOME="$HOME/.local/share/ting-router" ./sop.sh stop
+./sop.sh start
+```
+
+**The data directory is a separate setting.** While the old server runs, the first line shows its directory as `Data:`. If it is stopped already, look yourself: the earliest versions used `~/.local/share/ting-router/data`. If the directory is not `./data` of the checkout, set `TING_DATA_DIR` in `.env` to its absolute path before the start; otherwise a new, empty database is opened in `./data`. If `TING_HISTORY_DIR` or `TING_KEY_FILE` was set, keep it too.
+
+The first start with an existing database says that no earlier release could write the backup, and writes it with the new release. The old backups and logs stay where they are.
+
+### Settings in .env
+
+`.env` at the top of the checkout is the only settings file of `sop.sh`, and it is optional. [`deploy/.env_example`](deploy/.env_example) is the sample. The following lines open the port to a LAN:
 
 ```sh
 TING_HOST=192.168.1.4
 TING_PORT=9175
+TING_DATA_DIR=./data
 ```
+
+- The file takes plain `NAME=value` lines, without quotes or `#` in a value. `sop.sh` allows only the variables [above](#install-and-start) and below. For a default, leave out the whole line, not only the value.
+- It is never executed, Git ignores it, and it is not copied into releases.
+- Exported variables win over it.
+- A relative `TING_DATA_DIR` counts from the checkout, wherever `sop.sh` is started. Other paths must be absolute.
+- New settings apply at the next `restart`.
+- `sop.env`, the file of earlier versions, is not read. Copy what you need into `.env` yourself.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `TING_SOP_HOME` | `~/.local/share/ting-router` | Directory of everything above, outside the checkout |
+| `TING_SOP_HOME` | `data` in the checkout | Absolute path of the directory of releases, backups, logs, and PID file. Either in `data`, by its real path, or outside the checkout and not around it. It does not change `TING_DATA_DIR`. |
 | `TING_SOP_START_TIMEOUT` | `60` | Seconds until a new server must be healthy |
 | `TING_SOP_STOP_TIMEOUT` | `30` | Seconds until SIGKILL. A regular stop can take more than 10. |
 | `TING_SOP_KEEP_RELEASES` | `2` | Older releases to keep besides `current` and `previous` |
@@ -81,18 +117,23 @@ Limits:
 - A backup is made only before another release opens an existing database. What is written between the backup and the stop is not in it, and neither are usage and logs. It holds the key together with what the key encrypts, so keep it private.
 - **An older release cannot open a database that a newer one has upgraded.** Then the automatic return fails too, and nothing runs. Either correct the source and start again, or go back to the backup.
 
-To go back, first read what is lost under [Rollback to another schema](docs/deployment.md#rollback-to-another-schema). Stop the server, then restore with the release that the `manifest` of the backup names:
+To go back, first read what is lost under [Rollback to another schema](docs/deployment.md#rollback-to-another-schema). The `manifest` of the backup names the release and, as `data=`, the data directory. Compare that with `Data:` in `./sop.sh status`. Stop the server, then restore with that release and that directory. Begin at the top of the checkout:
 
 ```sh
-cd ~/.local/share/ting-router
-mkdir upgraded && mv data/ting.db* upgraded/
-cd releases/RELEASE
-TING_DATA_DIR=~/.local/share/ting-router/data npm run admin -- restore ~/.local/share/ting-router/backups/BACKUP/ting.db --accept-credential-rollback
+DATA=/PATH/OF/THE/DATA
+STATE="$PWD/data"
+mkdir "$STATE/upgraded" && mv "$DATA"/ting.db* "$STATE/upgraded/"
+cd "$STATE/releases/RELEASE"
+TING_DATA_DIR="$DATA" npm run admin -- restore "$STATE/backups/BACKUP/ting.db" --accept-credential-rollback
 ```
 
-If that release is from before HTTP ingress (commit `390df25` or older), it cannot use an `http://` LAN address and needs its old HTTPS address, `TING_TLS_PROXY_PORT`, and proxy rule. [Restore these settings](docs/deployment.md#return-to-a-release-from-before-http-ingress) before the start, with the port and `TING_HOST=127.0.0.1` in `sop.env`.
+If you use `TING_KEY_FILE`, set it for the last command too. If you use `TING_SOP_HOME`, that directory is `STATE`.
 
-Check out the source of that release, whose commit is in the `manifest` too, and run `./sop.sh start`. If it was built with uncommitted changes, they are needed as well; `releases/RELEASE` holds a copy of the source.
+**Before you check out an older source, stop the server with the current `sop.sh`, and export your settings,** with the data directory as an absolute path: `export TING_DATA_DIR=/PATH/OF/THE/DATA`. Older versions do not read `.env`. They use `~/.local/share/ting-router`, so they do not see a server, releases, or backups in `./data`, and without the variable they open the database there, which can be empty.
+
+If that release is from before HTTP ingress (commit `390df25` or older), it cannot use an `http://` LAN address and needs its old HTTPS address, `TING_TLS_PROXY_PORT`, and proxy rule. [Restore these settings](docs/deployment.md#return-to-a-release-from-before-http-ingress) before the start, and export `TING_TLS_PROXY_PORT`, `TING_PORT`, and `TING_HOST=127.0.0.1` too.
+
+Check out the source of that release, whose commit is in the `manifest` too, and run `./sop.sh start`. If it was built with uncommitted changes, they are needed as well; `data/releases/RELEASE` holds a copy of the source.
 
 ## Network access and encryption
 
@@ -148,7 +189,12 @@ npm run admin -- set-public-url https://example.com/ting
 
 The token, the initial password, and a new password are required in every case.
 
-Run CLI commands as the same user and with the same `TING_DATA_DIR` and `TING_HISTORY_DIR` as the server.
+Run CLI commands as the same user and with the same `TING_DATA_DIR`, `TING_HISTORY_DIR`, and `TING_KEY_FILE` as the server. In the checkout, `npm run admin` reads the same `.env` as `npm start`. The releases of `sop.sh` contain no `.env`, so take the paths from `Data:` and `History:` in `./sop.sh status`, and run the commands from the release in use, here from the top of the checkout:
+
+```sh
+cd data/current
+TING_DATA_DIR=/PATH/OF/THE/DATA TING_HISTORY_DIR=/PATH/OF/THE/HISTORY npm run admin -- bootstrap-token
+```
 
 ## Public base URL and reverse proxy
 
@@ -273,7 +319,7 @@ At most 1,000 active or disabled keys can exist; revoked keys do not count. When
 
 ## Backup and restore
 
-Do not copy the database file while the server runs; recent changes live in a separate WAL file. Use:
+Do not copy the database file while the server runs; recent changes live in a separate WAL file. Use the commands below with [the paths of the server](#first-run); otherwise they act on `./data` of the checkout or release:
 
 ```sh
 npm run admin -- backup /path/to/ting-backup.db
@@ -327,7 +373,7 @@ The server also checks its own database at startup and refuses one with a foreig
 
 The browser tests use `TING_TEST_CHROME` if set, then the revision pinned by `playwright-core`, then `/usr/bin/google-chrome`. To install the pinned one without root access, run `npx playwright-core install chromium`. With `CI` set, the system Chrome is never used. `npm run test:tools` checks the browser and `openssl`.
 
-`deploy/` holds the systemd unit, its drop-in for a history volume, and the environment file of the [deployment guide](docs/deployment.md).
+`deploy/` holds the systemd unit, its drop-in for a history volume, and the environment file `ting-router.systemd.env` of the [deployment guide](docs/deployment.md). `.env_example` there is the sample of `.env` for running from a checkout.
 
 `server/` is the Node server that owns the mount path, authentication, and API. `app/` and `components/` are the Next.js console. `shared/mount.ts` is the only place that parses public URLs and prefixes. `server/egress.ts` is the only place that opens outgoing connections. `server/accounts/` holds the sign-in, renewal, and quotas of accounts; the release has no adapter for any vendor, and `vendors.ts` says why. `server/credential-guard.ts` keeps provider credentials out of errors and answers. `server/inference/` holds one file per protocol: same-protocol traffic is passed through, `core.ts` defines the small subset used to translate between protocols, and `combo.ts` decides whether another model is tried. `server/modifier-rules.ts` defines what a context modifier rule is. `server/inference/usage.ts` reads token counts from provider answers and `server/cost.ts` prices them. `server/history/` stores usage and logs in threads of its own; `redact.ts` there decides what a detail log may contain.
 

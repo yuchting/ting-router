@@ -33,6 +33,7 @@ yarn-error.log*
 # local env files
 .env*.local
 .env
+# settings of sop.sh in earlier versions
 /sop.env
 
 # vercel

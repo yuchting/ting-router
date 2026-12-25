@@ -10,8 +10,8 @@
   },
   "scripts": {
     "build": "next build",
-    "start": "NODE_ENV=production exec node server/main.ts",
-    "admin": "node server/cli.ts",
+    "start": "NODE_ENV=production exec node --env-file-if-exists=.env server/main.ts",
+    "admin": "node --env-file-if-exists=.env server/cli.ts",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "next typegen && tsc --noEmit",
     "test": "node --test \"tests/unit/*.test.ts\" \"tests/integration/*.test.ts\"",

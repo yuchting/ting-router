@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { resolve } from "node:path";
 import { test } from "node:test";
 import { loadConfig } from "../../server/config.ts";
 
@@ -15,6 +16,13 @@ test("host and port are configurable, including the IPv6 wildcard", () => {
   });
   assert.equal(loadConfig({ TING_DATA_DIR: "/srv/ting", TING_HISTORY_DIR: "/mnt/history" }).historyDir, "/mnt/history");
   for (const host of ["localhost", "0.0.0.0", "192.168.1.4", "::1", "2001:db8::1"]) assert.equal(loadConfig({ TING_HOST: host }).host, host);
+});
+
+test("without a setting, and with a relative one, the data directory counts from the working directory", () => {
+  for (const env of [{}, { TING_DATA_DIR: "./data" }]) {
+    const { dataDir, historyDir, keyFile } = loadConfig(env);
+    assert.deepEqual([dataDir, historyDir, keyFile], [resolve("data"), resolve("data"), resolve("data/provider.key")]);
+  }
 });
 
 test("invalid settings fail loudly", () => {

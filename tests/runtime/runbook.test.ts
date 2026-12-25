@@ -109,7 +109,7 @@ before(async () => {
   upstream.reply = json(TOOL_ANSWER["openai-chat"].body);
 
   // Three releases. The last one has newer schemas, and it is the state of the default branch.
-  for (const name of readdirSync(root)) if (![".git", ".next", "node_modules", "data", "DEV_TODO.md"].includes(name)) cpSync(join(root, name), at("origin", name), { recursive: true });
+  for (const name of readdirSync(root)) if (![".git", ".next", "node_modules", "data", "DEV_TODO.md", ".env", "sop.env"].includes(name)) cpSync(join(root, name), at("origin", name), { recursive: true });
   git("init", "--quiet", "--initial-branch=main");
   const commit = (message: string) => {
     git("add", "--all");
@@ -189,7 +189,8 @@ test("the deployment guide works as written", async (t) => {
     succeed("Install the service", { REVISION: revisions.first });
     assert.equal(active(), revisions.first);
     refuse("Install the service", { REVISION: revisions.first }, /^\+ test ! -e/);
-    const settings = readFileSync(join(root, "deploy/ting-router.env"), "utf8").replace("9175", String(port)).replace("9176", String(await freePort())).replace("/var/lib/ting-router", DATA);
+    const settings = readFileSync(ENV_FILE, "utf8").replace("9175", String(port)).replace("9176", String(await freePort())).replace("/var/lib/ting-router", DATA);
+    assert.match(settings, new RegExp(`^TING_DATA_DIR=${DATA}$`, "m"), "the block installs the sample with the absolute path");
     writeFileSync(ENV_FILE, `${settings}TING_PRIVATE_UPSTREAMS=${upstream.origin}\n`);
     assert.match(check(revisions.first, ""), new RegExp(`written and read: ${DATA}/history.db`));
     cli("set-public-url", "https://example.com/ting");

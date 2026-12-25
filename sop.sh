@@ -14,7 +14,7 @@ USAGE='Usage: ./sop.sh status | start | stop | restart | build
   restart  Build first, back up the database, then switch; returns to the earlier release if the new one fails
   build    Only build the current source; the running server is not touched'
 
-# What the server reads, and what only this script reads. No other name is allowed in sop.env.
+# What the server reads, and what only this script reads. No other name is allowed in .env.
 SERVER_NAMES=(TING_HOST TING_PORT TING_TLS_PROXY_PORT TING_DATA_DIR TING_HISTORY_DIR TING_KEY_FILE TING_PRIVATE_UPSTREAMS)
 SOP_NAMES=(TING_SOP_HOME TING_SOP_START_TIMEOUT TING_SOP_STOP_TIMEOUT TING_SOP_KEEP_RELEASES TING_SOP_KEEP_BACKUPS TING_SOP_LOG_MAX_BYTES)
 
@@ -25,20 +25,21 @@ die() { warn "$*"; exit 1; }
 
 # --- Settings ---------------------------------------------------------------
 
-# Reads sop.env as data. It is never executed, and messages never repeat a value.
+# Reads .env as data. It is never executed, and messages never repeat a value.
+# npm start reads the same file with Node, where # begins a comment, so a value must not contain one.
 read_config() {
-  local file=$ROOT/sop.env line name number=0
-  local plain='^[^"'\''`$\\[:cntrl:]]*$'
+  local file=$ROOT/.env line name number=0
+  local plain='^[^"'\''`$\\#[:cntrl:]]*$'
   local -A values=()
   if [[ -e $file ]]; then
     while IFS= read -r line || [[ -n $line ]]; do
       number=$((number + 1))
       [[ $line =~ ^[[:space:]]*(#.*)?$ ]] && continue
-      [[ $line =~ ^([A-Z_]+)=(.*)$ ]] || die "sop.env line $number is not a plain NAME=value line."
+      [[ $line =~ ^([A-Z_]+)=(.*)$ ]] || die ".env line $number is not a plain NAME=value line."
       name=${BASH_REMATCH[1]}
-      [[ " ${SERVER_NAMES[*]} ${SOP_NAMES[*]} " == *" $name "* ]] || die "sop.env line $number: $name is not an allowed name."
+      [[ " ${SERVER_NAMES[*]} ${SOP_NAMES[*]} " == *" $name "* ]] || die ".env line $number: $name is not an allowed name."
       line=${line#*=}
-      [[ $line =~ $plain && $line != [[:space:]]* && $line != *[[:space:]] ]] || die "sop.env line $number: the value of $name must be plain, without quotes, \$, \`, \\, or spaces around it."
+      [[ $line =~ $plain && $line != [[:space:]]* && $line != *[[:space:]] ]] || die ".env line $number: the value of $name must be plain, without quotes, \$, \`, \\, #, or spaces around it."
       values[$name]=$line
     done < "$file"
   fi
@@ -56,10 +57,35 @@ absolute() { # <name> <path>
 
 is_inside() { [[ $1/ == "$2"/* ]]; }
 
+# The names that this script creates in its home.
+STATE_NAMES=(releases backups current previous run log)
+
+# Sets SOP_HOME. Old releases and backups in it are deleted, so it must be clear where it is:
+# in the checkout only in data/, by its real path, and never around the checkout.
+set_home() {
+  local home=${TING_SOP_HOME:-$ROOT/data} name path
+  [[ ! -e $ROOT/.sop-release ]] || die "$ROOT is a release, not a checkout. Run the sop.sh of the checkout."
+  SOP_HOME=$(absolute TING_SOP_HOME "$home")
+  home=$(realpath -ms -- "$home")
+  is_inside "$ROOT" "${SOP_HOME%/}" && die "TING_SOP_HOME must not be the checkout $ROOT or a directory around it."
+  if is_inside "$SOP_HOME" "$ROOT" || is_inside "$home" "$ROOT"; then
+    [[ $home == "$SOP_HOME" ]] || die "TING_SOP_HOME must not lead into or out of the checkout through a symbolic link. This includes $ROOT/data."
+    is_inside "$SOP_HOME" "$ROOT/data" || die "TING_SOP_HOME must be $ROOT/data, or outside the checkout."
+    for name in "${STATE_NAMES[@]}"; do
+      is_inside "$SOP_HOME" "$ROOT/data/$name" && die "TING_SOP_HOME must not be in $ROOT/data/$name, which belongs to the default home."
+    done
+  fi
+  for name in releases backups run log; do
+    path=$(realpath -m -- "$SOP_HOME/$name")
+    [[ $path == "$SOP_HOME/$name" ]] || ! { is_inside "$SOP_HOME" "$ROOT" || is_inside "$path" "$ROOT" || is_inside "$ROOT" "$path"; } \
+      || die "$SOP_HOME/$name must not be a symbolic link into or out of the checkout."
+  done
+}
+
 load_settings() {
   read_config
   local name
-  SOP_HOME=$(absolute TING_SOP_HOME "${TING_SOP_HOME:-${HOME:?}/.local/share/ting-router}")
+  set_home
   START_TIMEOUT=${TING_SOP_START_TIMEOUT:-60}
   STOP_TIMEOUT=${TING_SOP_STOP_TIMEOUT:-30}
   KEEP_RELEASES=${TING_SOP_KEEP_RELEASES:-2}
@@ -76,15 +102,25 @@ load_settings() {
   LOG=$SOP_HOME/log/server.log
   BUILD_LOG=$SOP_HOME/log/build.log
 
-  local data history key
-  data=$(absolute TING_DATA_DIR "${TING_DATA_DIR:-$SOP_HOME/data}")
+  local data history key home entry
+  local -a pruned=()
+  # A relative path counts from the checkout, not from the caller or a release.
+  data=${TING_DATA_DIR:-data}
+  [[ $data == /* ]] || data=$ROOT/$data
+  data=$(realpath -m -- "$data")
   history=$(absolute TING_HISTORY_DIR "${TING_HISTORY_DIR:-$data}")
   key=$(absolute TING_KEY_FILE "${TING_KEY_FILE:-$data/provider.key}")
-  is_inside "$SOP_HOME" "$ROOT" && die "TING_SOP_HOME must be outside the checkout $ROOT."
-  # State that may be inside the checkout is not source.
-  NOT_SOURCE=(.next node_modules data sop.env)
+  # State and settings inside the checkout are not source, and never anything in data/, also if it is in Git.
+  # Earlier versions had their settings in sop.env.
+  NOT_SOURCE=(.next node_modules data .env sop.env)
+  # Also those of the default home while another one is in use.
+  for home in "$SOP_HOME" "$ROOT/data"; do
+    for entry in releases backups current previous; do pruned+=("$home/$entry" "$(realpath -m -- "$home/$entry")"); done
+  done
   for name in "$data" "$history" "$key"; do
-    is_inside "$name" "$RELEASES" && die "Data must be outside $RELEASES, where old releases are deleted."
+    for entry in "${pruned[@]}"; do
+      is_inside "$name" "$entry" && die "Data must be outside $entry, where old releases and backups are deleted."
+    done
     [[ $name != "$ROOT" ]] || die "The checkout itself cannot be a data directory."
     if is_inside "$name" "$ROOT"; then NOT_SOURCE+=("${name#"$ROOT"/}"); fi
   done
@@ -137,13 +173,14 @@ lock() {
 
 # --- Source and releases ----------------------------------------------------
 
-# Sets SOURCE, FINGERPRINT and ID. Source is every tracked file and every untracked one that is not ignored.
+# Sets SOURCE, EXCLUDED, FINGERPRINT and ID. Source is every tracked file and every untracked one that is not ignored.
 read_source() {
   [[ $(git -C "$ROOT" rev-parse --show-toplevel 2> /dev/null) -ef $ROOT ]] || die "$ROOT is not the top of a Git checkout."
-  local -a listed=() excluded=()
+  local -a listed=()
   local path
-  for path in "${NOT_SOURCE[@]}"; do excluded+=(":(exclude,literal)$path"); done
-  mapfile -d '' -t listed < <(git -C "$ROOT" ls-files -z --cached --others --exclude-standard -- . "${excluded[@]}" | LC_ALL=C sort -zu)
+  EXCLUDED=()
+  for path in "${NOT_SOURCE[@]}"; do EXCLUDED+=(":(exclude,literal)$path"); done
+  mapfile -d '' -t listed < <(git -C "$ROOT" ls-files -z --cached --others --exclude-standard -- . "${EXCLUDED[@]}" | LC_ALL=C sort -zu)
   wait "$!" || die "Git could not list the source files."
   SOURCE=()
   # Deleted files are still listed. Directories are other repositories.
@@ -190,7 +227,7 @@ build_release() {
     if ! is_built "$id"; then rm -rf -- "${RELEASES:?}/$id"; fi
   done
   commit=$(git -C "$ROOT" rev-parse --verify --quiet HEAD) || commit=none
-  if [[ -n $(git --no-optional-locks -C "$ROOT" status --porcelain) ]]; then dirty=yes; fi
+  if [[ -n $(git --no-optional-locks -C "$ROOT" status --porcelain -- . "${EXCLUDED[@]}") ]]; then dirty=yes; fi
 
   say "Building release $ID. This can take some minutes; output: $BUILD_LOG"
   mkdir "$dir"

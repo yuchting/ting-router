@@ -10,6 +10,11 @@ export interface ApiKey {
   updatedAt: number;
 }
 
+export interface SessionState {
+  initialized: boolean;
+  authenticated: boolean;
+}
+
 export interface PublicUrlState {
   /** Null until the owner configures one. */
   configured: string | null;

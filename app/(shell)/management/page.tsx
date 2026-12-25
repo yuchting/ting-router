@@ -1,6 +1,6 @@
-import { Card, PageTitle } from "../../components/ui.tsx";
-import { relativeHref } from "../../shared/pages.ts";
-import { pageContext } from "../page-context.ts";
+import { Card, PageTitle } from "../../../components/ui.tsx";
+import { relativeHref } from "../../../shared/pages.ts";
+import { pageContext } from "../../page-context.ts";
 
 export default async function OverviewPage() {
   const { publicUrl } = await pageContext();

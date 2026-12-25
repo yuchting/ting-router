@@ -4,7 +4,7 @@ import { OAuthClient } from "./accounts/oauth-client.ts";
 import { AdminAuth } from "./admin-auth.ts";
 import { backupDatabase, restoreDatabase } from "./backup.ts";
 import { loadConfig } from "./config.ts";
-import { openDatabase, transaction } from "./database.ts";
+import { assertUsable, openDatabase, openExistingDatabase, transaction } from "./database.ts";
 import { Egress } from "./egress.ts";
 import { HISTORY_FILE } from "./history/format.ts";
 import { backupUsage, restoreUsage } from "./history/transfer.ts";
@@ -15,7 +15,10 @@ import { SessionBindings } from "./session-bindings.ts";
 
 const USAGE = `Usage: npm run admin -- <command>
 
-  bootstrap-token        Print a one-time token for the first password change
+  reset-admin-password --confirm
+                         Remove the admin password and sign out all sessions; safe while the
+                         server runs. Then the console offers the first setup again, to
+                         everybody who can open it. Nothing else is changed.
   set-public-url <url>   Set the public base URL and sign out all sessions
   reset-public-url       Return to the loopback root and sign out all sessions
   backup <file>          Write a consistent copy; safe while the server runs
@@ -34,6 +37,7 @@ const USAGE = `Usage: npm run admin -- <command>
                          Delete pinned client sessions that were not used for that many
                          days. If one continues, it gets the current context modifier.`;
 
+const CONFIRM = "--confirm";
 const ACCEPT_ROLLBACK = "--accept-credential-rollback";
 const ACCEPT_LOSS = "--accept-secret-loss";
 const ACCEPT_SESSIONS = "--accept-session-loss";
@@ -44,21 +48,26 @@ async function main([command, argument, ...rest]: string[]): Promise<void> {
   const acceptCredentialRollback = command === "restore" && rest[0] === ACCEPT_ROLLBACK;
   if (acceptCredentialRollback) rest.shift();
   if (command === "forget-sessions" && rest.shift() !== ACCEPT_SESSIONS) throw new Error(USAGE);
-  const needsArgument = command === "forget-sessions" || command === "set-public-url" || command === "backup" || command === "restore" || command === "backup-usage" || command === "restore-usage" || command === "discard-provider-secrets";
+  const needsArgument = command === "reset-admin-password" || command === "forget-sessions" || command === "set-public-url" || command === "backup" || command === "restore" || command === "backup-usage" || command === "restore-usage" || command === "discard-provider-secrets";
   if (rest.length > 0 || needsArgument !== (argument !== undefined)) throw new Error(USAGE);
   const config = loadConfig(process.env);
   const databasePath = join(config.dataDir, "ting.db");
   const historyPath = join(config.historyDir, HISTORY_FILE);
 
   switch (command) {
-    case "bootstrap-token":
-      return withDatabase(databasePath, (db) => {
-        console.error("Valid for 30 minutes and one use. Enter it on the setup page; do not share or log it.");
-        console.log(new AdminAuth(db).issueBootstrapToken());
-      });
+    case "reset-admin-password":
+      if (argument !== CONFIRM) throw new Error(USAGE);
+      // Never creates or upgrades a file: with a wrong path, the password in use would stay without a word.
+      try {
+        withDatabase(openExistingDatabase(databasePath), (db) => new AdminAuth(db).reset(() => assertUsable(db)));
+      } catch (error) {
+        throw new Error(`${error instanceof Error ? error.message : "The reset failed."} Nothing was changed in ${databasePath}.`, { cause: error });
+      }
+      console.log(`The admin password was removed from ${databasePath}, and all sessions were signed out.`);
+      return console.log("Open the console now and set a new password. Until then, everybody who can open it can do that.");
     case "set-public-url":
     case "reset-public-url":
-      return withDatabase(databasePath, (db) => {
+      return withDatabase(openDatabase(databasePath), (db) => {
         const { value } = new PublicUrlSetting(db).set(argument ?? null);
         console.log(value ? `Public base URL: ${value.href}` : "Public base URL reset to the loopback root.");
       });
@@ -68,7 +77,7 @@ async function main([command, argument, ...rest]: string[]): Promise<void> {
     case "restore": {
       const { previous, proxy } = await restoreDatabase(resolve(argument!), databasePath, { acceptCredentialRollback });
       console.log(`Restored.${previous ? ` Previous data: ${previous}` : ""}`);
-      withDatabase(databasePath, (db) => {
+      withDatabase(openDatabase(databasePath), (db) => {
         const state = new SecretStore(db, config.keyFile).state();
         if (state !== "ready" && state !== "unused") {
           console.error(`Provider credentials in this backup cannot be decrypted: the key file ${config.keyFile} is ${state}. Put the key file that belongs to the backup there.`);
@@ -89,7 +98,7 @@ async function main([command, argument, ...rest]: string[]): Promise<void> {
     }
     case "discard-provider-secrets":
       if (argument !== ACCEPT_LOSS) throw new Error(USAGE);
-      return withDatabase(databasePath, (db) => {
+      return withDatabase(openDatabase(databasePath), (db) => {
         const secrets = new SecretStore(db, config.keyFile);
         const egress = new Egress(db, secrets, config.privateUpstreams);
         const providers = new Providers(db, secrets, config.privateUpstreams);
@@ -106,7 +115,7 @@ async function main([command, argument, ...rest]: string[]): Promise<void> {
       });
     case "forget-sessions":
       if (!/^\d{1,5}$/.test(argument!) || Number(argument) < 1) throw new Error(USAGE);
-      return withDatabase(databasePath, (db) => {
+      return withDatabase(openDatabase(databasePath), (db) => {
         console.log(`${new SessionBindings(db).forget(Number(argument))} sessions deleted.`);
       });
     default:
@@ -114,8 +123,7 @@ async function main([command, argument, ...rest]: string[]): Promise<void> {
   }
 }
 
-function withDatabase(path: string, use: (db: ReturnType<typeof openDatabase>) => void): void {
-  const db = openDatabase(path);
+function withDatabase(db: ReturnType<typeof openDatabase>, use: (db: ReturnType<typeof openDatabase>) => void): void {
   try {
     use(db);
   } finally {

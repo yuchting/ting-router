@@ -56,7 +56,7 @@ async function openConsole(mount: string, heading = "ChatGPT"): Promise<{ contex
   await page.goto(`${base}/login`);
   await page.getByLabel("Password").fill(PASSWORD);
   await page.getByRole("button", { name: "Sign in" }).click();
-  await page.waitForURL(`${base}/`);
+  await page.waitForURL(`${base}/management`);
   await page.goto(`${base}/accounts`);
   await page.getByRole("heading", { name: heading, exact: true }).waitFor();
   return { context, page, problems };
@@ -313,7 +313,7 @@ test("in the browser: a registered application, a pasted address, a device code,
   await page.goto(`${base}/login`);
   await page.getByLabel("Password").fill(PASSWORD);
   await page.getByRole("button", { name: "Sign in" }).click();
-  await page.waitForURL(`${base}/`);
+  await page.waitForURL(`${base}/management`);
   await page.goto(`${base}/accounts`);
   await card.getByText("The public address changed.").waitFor();
   assert.equal(await card.getByTestId("callback").textContent(), `${base}/oauth-callback`);

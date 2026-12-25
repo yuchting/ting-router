@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { ServerResponse } from "node:http";
+import { RESET_COMMAND } from "../shared/pages.ts";
 
 /**
  * The /setup page is plain HTML without Next or any asset request. It keeps
@@ -47,20 +48,20 @@ ${content}
 `;
 
 const controls = (nonce: string) => `<form id="bootstrap" hidden>
-<p>Create a one-time token on the server with <code>npm run admin -- bootstrap-token</code>, then replace the initial password.</p>
-<label for="token">Bootstrap token</label><input id="token" type="password" autocomplete="off" required>
-<label for="initial">Initial password</label><input id="initial" type="password" autocomplete="off" required>
+<p>First login password: 123456</p>
+<label for="initial">First login password</label><input id="initial" type="password" autocomplete="off" required>
 <label for="replacement">New password (at least 12 characters)</label><input id="replacement" type="password" autocomplete="new-password" minlength="12" required>
 <button>Set admin password</button>
 </form>
 <form id="login" hidden>
 <label for="password">Admin password</label><input id="password" type="password" autocomplete="current-password" required>
 <button>Sign in</button>
+<details><summary>Help</summary><p>To reset a lost password, run this on the server, at the top of the checkout:</p><p><code>${RESET_COMMAND}</code></p></details>
 </form>
 <form id="url-form" hidden>
 <p>Current public URL: <code id="current"></code></p>
 <label for="url">Public base URL</label><input id="url" type="url" placeholder="https://example.com/ting" required aria-describedby="hint">
-<p id="hint">A reverse proxy must forward this path unchanged. With <code>http://</code>, everyone on the network between can read passwords and keys. Saving signs out every admin session.</p>
+<p id="hint">A reverse proxy must forward this path unchanged, or remove it and name it in <code>X-Forwarded-Prefix</code>. With <code>http://</code>, everyone on the network between can read passwords and keys. Saving signs out every admin session.</p>
 <button>Save public URL</button><button type="button" class="plain" id="reset">Reset to loopback root</button><button type="button" class="plain" id="logout">Sign out</button>
 </form>
 <p id="message" role="status"></p>
@@ -86,7 +87,7 @@ async function refresh() {
   if (state.authenticated) {
     const url = await call("GET", "public-url");
     $("current").textContent = url.configured ?? url.effective + " (default)";
-    $("url").value = url.configured ?? "";
+    $("url").value = url.configured ?? location.origin;
   }
 }
 async function run(action) {
@@ -98,7 +99,7 @@ const onSubmit = (id, action) => $(id).addEventListener("submit", (event) => {
   run(action);
 });
 onSubmit("bootstrap", async () => {
-  await call("POST", "bootstrap", { token: $("token").value, initialPassword: $("initial").value, newPassword: $("replacement").value });
+  await call("POST", "bootstrap", { initialPassword: $("initial").value, newPassword: $("replacement").value });
   $("bootstrap").reset();
   await refresh();
   say("Password set. Sign in with the new password.");

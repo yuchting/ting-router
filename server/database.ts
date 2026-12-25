@@ -1,6 +1,7 @@
-import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { assertAccountContent, assertPriceContent, assertRoutingContent } from "./content.ts";
 
 /** ASCII "TING"; lets restore recognize our files. */
@@ -256,6 +257,37 @@ export function openDatabase(path: string): DatabaseSync {
   return openAs(MAIN, path);
 }
 
+/**
+ * Opens the main database for one change by an operator, and leaves everything
+ * else about it alone: it is not created, upgraded, converted, or given another
+ * mode. Call assertUsable() again in the transaction that writes, because the
+ * file can change in between.
+ */
+export function openExistingDatabase(path: string): DatabaseSync {
+  // DatabaseSync has no option for this, but SQLite takes it from the URL. It opens or fails in one step.
+  const location = pathToFileURL(path);
+  location.searchParams.set("mode", "rw");
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(location, { enableForeignKeyConstraints: true, timeout: 5_000 });
+  } catch (error) {
+    throw new Error(existsSync(path) ? `The database at ${path} cannot be opened.` : `There is no database at ${path}.`, { cause: error });
+  }
+  try {
+    assertUsable(db);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+/** Checks that it is the main database, with exactly the schema of this release. Changes nothing. */
+export function assertUsable(db: DatabaseSync): void {
+  if (isNew(db)) throw new Error(`The file is not a ${MAIN.name}.`);
+  assertCurrent(MAIN, db);
+}
+
 export function openAs(format: DatabaseFormat, path: string): DatabaseSync {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   createPrivateFile(path);
@@ -367,7 +399,7 @@ function schemaOf(db: DatabaseSync): string {
 }
 
 export function pragma(db: DatabaseSync, name: "user_version" | "application_id"): number {
-  return Number(db.prepare(`PRAGMA ${name}`).get()?.[name]);
+  return Number(db.prepare(`PRAGMA main.${name}`).get()?.[name]);
 }
 
 /** Runs synchronous work under a write lock taken up front, so reads inside cannot go stale. */

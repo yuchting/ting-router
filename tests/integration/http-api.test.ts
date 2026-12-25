@@ -14,13 +14,12 @@ test("before bootstrap nothing but bootstrap is possible", async () => {
   assert.equal((await client.send("GET", "/api/keys")).status, 401);
   assert.equal((await client.send("GET", "/")).headers.get("location"), "/login");
   const input = { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
-  assert.equal((await client.send("POST", "/api/bootstrap", input)).status, 400);
-  assert.equal((await client.send("POST", "/api/bootstrap", { ...input, token: "guess" })).status, 403);
-  const token = ting.auth.issueBootstrapToken();
-  const done = await client.send("POST", "/api/bootstrap", { ...input, token });
+  assert.equal((await client.send("POST", "/api/bootstrap", { newPassword: PASSWORD })).status, 400);
+  assert.equal((await client.send("POST", "/api/bootstrap", { ...input, initialPassword: "guess" })).status, 403);
+  const done = await client.send("POST", "/api/bootstrap", input);
   assert.equal(done.status, 200);
   assert.equal(done.setCookies.length, 0, "bootstrap must not sign anyone in");
-  assert.equal((await client.send("POST", "/api/bootstrap", { ...input, token })).status, 409);
+  assert.equal((await client.send("POST", "/api/bootstrap", input)).status, 409);
   assert.equal((await client.login()).status, 200);
   assert.equal((await client.send("GET", "/api/keys")).status, 200);
 });
@@ -31,7 +30,7 @@ test("pages redirect to login under the mount and back once signed in", async ()
   assert.equal((await root.send("GET", "/keys")).headers.get("location"), "/login");
   await root.login();
   assert.equal((await root.send("GET", "/keys")).text, "page /keys");
-  assert.equal((await root.send("GET", "/login")).headers.get("location"), "/");
+  assert.equal((await root.send("GET", "/login")).headers.get("location"), "/management");
   assert.equal((await root.send("PUT", "/api/public-url", { url: `${ting.origin}/ting` })).status, 200);
 
   const mounted = new Client(`${ting.origin}/ting`);
@@ -39,7 +38,7 @@ test("pages redirect to login under the mount and back once signed in", async ()
   const login = await mounted.login();
   assert.match(login.setCookies[0]!, /; Path=\/ting(;|$)/);
   assert.equal((await mounted.send("GET", "/keys")).text, "page /keys");
-  assert.equal((await mounted.send("GET", "/login")).headers.get("location"), "/ting/");
+  assert.equal((await mounted.send("GET", "/login")).headers.get("location"), "/ting/management");
   assert.equal((await mounted.send("GET", "/unknown")).status, 404);
   assert.equal((await mounted.send("POST", "/keys", {})).status, 405);
 });
@@ -181,11 +180,10 @@ test("credentials never reach process output", async (t) => {
   const lines: string[] = [];
   for (const method of ["log", "warn", "error", "info"] as const) t.mock.method(console, method, (...args: unknown[]) => void lines.push(args.join(" ")));
   ting = await startTing({ bootstrapped: false });
-  const token = ting.auth.issueBootstrapToken();
   const client = new Client(ting.origin);
-  await client.send("POST", "/api/bootstrap", { token, initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD });
+  await client.send("POST", "/api/bootstrap", { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD });
   await client.login();
   const { secret } = (await client.send("POST", "/api/keys", { name: "x" })).json;
   const output = lines.join("\n");
-  for (const value of [token, PASSWORD, secret, client.cookie.split("=")[1]!]) assert.equal(output.includes(value), false);
+  for (const value of [PASSWORD, secret, client.cookie.split("=")[1]!]) assert.equal(output.includes(value), false);
 });

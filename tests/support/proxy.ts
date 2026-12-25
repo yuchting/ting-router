@@ -32,8 +32,12 @@ export interface ProxyFixture extends Listening {
  * test can prove the application never leaks a request out of its mount. With
  * TLS it follows the contract of TING_TLS_PROXY_PORT and overwrites
  * X-Forwarded-Proto, unless other headers to overwrite are given.
+ *
+ * With `strip` it removes the prefix and names it in X-Forwarded-Prefix instead,
+ * with the original target in X-Ting-Original-Uri, as in the README.
+ * It does not repair redirects, so a test sees what the server itself answers.
  */
-export async function startProxy(upstream: () => string, prefix: () => string, tls?: { key: string; cert: string }, overwrite: Record<string, string> = tls ? { "x-forwarded-proto": "https" } : {}): Promise<ProxyFixture> {
+export async function startProxy(upstream: () => string, prefix: () => string, tls?: { key: string; cert: string }, overwrite: Record<string, string> = tls ? { "x-forwarded-proto": "https" } : {}, strip = false): Promise<ProxyFixture> {
   const strayRequests: string[] = [];
   const forward = (req: http.IncomingMessage, res: http.ServerResponse) => {
     const target = req.url ?? "/";
@@ -44,8 +48,13 @@ export async function startProxy(upstream: () => string, prefix: () => string, t
       res.writeHead(418, { "content-type": "text/plain" }).end("other service");
       return;
     }
-    const headers = { ...req.headers, ...overwrite };
-    const outgoing = http.request(upstream() + target, { method: req.method ?? "GET", headers }, (incoming) => {
+    if (strip && path === mount) {
+      res.writeHead(308, { location: `${mount}/${target.slice(mount.length)}` }).end();
+      return;
+    }
+    const forwarded = strip ? { "x-forwarded-host": req.headers.host, "x-forwarded-proto": tls ? "https" : "http", "x-forwarded-prefix": mount, "x-ting-original-uri": target } : {};
+    const headers = { ...req.headers, ...forwarded, ...overwrite };
+    const outgoing = http.request(upstream() + (strip ? target.slice(mount.length) : target), { method: req.method ?? "GET", headers }, (incoming) => {
       res.writeHead(incoming.statusCode ?? 502, incoming.headers);
       res.flushHeaders();
       incoming.pipe(res);

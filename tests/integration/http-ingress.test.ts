@@ -1,12 +1,11 @@
 // The main listener takes plain HTTP: directly, from a LAN, and from a TLS reverse proxy on the same machine.
 import assert from "node:assert/strict";
-import http from "node:http";
-import https from "node:https";
 import { afterEach, test } from "node:test";
 import { INITIAL_PASSWORD } from "../../server/admin-auth.ts";
 import { ApiKeys } from "../../server/api-keys.ts";
 import type { Renderer } from "../../server/ting-server.ts";
 import { createCertificate } from "../support/egress-fixtures.ts";
+import { Browser, code } from "../support/http-browser.ts";
 import { startProxy, type ProxyFixture } from "../support/proxy.ts";
 import { PASSWORD, startTing, type StartOptions, type TestInstance } from "../support/ting.ts";
 
@@ -27,48 +26,6 @@ const renderer: Renderer = {
 };
 const start = async (options: StartOptions = {}) => (ting = await startTing({ renderer, peerAddress: LAN_PEER, ...options }));
 
-interface Answer { status: number; location: string | undefined; cookies: string[]; text: string; json: any }
-
-/** Like a browser at `opened`, whose connection ends at `target`. Unlike fetch(), it sends any Host. */
-class Browser {
-  cookie = "";
-  readonly target: string;
-  readonly opened: URL;
-  readonly ca: string | undefined;
-
-  constructor(target: string, opened: string, ca?: string) {
-    this.target = target;
-    this.opened = new URL(opened);
-    this.ca = ca;
-  }
-
-  send(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Answer> {
-    const url = new URL(this.target);
-    const mount = this.opened.pathname.replace(/\/$/, "");
-    return new Promise((resolve, reject) => {
-      const options = {
-        method, path: mount + path, ...(this.ca ? { ca: this.ca } : {}),
-        headers: {
-          host: this.opened.host, ...(method === "GET" ? {} : { origin: this.opened.origin }), ...(body === undefined ? {} : { "content-type": "application/json" }),
-          ...(this.cookie ? { cookie: this.cookie } : {}), ...headers,
-        },
-      };
-      const req = (url.protocol === "https:" ? https : http).request(url, options, (res) => {
-        let text = "";
-        res.setEncoding("utf8").on("data", (chunk) => (text += chunk)).on("end", () => {
-          const cookies = res.headers["set-cookie"] ?? [];
-          const live = cookies.find((cookie) => !cookie.includes("Max-Age=0"));
-          if (live) this.cookie = live.split(";")[0]!;
-          resolve({ status: res.statusCode!, location: res.headers.location, cookies, text, json: text.startsWith("{") ? JSON.parse(text) : null });
-        });
-      });
-      req.on("error", reject).end(body === undefined ? undefined : JSON.stringify(body));
-    });
-  }
-
-  login = (headers?: Record<string, string>, password = PASSWORD) => this.send("POST", "/api/login", { password }, headers);
-}
-const code = ({ status, json }: Answer) => (status === 200 ? "ok" : json.error.code);
 
 test("without a public URL, a LAN browser sets up and signs in over plain HTTP at the server's IP address", async () => {
   await start({ bootstrapped: false });
@@ -80,10 +37,9 @@ test("without a public URL, a LAN browser sets up and signs in over plain HTTP a
     if (!ting.auth.isInitialized()) {
       assert.equal(code(await browser.login({}, INITIAL_PASSWORD)), "bootstrap_required");
       const input = { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
-      assert.equal(code(await setup.send("POST", "/api/bootstrap", { ...input, token: "guess" })), "bootstrap_rejected");
-      const token = ting.auth.issueBootstrapToken();
-      assert.equal((await setup.send("POST", "/api/bootstrap", { ...input, token, newPassword: INITIAL_PASSWORD })).status, 422, "the initial password must be replaced");
-      assert.equal(code(await setup.send("POST", "/api/bootstrap", { ...input, token })), "ok");
+      assert.equal(code(await setup.send("POST", "/api/bootstrap", { ...input, initialPassword: "guess" })), "bootstrap_rejected");
+      assert.equal((await setup.send("POST", "/api/bootstrap", { ...input, newPassword: INITIAL_PASSWORD })).status, 422, "the initial password must be replaced");
+      assert.equal(code(await setup.send("POST", "/api/bootstrap", input)), "ok");
     }
     assert.equal((await browser.send("GET", "/api/keys")).status, 401);
     assert.equal((await browser.send("GET", "/keys")).location, "/login");
@@ -193,14 +149,17 @@ for (const [name, forwarded] of [["keeps Host", {}], ["replaces Host, as nginx d
   });
 }
 
-test("before the public URL is configured, a proxied address cannot set anything up; /setup on loopback can", async () => {
-  await start({ bootstrapped: false, peerAddress: "127.0.0.1" });
-  const input = { token: ting.auth.issueBootstrapToken(), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
-  for (const host of ["example.com", new URL(ting.origin).host]) {
-    const proxied = new Browser(ting.origin, "https://example.com/setup");
-    assert.equal(code(await proxied.send("POST", "/api/bootstrap", input, { ...FORGED, "x-forwarded-host": "example.com", host })), "origin_rejected");
-  }
-  assert.equal(code(await new Browser(ting.origin, `${ting.origin}/setup`).send("POST", "/api/bootstrap", input)), "ok");
+test("without a public URL, a name can be used for the first setup only; the setup saves the address", async () => {
+  await start({ bootstrapped: false });
+  const input = { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
+  const named = new Browser(ting.origin, `http://router.lan:${ting.port}`);
+  assert.equal((await named.send("GET", "/login")).text, "page /login sign-in=true");
+  assert.equal(code(await named.send("POST", "/api/bootstrap", input)), "ok");
+  assert.equal((await named.send("GET", "/login")).text, "page /login sign-in=false", "the address was not saved, so the name counts for nothing now");
+  assert.equal(code(await named.login()), "origin_rejected");
+  ting.auth.reset();
+  assert.equal(code(await named.send("POST", "/api/bootstrap", { ...input, publicUrl: named.opened.origin })), "ok");
+  assert.equal(code(await named.login()), "ok");
 });
 
 test("with an HTTPS URL, plain HTTP is used only for recovery on loopback, with a cookie that works there", async () => {

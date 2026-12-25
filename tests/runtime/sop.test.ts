@@ -5,11 +5,14 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { INITIAL_PASSWORD } from "../../server/admin-auth.ts";
+import { AdminAuth, INITIAL_PASSWORD } from "../../server/admin-auth.ts";
+import { openDatabase } from "../../server/database.ts";
+import { PublicUrlSetting } from "../../server/public-url.ts";
 import { tempDir } from "../support/temp.ts";
 import { Client, freePort, PASSWORD } from "../support/ting.ts";
 
@@ -37,7 +40,7 @@ let printed = "";
 type Result = { status: number | null; text: string };
 
 function sop(command: string, extra: Partial<NodeJS.ProcessEnv> = {}, cwd = base): Result {
-  const { status, stdout, stderr } = spawnSync(join(REPO, "sop.sh"), [command], { cwd, env: { ...env, ...extra }, encoding: "utf8", timeout: 600_000 });
+  const { status, stdout, stderr } = spawnSync(join(REPO, "sop.sh"), command.split(" "), { cwd, env: { ...env, ...extra }, encoding: "utf8", timeout: 600_000 });
   printed += stdout + stderr;
   return { status, text: stdout + stderr };
 }
@@ -118,7 +121,7 @@ after(async () => {
 
 test("wrong usage, wrong settings, and lines that .env does not allow are refused without repeating a value", () => {
   assert.equal(statSync(join(root, "sop.sh")).mode & 0o111, 0o111);
-  for (const command of ["", "deploy", "start\nstop"]) expect(command, 2, /Usage: /);
+  for (const command of ["", "deploy", "start\nstop", "start --confirm", "reset-admin-password", "reset-admin-password --yes", "reset-admin-password --confirm x"]) expect(command, 2, /Usage: /);
   const file = join(REPO, ".env");
   for (const [line, says] of [
     ["PATH=/hidden-value", / \.env line 2: PATH is not an allowed name/],
@@ -397,11 +400,11 @@ test("sop.sh works as the README says", async (t) => {
     assert.equal(statSync(HOME).mode & 0o777, 0o700);
     assert.equal(statSync(LOG).mode & 0o777, 0o600);
 
-    // The printed command creates the token; the script itself does not.
-    const command = /^ +(\(cd .* bootstrap-token\))$/m.exec(text)![1]!;
-    const token = execFileSync("bash", ["-c", command], { env, encoding: "utf8", stdio: "pipe" }).trim().split("\n").at(-1)!;
+    // Nothing has to be done on the server first, and the password is only on the page.
+    assert.match(text, /Next steps:[^]*Open http:\/\/127\.0\.0\.1:\d+\/ /);
+    assert.doesNotMatch(text + readFileSync(LOG, "utf8"), /token|123456/);
     const client = new Client(`http://127.0.0.1:${port}`);
-    assert.equal((await client.send("POST", "/api/bootstrap", { token, initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
+    assert.equal((await client.send("POST", "/api/bootstrap", { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
     assert.deepEqual(readdirSync(OLD_DATA), ["ting.db"]);
     assert.equal(readFileSync(join(OLD_DATA, "ting.db"), "utf8"), "synthetic old data");
     assert.equal(existsSync(join(HOME, "releases", first, "data")), false);
@@ -422,6 +425,24 @@ test("sop.sh works as the README says", async (t) => {
     expect("start", 0, /settings have changed.*restart/, { TING_PORT: "9999" });
     assert.equal(readFileSync(PID_FILE, "utf8"), before);
     assert.equal(isAlive(pid()), true);
+  });
+
+  await step("reset-admin-password returns the running server to the first setup, and only the server that the settings name", async () => {
+    const client = new Client(`http://127.0.0.1:${port}`);
+    const isSignedIn = async () => (await client.send("GET", "/api/keys")).status === 200;
+    const setUp = async () => (await client.send("POST", "/api/bootstrap", { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status;
+    await client.login();
+    const running = pid();
+    const key = readFileSync(join(DATA, "provider.key"), "utf8");
+    // Exported variables win over .env, which names ./data. Then the settings are not those of the running server.
+    expect("reset-admin-password --confirm", 1, /uses the data in .*data, but the settings name .*elsewhere/, { TING_DATA_DIR: at("elsewhere") });
+    assert.deepEqual([await isSignedIn(), existsSync(at("elsewhere"))], [true, false]);
+    assert.ok(expect("reset-admin-password --confirm", 0, /admin password was removed/).includes(join(DATA, "ting.db")));
+    assert.equal(await isSignedIn(), false);
+    assert.deepEqual([await setUp(), await setUp()], [200, 409]);
+    await client.login();
+    assert.equal(await isSignedIn(), true);
+    assert.deepEqual([pid(), readFileSync(join(DATA, "provider.key"), "utf8")], [running, key]);
   });
 
   await step("ignored files are no change; content, a new file, and the executable bit are", () => {
@@ -662,7 +683,59 @@ test("sop.sh works as the README says", async (t) => {
     const release = /^release=(.*)$/m.exec(readFileSync(join(HOME, "backups", backup, "manifest"), "utf8"))![1]!;
     run("DATA=/PATH/OF/THE/DATA", { "/PATH/OF/THE/DATA": DATA, "releases/RELEASE": `releases/${release}`, "backups/BACKUP": `backups/${backup}` });
     assert.deepEqual([existsSync(join(DATA, "ting.db")), existsSync(join(DATA, "upgraded/ting.db"))], [true, true]);
-    run("cd data/current", { "/PATH/OF/THE/DATA": DATA, "/PATH/OF/THE/HISTORY": DATA, "bootstrap-token": "reset-public-url" });
+    run("cd data/current", { "/PATH/OF/THE/DATA": DATA, "/PATH/OF/THE/HISTORY": DATA });
+  });
+
+  await step("reset-admin-password finds the database of a stopped server as start does, and needs no release", async () => {
+    const [moved, exported] = [at("moved/ting.db"), at("exported/ting.db")];
+    for (const file of [moved, exported]) {
+      const db = openDatabase(file);
+      await new AdminAuth(db).bootstrap({ initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD });
+      new PublicUrlSetting(db).set("https://proxy.example.test:8182/ting-router");
+      db.close();
+    }
+    // Read as it is: the release in use has a newer schema than this checkout by now.
+    const schema = (file: string) => {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        return Number(db.prepare("PRAGMA user_version").get()!.user_version);
+      } finally {
+        db.close();
+      }
+    };
+    const state = (file: string) => {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        const url = db.prepare("SELECT value FROM settings WHERE name = 'public_base_url'").get()?.value;
+        return [db.prepare("SELECT count(*) n FROM admin").get()?.n === 1, url === undefined ? undefined : JSON.parse(String(url))];
+      } finally {
+        db.close();
+      }
+    };
+    const url = "https://proxy.example.test:8182/ting-router";
+    const undo = edit(".env", (text) => text.replace("TING_DATA_DIR=./data", "TING_DATA_DIR=../moved"));
+    expect("status", 3);
+    // Only a start upgrades a database.
+    const before = schema(moved);
+    expect("reset-admin-password --confirm", 1, /has to be upgraded first\. Nothing was changed/);
+    assert.deepEqual([schema(moved), state(moved)], [before, [true, url]]);
+    for (const file of [moved, exported]) execFileSync(process.execPath, ["server/cli.ts", "set-public-url", url], { cwd: join(HOME, "releases", linked("current")), env: { PATH: process.env.PATH, NODE_ENV: "production", TING_DATA_DIR: dirname(file) }, stdio: "pipe" });
+    assert.ok(schema(moved) > before);
+    expect("reset-admin-password --confirm", 0, /exported\/ting\.db/, { TING_DATA_DIR: at("exported") });
+    assert.deepEqual([state(moved), state(exported)], [[true, url], [false, url]], "the exported variable wins");
+    expect("reset-admin-password --confirm", 0, /moved\/ting\.db/);
+    assert.deepEqual(state(moved), [false, url]);
+    expect("reset-admin-password --confirm", 1, /There is no database/, { TING_DATA_DIR: at("nowhere") });
+    assert.equal(existsSync(at("nowhere")), false);
+    assert.equal(state(join(DATA, "ting.db"))[0], true, "the default data was not touched");
+
+    // After npm ci and npm start, without any release.
+    const TING_SOP_HOME = at("no-release");
+    expect("reset-admin-password --confirm", 1, /npm ci/, { TING_SOP_HOME });
+    symlinkSync(join(root, "node_modules"), join(REPO, "node_modules"));
+    expect("reset-admin-password --confirm", 0, /moved\/ting\.db/, { TING_SOP_HOME });
+    rmSync(join(REPO, "node_modules"));
+    undo();
   });
 
   await step("no secret was printed or logged", () => {

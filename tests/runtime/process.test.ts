@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { INITIAL_PASSWORD } from "../../server/admin-auth.ts";
-import { openDatabase } from "../../server/database.ts";
+import { APPLICATION_ID, LATEST_VERSION, openDatabase } from "../../server/database.ts";
 import { startSocksProxy } from "../support/egress-fixtures.ts";
 import { json, startUpstream, TOOL_ANSWER } from "../support/fake-upstream.ts";
 import { addStaleAccounts, STALE, STALE_TOKENS } from "../support/stale-accounts.ts";
@@ -60,8 +61,7 @@ afterEach(async () => {
 test("the production process bootstraps, persists, recovers, and has no fixtures", async () => {
   await start();
   const client = new Client(origin);
-  const token = await cli("bootstrap-token");
-  assert.equal((await client.send("POST", "/api/bootstrap", { token, initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
+  assert.equal((await client.send("POST", "/api/bootstrap", { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
   assert.equal((await client.login()).status, 200);
   assert.match((await client.send("GET", "/keys")).text, /<h1/);
   const { key } = (await client.send("POST", "/api/keys", { name: "persisted" })).json;
@@ -72,7 +72,6 @@ test("the production process bootstraps, persists, recovers, and has no fixtures
   await stop();
   await start();
   assert.equal((await client.send("GET", "/api/keys")).json.keys[0].status, "revoked", "sessions and keys survive a restart");
-  await assert.rejects(cli("bootstrap-token"), /already set/);
 
   // Local operator commands act on the running server.
   await cli("set-public-url", "https://example.com/ting");
@@ -87,9 +86,100 @@ test("the production process bootstraps, persists, recovers, and has no fixtures
   await cli("set-public-url", "https://example.com/ting");
   await cli("reset-public-url");
   assert.equal((await client.login()).status, 200);
-  assert.equal(output.includes(token), false);
+  assert.equal(output.includes(INITIAL_PASSWORD), false);
   assert.equal(output.includes(PASSWORD), false);
   assert.equal(existsSync(backup), true);
+});
+
+test("reset-admin-password returns a running server to the first setup, and changes nothing without --confirm or a database", async () => {
+  await assert.rejects(cli("reset-admin-password", "--confirm"), /There is no database/);
+  assert.equal(existsSync(join(dir.path, "ting.db")), false, "a wrong path must not create an empty database");
+  await start();
+  assert.match(output, /No admin password is set/);
+  const external = "https://proxy.example.test:8182/ting-router";
+  const admin = new Client(`${origin}/ting-router`);
+  assert.equal((await new Client(origin).send("POST", "/api/bootstrap", { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
+  await cli("set-public-url", external);
+  assert.equal((await admin.login()).status, 200);
+  const { secret } = (await admin.send("POST", "/api/keys", { name: "kept" })).json;
+  for (const wrong of [[], ["--yes"], ["--confirm", "more"]]) await assert.rejects(cli("reset-admin-password", ...wrong), /Usage/);
+  assert.equal((await admin.send("GET", "/api/keys")).status, 200, "nothing was changed");
+
+  const said = await cli("reset-admin-password", "--confirm");
+  assert.ok(said.includes(join(dir.path, "ting.db")));
+  assert.equal(said.includes(INITIAL_PASSWORD), false);
+  assert.equal((await admin.send("GET", "/api/keys")).status, 401);
+  assert.match((await admin.send("GET", "/login")).text, /First login password: (?:<!-- -->)?123456/);
+  assert.equal((await admin.login()).json.error.code, "bootstrap_required");
+  assert.equal((await admin.send("POST", "/api/bootstrap", { initialPassword: INITIAL_PASSWORD, newPassword: "synthetic-password-2" })).status, 200);
+  assert.doesNotMatch((await admin.send("GET", "/login")).text, /123456/);
+  assert.equal((await admin.login("synthetic-password-2")).status, 200);
+  assert.equal((await admin.send("GET", "/api/public-url")).json.configured, external);
+  assert.equal((await admin.send("GET", "/v1/models", undefined, { "x-api-key": secret })).status, 200);
+});
+
+test("reset-admin-password refuses a file that is not a database of this release, and leaves its content, mode and directory as they are", async () => {
+  const file = join(dir.path, "ting.db");
+  const create = (sql: string) => {
+    const raw = new DatabaseSync(file);
+    raw.exec(sql);
+    raw.close();
+  };
+  const current = () => {
+    openDatabase(file).close();
+    // One file, so that its content can be compared.
+    create("PRAGMA journal_mode = DELETE; INSERT INTO admin VALUES (1, 'synthetic', 1)");
+  };
+  const cases: [string, () => void, RegExp][] = [
+    ["empty", () => writeFileSync(file, ""), /not a ting-router database/],
+    ["no database", () => writeFileSync(file, "synthetic text ".repeat(100)), /not a database/],
+    ["another application", () => create("CREATE TABLE admin (id INTEGER); CREATE TABLE sessions (id INTEGER); INSERT INTO admin VALUES (1)"), /not a ting-router database/],
+    ["another application with the same version", () => (current(), create("PRAGMA application_id = 1")), /not a ting-router database/],
+    ["an older schema", () => (current(), create("DROP TABLE provider_accounts; DROP TABLE accounts; DROP TABLE vendor_apps; PRAGMA user_version = 5")), /has to be upgraded first/],
+    ["a newer schema", () => (current(), create(`PRAGMA user_version = ${LATEST_VERSION + 1}`)), /is newer than this release supports/],
+    ["a changed schema", () => (current(), create("CREATE TRIGGER t AFTER DELETE ON admin BEGIN DELETE FROM api_keys; END")), /does not match schema version/],
+    ["the version of this release without its tables", () => create(`PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${LATEST_VERSION}`), /does not match schema version/],
+  ];
+  for (const [name, prepare, expected] of cases) {
+    dir.remove();
+    mkdirSync(dir.path);
+    prepare();
+    chmodSync(file, 0o640);
+    const state = () => {
+      const { mode, mtimeMs, ino } = statSync(file);
+      return [readdirSync(dir.path), readFileSync(file, "base64"), mode, mtimeMs, ino];
+    };
+    const before = state();
+    await assert.rejects(cli("reset-admin-password", "--confirm"), (error: Error) => expected.test(error.message) && /Nothing was changed/.test(error.message), name);
+    assert.deepEqual(state(), before, name);
+  }
+  dir.remove();
+  await assert.rejects(cli("reset-admin-password", "--confirm"), /There is no database/);
+  assert.equal(existsSync(dir.path), false, "not even the directory is created");
+  mkdirSync(join(dir.path, "ting.db"), { recursive: true });
+  await assert.rejects(cli("reset-admin-password", "--confirm"), /cannot be opened.*Nothing was changed/);
+});
+
+test("reset-admin-password changes only what belongs to the sign-in, or nothing if another process holds the database", async () => {
+  const file = join(dir.path, "ting.db");
+  const db = openDatabase(file);
+  const count = (table: string) => db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n;
+  db.exec(`INSERT INTO admin VALUES (1, 'synthetic', 1); INSERT INTO sessions VALUES (x'01', 1, 1, 1), (x'02', 1, 1, 1);
+    INSERT INTO settings VALUES ('public_base_url', '"https://example.com/ting"', 1), ('other', '{}', 1); INSERT INTO api_keys VALUES ('k', 'kept', x'03', 'h', 'active', 1, 1);`);
+  try {
+    chmodSync(file, 0o640);
+    db.exec("BEGIN IMMEDIATE");
+    await assert.rejects(cli("reset-admin-password", "--confirm"), /database is locked.*Nothing was changed/);
+    db.exec("ROLLBACK");
+    assert.deepEqual([count("admin"), count("sessions"), count("settings")], [1, 2, 2]);
+    await cli("reset-admin-password", "--confirm");
+    assert.deepEqual([count("admin"), count("sessions"), count("api_keys")], [0, 0, 1]);
+    assert.deepEqual(db.prepare("SELECT name, updated_at FROM settings WHERE name <> 'access_revision' ORDER BY name").all().map((row) => ({ ...row })), [{ name: "other", updated_at: 1 }, { name: "public_base_url", updated_at: 1 }]);
+    assert.equal(statSync(file).mode & 0o777, 0o640);
+    assert.equal(db.prepare("PRAGMA user_version").get()!.user_version, LATEST_VERSION);
+  } finally {
+    db.close();
+  }
 });
 
 test("the production process has no fixture routes at root or under a prefix", async () => {
@@ -104,8 +194,7 @@ test("the production process has no fixture routes at root or under a prefix", a
   ];
   // These paths are real now. The fixtures' model must be unknown and unanswered.
   const inference: [path: string, body: object][] = [["/v1/chat/completions", message], ["/v1/messages", { ...message, max_tokens: 8 }]];
-  const token = await cli("bootstrap-token");
-  const input = { token, initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
+  const input = { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
   assert.equal((await new Client(origin).send("POST", "/api/bootstrap", input)).status, 200);
   for (const mount of ["", "/ting"]) {
     await cli("set-public-url", origin + mount);
@@ -144,15 +233,14 @@ test("the production process starts with accounts of an earlier version, contact
   Object.assign(env, { TING_TLS_PROXY_PORT: String(port), TING_PRIVATE_UPSTREAMS: upstream.origin });
   try {
     await cli("set-public-url", "https://example.com/ting");
-    const token = await cli("bootstrap-token");
-    const db = openDatabase(join(dir.path, "ting.db"));
+      const db = openDatabase(join(dir.path, "ting.db"));
     addStaleAccounts(db, dir.path);
     // ChatGPT is now a production vendor, so move the stale fixture to a removed vendor ID.
     db.prepare("UPDATE accounts SET vendor = 'removed-vendor' WHERE id = ?").run(STALE.fresh);
     db.close();
     await start();
     const client = new Client(`http://127.0.0.1:${port}/ting`, "https://example.com", { "x-forwarded-proto": "https" });
-    assert.equal((await client.send("POST", "/api/bootstrap", { token, initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
+    assert.equal((await client.send("POST", "/api/bootstrap", { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
     assert.equal((await client.login()).status, 200);
     await client.send("PUT", "/api/egress", { enabled: true, proxyUrl: proxy.url, testUrl: upstream.origin });
     const { id } = (await client.send("POST", "/api/providers", { name: "Key", format: "openai-chat", baseUrl: `${upstream.origin}/v1`, apiKey: "sk-synthetic" })).json.provider;
@@ -200,7 +288,7 @@ test("the TLS proxy listener serves admin access only with the proxy header", as
   await start();
   const ingress = `http://127.0.0.1:${port}/ting`;
   const secure = new Client(ingress, "https://example.com", { "x-forwarded-proto": "https" });
-  const input = { token: await cli("bootstrap-token"), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
+  const input = { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
   assert.equal((await secure.send("POST", "/api/bootstrap", input)).status, 200);
   assert.equal((await secure.login()).status, 200);
   assert.match((await secure.send("GET", "/keys")).text, /<h1/);
@@ -228,7 +316,7 @@ for (const [name, damage] of [
   }],
 ] as const) {
   test(`/setup and CLI recovery work with a ${name} frontend build`, async () => {
-    const input = { token: await cli("bootstrap-token"), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
+    const input = { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
     await cli("set-public-url", "https://typo.example/wrong");
     const app = installWithoutBuild();
     damage(app);
@@ -299,7 +387,7 @@ test("npm start and npm run admin read .env of the checkout, exported variables 
   const app = installWithoutBuild();
   const port = env.TING_PORT!;
   const admin = async (...args: string[]) => (await run("npm", ["run", "--silent", "admin", "--", ...args], { cwd: app, env })).stdout.trim();
-  const setUp = async () => (await new Client(origin).send("POST", "/api/bootstrap", { token: await admin("bootstrap-token"), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status;
+  const setUp = async () => (await new Client(origin).send("POST", "/api/bootstrap", { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status;
   const sample = readFileSync(join(root, "deploy/.env_example"), "utf8");
   writeFileSync(join(app, ".env"), sample.replace("TING_PORT=9175", `TING_PORT=${port}`));
   env = { PATH: env.PATH, NODE_ENV: "production" };

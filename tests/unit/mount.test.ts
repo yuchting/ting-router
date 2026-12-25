@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { InvalidPublicUrlError, parsePublicBaseUrl, resolveTarget } from "../../shared/mount.ts";
+import { externalTarget, InvalidPublicUrlError, parsePublicBaseUrl, resolveTarget } from "../../shared/mount.ts";
 
 test("splits a public URL into origin and mount path", () => {
   assert.deepEqual(parsePublicBaseUrl("https://example.com"), {
@@ -68,4 +68,36 @@ test("rejects ambiguous request targets before routing", () => {
   for (const target of ["//evil.example", "/a//b", "/ting/../setup", "/%73etup", "/ting/%2e%2e/x", "/a\\b", "http://x/ting", "*", ""]) {
     assert.deepEqual(resolveTarget(target, "/ting"), { kind: "malformed" }, target);
   }
+});
+
+test("the headers alone say whether a proxy has removed the prefix, never the received path", () => {
+  const external = (received: string, configured: string | null, prefix?: string, originalUri?: string) => {
+    const result = externalTarget(received, configured, { prefix, originalUri });
+    return typeof result === "string" ? result : `${result.mountPath} ${result.target}`;
+  };
+  // Neither header: the path is complete.
+  assert.equal(external("/keys", null), " /keys");
+  assert.equal(external("/ting/keys", "/ting"), "/ting /ting/keys");
+  assert.equal(external("/keys", "/ting"), "/ting /keys");
+  // The prefix alone: removed, also if the rest looks as if it were still there.
+  for (const configured of [null, "/ting"]) {
+    assert.equal(external("/keys?a=%2F", configured, "/ting"), "/ting /ting/keys?a=%2F");
+    assert.equal(external("/ting/keys", configured, "/ting"), "/ting /ting/ting/keys");
+    // With the original target: the same, or the same without the prefix. Its query does not count.
+    assert.equal(external("/keys?a=%2F", configured, "/ting", "/ting/keys?a=/"), "/ting /ting/keys?a=%2F");
+    assert.equal(external("/ting/keys?a", configured, "/ting", "/ting/keys?a"), "/ting /ting/keys?a");
+    assert.equal(external("/ting/keys", configured, "/ting", "/ting/ting/keys"), "/ting /ting/ting/keys");
+    for (const original of ["/ting//keys", "/ting/%6beys", "/ting/./keys", "/x/../ting/keys", "/other/keys", "/tingkeys", "/ting/keys/", "", "ting/keys", "/ting/keys, /ting/keys"]) {
+      assert.equal(external("/keys", configured, "/ting", original), "bad_original_uri", original);
+    }
+  }
+  // A page name is a prefix like any other.
+  assert.equal(external("/keys", null, "/keys"), "/keys /keys/keys");
+  // Another prefix than the configured one changes nothing.
+  assert.equal(external("/keys", "/ting", "/evil"), "/ting /keys");
+  assert.equal(external("/keys", "/ting", "/evil", "/evil/keys"), "/ting /evil/keys");
+  assert.equal(external("/keys", "/ting", undefined, "/ting/keys"), "bad_original_uri", "removed, but not named");
+  assert.equal(external("/keys", null, "/a/../b"), "bad_prefix");
+  assert.equal(external("/v1/models", null, "/a/../b"), " /v1/models");
+  assert.equal(external("*", null, "/ting"), " *");
 });

@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { resolveTarget, RECOVERY_PATH } from "../shared/mount.ts";
+import { externalTarget, resolveTarget, RECOVERY_PATH } from "../shared/mount.ts";
 
 export interface RequestContext {
   req: IncomingMessage;
@@ -15,7 +15,8 @@ export interface RequestContext {
 export type Handler = (context: RequestContext) => void | Promise<void>;
 
 export interface BoundaryOptions {
-  getMountPath(): string;
+  /** From the public URL. Null while none is configured. */
+  getMountPath(): string | null;
   app: Handler;
   recovery: Handler;
 }
@@ -36,15 +37,19 @@ async function handle(options: BoundaryOptions, req: IncomingMessage, res: Serve
   res.setHeader("Referrer-Policy", "same-origin");
   res.setHeader("Cache-Control", "no-store");
 
-  const rawTarget = req.url ?? "";
-  const mountPath = options.getMountPath();
-  const target = resolveTarget(rawTarget, mountPath);
+  // Repeated headers are joined, so that they are refused like any other wrong value.
+  const header = (name: string) => req.headersDistinct[name]?.join();
+  const external = externalTarget(req.url ?? "", options.getMountPath(), { prefix: header("x-forwarded-prefix"), originalUri: header("x-ting-original-uri") });
+  if (external === "bad_prefix") return sendError(res, 400, external, "X-Forwarded-Prefix must be one path such as /ting, and not a reserved name.");
+  if (external === "bad_original_uri") return sendError(res, 400, external, "X-Ting-Original-Uri does not fit the received path and X-Forwarded-Prefix. The path must be spelled in its plain form.");
+  const { mountPath } = external;
+  const target = resolveTarget(external.target, mountPath);
   if (target.kind === "malformed") return sendError(res, 400, "bad_path", "Malformed or encoded request path.");
   if (target.kind === "outside") return sendError(res, 404, "not_found", "Not found.");
 
   const { kind: surface, path, search } = target;
   const basePath = surface === "recovery" ? RECOVERY_PATH : mountPath;
-  const externalPath = rawTarget.split("?", 1)[0] ?? "";
+  const externalPath = external.target.split("?", 1)[0] ?? "";
 
   // Documents use relative URLs, so each page needs exactly one spelling:
   // "/mount/" and "/setup" for the roots, no trailing slash below them.

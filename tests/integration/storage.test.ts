@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
 import { AdminAuth, INITIAL_PASSWORD } from "../../server/admin-auth.ts";
 import { ApiKeys } from "../../server/api-keys.ts";
 import { backupDatabase, restoreDatabase } from "../../server/backup.ts";
-import { LATEST_VERSION, openDatabase } from "../../server/database.ts";
+import { assertUsable, LATEST_VERSION, openDatabase, openExistingDatabase } from "../../server/database.ts";
 import { PublicUrlSetting } from "../../server/public-url.ts";
-import { canonicalPassword, hashPassword } from "../../server/secrets.ts";
+import { canonicalPassword, digest, hashPassword } from "../../server/secrets.ts";
 import { tempDir } from "../support/temp.ts";
 
 const PASSWORD = "synthetic-password-1";
@@ -34,7 +34,7 @@ afterEach(() => {
 
 const code = (expected: string) => (error: unknown) => (error as { code?: string }).code === expected;
 const bootstrap = async () => {
-  await auth.bootstrap({ token: auth.issueBootstrapToken(), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD });
+  await auth.bootstrap({ initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD });
 };
 
 test("database uses WAL, foreign keys, strict JSON and private permissions", () => {
@@ -53,11 +53,9 @@ test("migrations are idempotent and a newer schema is refused", () => {
   assert.throws(() => openDatabase(file), /newer/);
 });
 
-test("bootstrap needs token and initial password and yields no session", async () => {
+test("bootstrap needs the initial password and yields no session", async () => {
   await assert.rejects(auth.login(INITIAL_PASSWORD), code("bootstrap_required"));
-  const token = auth.issueBootstrapToken();
-  const attempt = (over: object) => auth.bootstrap({ token, initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD, ...over });
-  await assert.rejects(attempt({ token: "wrong" }), code("bootstrap_rejected"));
+  const attempt = (over: object) => auth.bootstrap({ initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD, ...over });
   await assert.rejects(attempt({ initialPassword: "wrong" }), code("bootstrap_rejected"));
   await assert.rejects(attempt({ newPassword: INITIAL_PASSWORD }), code("weak_password"));
   await assert.rejects(attempt({ newPassword: "short" }), code("weak_password"));
@@ -68,25 +66,48 @@ test("bootstrap needs token and initial password and yields no session", async (
   assert.ok((await auth.login(PASSWORD)).token);
 });
 
-test("bootstrap tokens expire, are replaced, and are stored only as digests", async () => {
-  const old = auth.issueBootstrapToken();
-  const token = auth.issueBootstrapToken();
-  const input = { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
-  await assert.rejects(auth.bootstrap({ token: old, ...input }), code("bootstrap_rejected"));
-  assert.ok(Buffer.from(token, "base64url").length >= 32);
-  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-  assert.equal(readFileSync(file).includes(token), false);
-  clock += 31 * 60_000;
-  await assert.rejects(auth.bootstrap({ token, ...input }), code("bootstrap_rejected"));
+test("a reset that fails in the middle changes nothing, and one that finds another schema by then does not begin", async () => {
+  await bootstrap();
+  const { token } = await auth.login(PASSWORD);
+  const existing = openExistingDatabase(file);
+  try {
+    // The time is asked for by the last write.
+    const failing = new AdminAuth(existing, () => {
+      throw new Error("synthetic");
+    });
+    assert.throws(() => failing.reset(), /synthetic/);
+    assert.equal(auth.findSession([token]), token);
+    db.exec(`PRAGMA user_version = ${LATEST_VERSION + 1}`);
+    assert.throws(() => new AdminAuth(existing).reset(() => assertUsable(existing)), /newer/);
+    assert.equal(auth.findSession([token]), token);
+    db.exec(`PRAGMA user_version = ${LATEST_VERSION}`);
+    new AdminAuth(existing).reset(() => assertUsable(existing));
+    assert.deepEqual([auth.isInitialized(), auth.findSession([token])], [false, null]);
+  } finally {
+    existing.close();
+  }
+});
+
+test("an existing database is opened by its exact path, and a missing one is not created", () => {
+  const odd = join(dir.path, "a %41?mode=rwc#b.db");
+  assert.throws(() => openExistingDatabase(odd), /There is no database/);
+  assert.deepEqual(readdirSync(dir.path).filter((name) => !name.startsWith("ting.db")), []);
+  openDatabase(odd).close();
+  openExistingDatabase(odd).close();
+});
+
+test("bootstrap removes the token of an earlier release", async () => {
+  db.prepare("INSERT INTO bootstrap_token VALUES (1, ?, ?)").run(digest("synthetic-token"), clock + 60_000);
+  await bootstrap();
+  assert.equal(db.prepare("SELECT count(*) n FROM bootstrap_token").get()?.n, 0);
 });
 
 test("concurrent bootstrap has exactly one winner", async () => {
-  const token = auth.issueBootstrapToken();
   const other = openDatabase(file);
   const second = new AdminAuth(other, () => clock);
   const results = await Promise.allSettled([
-    auth.bootstrap({ token, initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD }),
-    second.bootstrap({ token, initialPassword: INITIAL_PASSWORD, newPassword: NEXT_PASSWORD }),
+    auth.bootstrap({ initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD }),
+    second.bootstrap({ initialPassword: INITIAL_PASSWORD, newPassword: NEXT_PASSWORD }),
   ]);
   other.close();
   assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
@@ -100,7 +121,7 @@ test("bootstrap stays closed after restart", async () => {
   db = openDatabase(file);
   auth = new AdminAuth(db, () => clock);
   assert.equal(auth.isInitialized(), true);
-  assert.throws(() => auth.issueBootstrapToken(), code("already_initialized"));
+  await assert.rejects(bootstrap(), code("already_initialized"));
   assert.ok((await auth.login(PASSWORD)).token);
 });
 
@@ -149,7 +170,7 @@ test("equivalent Unicode spellings are one password for every rule", async () =>
   const composed = "caf\u00e9-synthetic-1";
   const decomposed = "cafe\u0301-synthetic-1";
   const fullwidth = "\uff43\uff41\uff46\u00e9-synthetic-1";
-  await auth.bootstrap({ token: auth.issueBootstrapToken(), initialPassword: INITIAL_PASSWORD, newPassword: composed });
+  await auth.bootstrap({ initialPassword: INITIAL_PASSWORD, newPassword: composed });
   const session = (await auth.login(decomposed)).token;
   for (const same of [composed, decomposed, fullwidth]) {
     await assert.rejects(auth.changePassword(session, composed, same), code("weak_password"));
@@ -163,7 +184,7 @@ test("equivalent Unicode spellings are one password for every rule", async () =>
 });
 
 test("password length is measured on the hashed form", async () => {
-  const attempt = (newPassword: string) => auth.bootstrap({ token: auth.issueBootstrapToken(), initialPassword: INITIAL_PASSWORD, newPassword });
+  const attempt = (newPassword: string) => auth.bootstrap({ initialPassword: INITIAL_PASSWORD, newPassword });
   // 12 code units that normalize to 6 characters, and 6 characters in 12 code units.
   await assert.rejects(attempt("e\u0301".repeat(6)), code("weak_password"));
   await assert.rejects(attempt("\u{1f511}".repeat(6)), code("weak_password"));
@@ -176,7 +197,7 @@ test("password length is measured on the hashed form", async () => {
 
 test("malformed Unicode cannot disguise an unchanged password", async () => {
   // UTF-8 encoding turns every lone surrogate into the same replacement character.
-  await auth.bootstrap({ token: auth.issueBootstrapToken(), initialPassword: INITIAL_PASSWORD, newPassword: "synthetic-pass-\ud800" });
+  await auth.bootstrap({ initialPassword: INITIAL_PASSWORD, newPassword: "synthetic-pass-\ud800" });
   const session = (await auth.login("synthetic-pass-\ud800")).token;
   await assert.rejects(auth.changePassword(session, "synthetic-pass-\ud800", "synthetic-pass-\ud801"), code("weak_password"));
 });

@@ -4,13 +4,13 @@ import { Card } from "../../components/ui.tsx";
 import { pageContext } from "../page-context.ts";
 
 export default async function LoginPage() {
-  const { initialized, signInAllowed } = await pageContext();
+  const { initialized, publicUrl, signInAllowed } = await pageContext();
   const title = !signInAllowed ? "Sign-in is not available here" : initialized ? "Sign in" : "First-time setup";
   return (
     <main className="mx-auto max-w-lg p-8">
       <h1 className="mb-6 text-2xl font-semibold">ting-router</h1>
       <Card title={title}>
-        {!signInAllowed ? <AddressNotice /> : initialized ? <LoginForm /> : <BootstrapForm />}
+        {!signInAllowed ? <AddressNotice /> : initialized ? <LoginForm /> : <BootstrapForm configured={publicUrl.configured} />}
       </Card>
     </main>
   );

@@ -81,7 +81,7 @@ async function openPage(path: string): Promise<{ page: Page; problems: string[] 
   await page.goto(`${base()}/login`);
   await page.getByLabel("Password").fill(PASSWORD);
   await page.getByRole("button", { name: "Sign in" }).click();
-  await page.waitForURL(`${base()}/`);
+  await page.waitForURL(`${base()}/management`);
   await page.goto(base() + path);
   return { page, problems };
 }
@@ -108,7 +108,7 @@ before(async () => {
   await cli("set-public-url", base());
   browser = await chromium.launch(launchOptions());
   await start();
-  assert.equal((await new Client(origin + mount).send("POST", "/api/bootstrap", { token: await cli("bootstrap-token"), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
+  assert.equal((await new Client(origin + mount).send("POST", "/api/bootstrap", { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
   const admin = await signedIn();
   for (const [name, format, path] of [["chat", "openai-chat", "/chat/v1"], ["claude", "anthropic-messages", "/claude"]] as const) {
     const { id } = (await admin.send("POST", "/api/providers", { name, format, baseUrl: upstream.origin + path, apiKey: `sk-synthetic-${name}` })).json.provider;

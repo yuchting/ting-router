@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
+import { renewAccessRevision } from "./access-state.ts";
 import { check } from "./content.ts";
 import { APPLICATION_ID, EPHEMERAL_TABLES, migrate, openDatabase, pragma, RESTORED_TABLES, STRIP_SIGN_INS, validateDatabase } from "./database.ts";
 import { isSealed } from "./secret-store.ts";
@@ -58,6 +59,8 @@ export async function restoreDatabase(source: string, databasePath: string, opti
       const before = activeProxy(live);
       for (const table of [...EPHEMERAL_TABLES, ...RESTORED_TABLES.toReversed()]) live.exec(`DELETE FROM main.${table}`);
       for (const table of RESTORED_TABLES) live.exec(`INSERT INTO main.${table} SELECT * FROM snapshot.${table}`);
+      // Requests that began before the restore must not count the restored revision as theirs.
+      renewAccessRevision(live, Date.now());
       validateDatabase(live);
       const after = activeProxy(live);
       live.exec("COMMIT");

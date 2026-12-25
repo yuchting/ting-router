@@ -77,8 +77,8 @@ async function openPage(): Promise<{ page: Page; problems: string[]; requests: s
 test("first run: /setup replaces the initial password in a browser", async () => {
   const { page, problems } = await openPage();
   await page.goto(`${ting.origin}/setup`);
-  await page.getByLabel("Bootstrap token").fill(ting.auth.issueBootstrapToken());
-  await page.getByLabel("Initial password").fill(INITIAL_PASSWORD);
+  await page.getByText("First login password: 123456", { exact: true }).waitFor();
+  await page.getByLabel("First login password").fill(INITIAL_PASSWORD);
   await page.getByLabel("New password (at least 12 characters)").fill(PASSWORD);
   await page.getByRole("button", { name: "Set admin password" }).click();
   await page.getByText("Password set.").waitFor();
@@ -109,7 +109,7 @@ test("one build serves root, /ting, /tools/ting and root again", async () => {
     requests.length = 0;
     await page.getByLabel("Password").fill(PASSWORD);
     await page.getByRole("button", { name: "Sign in" }).click();
-    await page.waitForURL(`${publicUrl}/`);
+    await page.waitForURL(`${publicUrl}/management`);
     const cookies = (await page.context().cookies()).filter((cookie) => cookie.path !== "/setup");
     assert.deepEqual(cookies.map(({ path, httpOnly, sameSite }) => ({ path, httpOnly, sameSite })), [{ path: nextMount || "/", httpOnly: true, sameSite: "Strict" }]);
 
@@ -212,7 +212,7 @@ test("server-rendered pages receive the exact query under every mount", async ()
     await page.goto(`${publicUrl}/login`);
     await page.getByLabel("Password").fill(PASSWORD);
     await page.getByRole("button", { name: "Sign in" }).click();
-    await page.waitForURL(`${publicUrl}/`);
+    await page.waitForURL(`${publicUrl}/management`);
     await page.goto(`${publicUrl}/keys`);
     await page.getByRole("link", { name: "Revoked", exact: true }).click();
     await page.waitForURL(`${publicUrl}/keys?status=revoked`);
@@ -236,8 +236,7 @@ test("a LAN browser sets up, signs in and creates a key over plain HTTP", async 
     page.on("pageerror", (error) => problems.push(error.message));
     await page.goto(`http://192.0.2.1:${fresh.port}/setup`);
     assert.equal(await page.evaluate("window.isSecureContext"), false);
-    await page.getByLabel("Bootstrap token").fill(fresh.auth.issueBootstrapToken());
-    await page.getByLabel("Initial password").fill(INITIAL_PASSWORD);
+    await page.getByLabel("First login password").fill(INITIAL_PASSWORD);
     await page.getByLabel("New password (at least 12 characters)").fill(PASSWORD);
     await page.getByRole("button", { name: "Set admin password" }).click();
     await page.getByLabel("Admin password").fill(PASSWORD);
@@ -249,7 +248,7 @@ test("a LAN browser sets up, signs in and creates a key over plain HTTP", async 
     await page.waitForURL(`${publicUrl}/login`);
     await page.getByLabel("Password").fill(PASSWORD);
     await page.getByRole("button", { name: "Sign in" }).click();
-    await page.waitForURL(`${publicUrl}/`);
+    await page.waitForURL(`${publicUrl}/management`);
     const cookies = (await page.context().cookies(publicUrl)).map(({ name, path, secure }) => ({ name, path, secure }));
     assert.deepEqual(cookies, [{ name: "ting_session", path: "/tools/ting", secure: false }]);
     await page.goto(`${publicUrl}/keys`);
@@ -296,7 +295,7 @@ test("behind a TLS proxy the browser keeps a Secure cookie scoped to the mount",
     assert.equal(page.url(), `${publicUrl}/login`);
     await page.getByLabel("Password").fill(PASSWORD);
     await page.getByRole("button", { name: "Sign in" }).click();
-    await page.waitForURL(`${publicUrl}/`);
+    await page.waitForURL(`${publicUrl}/management`);
     const cookies = await context.cookies();
     assert.deepEqual(cookies.map(({ name, path, secure }) => ({ name, path, secure })), [{ name: "__Secure-ting_session", path: "/ting", secure: true }]);
     assert.deepEqual(tlsProxy.strayRequests, []);
@@ -317,7 +316,7 @@ test("the password can be changed in the browser and pages are never cached", as
   assert.match(response!.headers()["content-security-policy"] ?? "", /nonce-/);
   await page.getByLabel("Password").fill(PASSWORD);
   await page.getByRole("button", { name: "Sign in" }).click();
-  await page.waitForURL(`${publicUrl}/`);
+  await page.waitForURL(`${publicUrl}/management`);
   await page.goto(`${publicUrl}/settings`);
   await page.getByLabel("Current password").fill(PASSWORD);
   await page.getByLabel("New password").fill("synthetic-password-2");
@@ -341,14 +340,13 @@ test("the login page bootstraps and the key table disables, enables and revokes"
   const { page, problems } = await openPage();
   try {
     await page.goto(`${fresh.origin}/keys`);
-    await page.getByLabel("Bootstrap token").fill(fresh.auth.issueBootstrapToken());
-    await page.getByLabel("Initial password").fill(INITIAL_PASSWORD);
+    await page.getByLabel("First login password").fill(INITIAL_PASSWORD);
     await page.getByLabel("New password (at least 12 characters)").fill(PASSWORD);
     await page.getByRole("button", { name: "Set admin password" }).click();
     await page.getByRole("button", { name: "Sign in" }).waitFor();
     await page.getByLabel("Password").fill(PASSWORD);
     await page.getByRole("button", { name: "Sign in" }).click();
-    await page.waitForURL(`${fresh.origin}/`);
+    await page.waitForURL(`${fresh.origin}/management`);
 
     const { secret } = new ApiKeys(fresh.db).create("desk");
     const works = () => new ApiKeys(fresh.db).authenticate(secret) !== null;

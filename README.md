@@ -29,7 +29,68 @@ npm start
 
 The default listens on every interface over plain HTTP. Remote visitors on that port see only a page that explains how to connect; sign-in, setup, admin sessions, and API keys are refused there. On a VPS, `TING_HOST=127.0.0.1` closes the port to them entirely.
 
+For one user on one machine, [`sop.sh`](#one-user-one-command) does the build, the start, and later updates.
+
 [Deployment](docs/deployment.md) describes a permanent installation with systemd: a service user, absolute data paths, upgrades, and rollback.
+
+## One user, one command
+
+`sop.sh` runs this checkout as your own user, without root and without systemd. It needs Linux, Bash 4.4, Git, and `flock` and `setsid` from util-linux.
+
+```sh
+./sop.sh start
+./sop.sh status
+./sop.sh restart
+./sop.sh stop
+```
+
+| Command | What it does |
+| --- | --- |
+| `build` | Builds the current source, unless that was done already. The running server is not touched. |
+| `start` | Builds if needed, starts, and waits until the server is healthy. If an older release runs, it refuses and points to `restart`. |
+| `restart` | Builds while the old release goes on serving, backs up `ting.db` and the key file, then switches. If the new release is not healthy, the earlier one is started again and the command fails. |
+| `stop` | Lets the server finish. After 30 seconds it sends SIGKILL, says so, and fails. |
+| `status` | Shows release, source, paths, log, and health. It ends with 0 if the server is healthy, 3 if it is stopped, and 1 if it does not answer or on an error. |
+
+The other commands end with 0 or 1, and wrong usage with 2. Only one of them works at a time; a second one is refused.
+
+**Any change of a tracked file, or of an untracked one that Git does not ignore, makes a new release,** committed or not. After `git pull` or an edit, run `./sop.sh restart`.
+
+Everything is kept in `~/.local/share/ting-router`: `releases/`, `data/`, `backups/`, `log/server.log`, and `run/`. Each release has its own `node_modules` and takes about 600 MB. The releases `current` and `previous` are kept, and two older ones.
+
+Set the variables above in the environment or in a file `sop.env` beside the script. Paths must be absolute here. The file takes plain `NAME=value` lines without quotes, is never executed, and is ignored by Git. The environment wins over it. New settings apply at the next `restart`.
+
+```sh
+TING_HOST=127.0.0.1
+TING_PORT=9175
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `TING_SOP_HOME` | `~/.local/share/ting-router` | Directory of everything above, outside the checkout |
+| `TING_SOP_START_TIMEOUT` | `60` | Seconds until a new server must be healthy |
+| `TING_SOP_STOP_TIMEOUT` | `30` | Seconds until SIGKILL. A regular stop can take more than 10. |
+| `TING_SOP_KEEP_RELEASES` | `2` | Older releases to keep besides `current` and `previous` |
+| `TING_SOP_KEEP_BACKUPS` | `10` | Backups to keep |
+| `TING_SOP_LOG_MAX_BYTES` | `10000000` | A larger log is renamed at the next start. Two old ones are kept. |
+
+Limits:
+
+- **It is not a supervisor.** Nothing starts the server again after a crash or a reboot. Use the [systemd deployment](docs/deployment.md) if you need that.
+- Requests are interrupted during a switch, and the log is only rotated at a start.
+- A backup is made only before another release opens an existing database. What is written between the backup and the stop is not in it, and neither are usage and logs. It holds the key together with what the key encrypts, so keep it private.
+- **An older release cannot open a database that a newer one has upgraded.** Then the automatic return fails too, and nothing runs. Either correct the source and start again, or go back to the backup.
+
+To go back, first read what is lost under [Rollback to another schema](docs/deployment.md#rollback-to-another-schema). Stop the server, then restore with the release that the `manifest` of the backup names:
+
+```sh
+cd ~/.local/share/ting-router
+mkdir upgraded && mv data/ting.db* upgraded/
+cd releases/RELEASE
+TING_DATA_DIR=~/.local/share/ting-router/data npm run admin -- restore ~/.local/share/ting-router/backups/BACKUP/ting.db --accept-credential-rollback
+```
+
+Check out the source of that release, whose commit is in the `manifest` too, and run `./sop.sh start`. If it was built with uncommitted changes, they are needed as well; `releases/RELEASE` holds a copy of the source.
 
 ## Where admin access works
 

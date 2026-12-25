@@ -1,6 +1,6 @@
 # Deployment
 
-One Linux machine with systemd, a TLS reverse proxy on the same machine, and one ting-router process. Other setups can work, but only the parts listed under [What was tested](#what-was-tested) were checked.
+One Linux machine with systemd, a TLS reverse proxy on the same machine, and one ting-router process. For a single user without root there is [`sop.sh`](../README.md#one-user-one-command) instead. Other setups can work, but only the parts listed under [What was tested](#what-was-tested) were checked.
 
 ## Before you begin
 

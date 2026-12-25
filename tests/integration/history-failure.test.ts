@@ -114,10 +114,13 @@ test("a thread that dies is replaced, and waiting queries get an answer", async 
   history.record(entryOf());
   await history.status();
   await history.usage({ from: 0, to: 5 });
+  type Threads = Record<"writer" | "reader", { worker: { postMessage(message: unknown): void; terminate(): Promise<number> } }>;
+  const { worker } = (history as unknown as Threads).reader;
+  // The thread never sees this query, so it cannot answer before it ends.
+  t.mock.method(worker, "postMessage", () => undefined);
   const pending = history.usage({ from: 0, to: 5 });
   await history.ready;
-  type Threads = Record<"writer" | "reader", { worker: { terminate(): Promise<number> } }>;
-  void (history as unknown as Threads).reader.worker.terminate();
+  void worker.terminate();
   await assert.rejects(pending, { code: "history_unavailable" });
   assert.equal((await history.usage({ from: 0, to: 5 })).totals.requests, 1, "the next query starts another one");
   await (history as unknown as Threads).writer.worker.terminate();

@@ -1,0 +1,27 @@
+# Copy to /etc/systemd/system/ting-router.service. See docs/deployment.md.
+[Unit]
+Description=ting-router
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=ting-router
+# Starts only from the release directory. All data paths are absolute, in the environment file.
+WorkingDirectory=/opt/ting-router/current
+Environment=NODE_ENV=production
+EnvironmentFile=/etc/ting-router.env
+ExecStart=/usr/bin/node server/main.ts
+StateDirectory=ting-router
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+# A stop ends open streams after 5 seconds, then stores the last usage records.
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

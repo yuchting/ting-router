@@ -29,6 +29,8 @@ npm start
 
 The default listens on every interface over plain HTTP. Remote visitors on that port see only a page that explains how to connect; sign-in, setup, admin sessions, and API keys are refused there. On a VPS, `TING_HOST=127.0.0.1` closes the port to them entirely.
 
+[Deployment](docs/deployment.md) describes a permanent installation with systemd: a service user, absolute data paths, upgrades, and rollback.
+
 ## Where admin access works
 
 Passwords, bootstrap tokens, and admin sessions are accepted on two paths only. API keys for inference follow the same rule:
@@ -85,6 +87,7 @@ location /ting/ {
     proxy_http_version 1.1;
     proxy_buffering off;                # deliver streams immediately
     proxy_read_timeout 1h;
+    client_max_body_size 16m;           # the default of 1m refuses long conversations
 }
 ```
 
@@ -125,7 +128,33 @@ Browsers treat every application on one origin as the same site. Another applica
 3. Create a key on the API keys page and connect a client. The Endpoint page shows the base URLs.
 4. Optional: create a Combo to fall back to another model when one is temporarily unavailable.
 
-OpenAI clients use `<public URL>/v1`; Anthropic clients use `<public URL>`. A client can use a provider of another format for text and function tools. Everything that cannot be translated exactly is refused with an error.
+OpenAI clients use `<public URL>/v1`; Anthropic clients use `<public URL>`, without `/v1`. With the official SDKs for JavaScript:
+
+```js
+import OpenAI from "openai";
+
+const client = new OpenAI({ baseURL: "https://example.com/ting/v1", apiKey: process.env.TING_API_KEY });
+const stream = await client.chat.completions.create({
+  model: "my-model", // a public model name or a Combo
+  messages: [{ role: "user", content: "Hello" }],
+  stream: true,
+});
+for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta.content ?? "");
+```
+
+```js
+import Anthropic from "@anthropic-ai/sdk";
+
+const client = new Anthropic({ baseURL: "https://example.com/ting", apiKey: process.env.TING_API_KEY });
+const message = await client.messages.create({
+  model: "my-model",
+  max_tokens: 1024,
+  messages: [{ role: "user", content: "Hello" }],
+});
+for (const block of message.content) if (block.type === "text") process.stdout.write(block.text);
+```
+
+A client can use a provider of another format for text and function tools. Everything that cannot be translated exactly is refused with an error.
 
 [Combos and context modifiers](docs/combos.md) describes when the next model is used, and how client sessions keep their context modifier revision. This release has no context modifier rules yet.
 
@@ -158,7 +187,7 @@ Both work while the server runs. Backups contain settings, the password hash, ke
 
 **Usage and logs are in a separate file, `history.db`.** The commands above neither save nor change it, so a restore loses no usage record. `backup-usage` and `restore-usage` do that for the usage records; see [Backup of usage records](docs/usage.md#backup-of-usage-records). Detail logs and the console log are in no backup.
 
-Backups from earlier releases can be restored. The database is upgraded at the first start, after which older releases refuse it; make a backup before you upgrade.
+Backups from earlier releases can be restored. The database is upgraded at the first start, after which older releases refuse it; make a backup before you upgrade. [Upgrade](docs/deployment.md#upgrade) and [rollback](docs/deployment.md#rollback) have the exact steps.
 
 **Restore rolls credentials back to the time of the backup.** API keys revoked or disabled since then work again, keys created since then stop working, and an older admin password returns. The flag confirms that you accept this. If you changed the password or revoked keys because they leaked, change the password and revoke those keys again immediately after the restore. To avoid any gap, stop the server, restore, and start it with `TING_HOST=127.0.0.1` and no TLS proxy port until that is done.
 
@@ -200,6 +229,8 @@ The server also checks its own database at startup and refuses one with a foreig
 `npm run check` runs lint, type checks, unit and integration tests, the production build, and the browser tests. Tests use loopback addresses, temporary directories, and synthetic credentials. The integration and browser tests need `openssl`.
 
 The browser tests use `TING_TEST_CHROME` if set, then the revision pinned by `playwright-core`, then `/usr/bin/google-chrome`. To install the pinned one without root access, run `npx playwright-core install chromium`. With `CI` set, the system Chrome is never used. `npm run test:tools` checks the browser and `openssl`.
+
+`deploy/` holds the systemd unit, its drop-in for a history volume, and the environment file of the [deployment guide](docs/deployment.md).
 
 `server/` is the Node server that owns the mount path, authentication, and API. `app/` and `components/` are the Next.js console. `shared/mount.ts` is the only place that parses public URLs and prefixes. `server/egress.ts` is the only place that opens outgoing connections. `server/accounts/` holds the sign-in, renewal, and quotas of accounts; the release has no adapter for any vendor, and `vendors.ts` says why. `server/credential-guard.ts` keeps provider credentials out of errors and answers. `server/inference/` holds one file per protocol: same-protocol traffic is passed through, `core.ts` defines the small subset used to translate between protocols, and `combo.ts` decides whether another model is tried. `server/modifier-rules.ts` defines what a context modifier rule is. `server/inference/usage.ts` reads token counts from provider answers and `server/cost.ts` prices them. `server/history/` stores usage and logs in threads of its own; `redact.ts` there decides what a detail log may contain.
 

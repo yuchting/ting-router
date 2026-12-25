@@ -100,6 +100,8 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
   };
   const api = createAdminApi(services);
   const inference = createInference(services, { limits: inferenceLimits, rules: modifierRules, hooks: combineHooks(createRecorder(db, pricing, history), inferenceHooks ?? {}) });
+  /** Requests for a model that have not ended here, whether or not their connection is still open. */
+  const running = new Set<Promise<void>>();
   const transportOf = (req: IncomingMessage, ingress: Ingress) => classifyTransport(req, ingress, services.publicUrl.get(), config.port);
 
   const app = async (context: RequestContext, ingress: Ingress): Promise<void> => {
@@ -108,7 +110,11 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     const transport = transportOf(req, ingress);
     if (path.startsWith("/api/")) return api(context, transport);
     // The same transport rule as for admin access: API keys are credentials too.
-    if (path.startsWith("/v1/")) return inference(context, transport);
+    if (path.startsWith("/v1/")) {
+      const request = inference(context, transport).finally(() => running.delete(request));
+      running.add(request);
+      return request;
+    }
 
     const isAsset = path.startsWith("/_next/static/");
     const isCallback = path === CALLBACK_PATH && vendors.size > 0;
@@ -166,6 +172,8 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
       // What a vendor has already issued is stored or given back, but a stop does not wait for a slow vendor.
       await Promise.race([Promise.all([authorizations.close(), accounts.close()]), delay(5_000, undefined, { ref: false })]);
       await services.egress.close();
+      // Their connections are closed, but each is recorded only when it has ended.
+      await Promise.race([Promise.allSettled(running), delay(5_000, undefined, { ref: false })]);
       await history.close();
     },
   };

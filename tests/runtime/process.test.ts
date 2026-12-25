@@ -250,6 +250,27 @@ test("an upgrade request cannot bypass the boundary", async () => {
   assert.match(response, /^HTTP\/1\.1 404 /);
 });
 
+test("a stop of npm start stops the server too, and frees its port", async () => {
+  const npm = spawn("npm", ["start"], { cwd: root, env, stdio: "ignore", detached: true });
+  const isServing = () => fetch(`${origin}/setup`).then((response) => response.ok, () => false);
+  try {
+    for (let i = 0; i < 200 && !(await isServing()); i++) await delay(50);
+    assert.equal(await isServing(), true);
+    const exit = once(npm, "exit");
+    npm.kill("SIGTERM");
+    await exit;
+    for (let i = 0; i < 100 && (await isServing()); i++) await delay(50);
+    assert.equal(await isServing(), false);
+  } finally {
+    // The whole group, so that a failure leaves no server behind.
+    try {
+      process.kill(-npm.pid!, "SIGKILL");
+    } catch {
+      // Everything has ended.
+    }
+  }
+});
+
 test("invalid commands and configuration exit with a clear error", async () => {
   await assert.rejects(cli("nonsense"), /Usage/);
   await assert.rejects(cli("set-public-url", "http://example.com"), /HTTPS/);

@@ -13,7 +13,7 @@ Names are copied, so later changes of a key or provider do not alter a record. T
 
 - A request without a valid key is recorded without a key. A model name that does not exist is not stored.
 - At most 60 requests per minute that were refused before a key was accepted are recorded. Others are only counted, so that nobody can fill the history from outside.
-- A request that is still running is not shown. If the process is killed, running requests are not recorded. A regular stop waits up to 5 seconds for what has ended to be stored. What storage did not take by then is lost.
+- A request that is still running is not shown. If the process is killed, running requests are not recorded. A regular stop ends open answers after 5 seconds, records them as `canceled`, and waits up to 5 seconds for them to be stored. What storage did not take by then is lost.
 - Model lists, and tests of models and proxies in the console, are not recorded. A model test can be billed by the provider.
 
 ### Error codes
@@ -171,7 +171,7 @@ What the server does itself:
 - If an entry does not fit before that, one batch of old details or log entries is deleted, and there is one more attempt. If that fails, the entry is lost and counted.
 - With less than 256 MiB of free space on the file system of `history.db`, no new details are stored. The settings page shows this. It is a precaution, not a guarantee: other entries and other programs can still use up the rest.
 
-**To protect `ting.db`, put the history on a file system or quota of its own.** Set `TING_HISTORY_DIR` to a directory there, with at least 5 GiB. Make sure that it is mounted before the server starts, for example with `RequiresMountsFor=` in a systemd unit. If it is not, the server creates the directory on the parent file system. If both have to share one, keep at least 6 GiB free for the history in addition to what `ting.db` and its backups need, and monitor it. ting-router cannot enforce more than that.
+**To protect `ting.db`, put the history on a file system or quota of its own.** Set `TING_HISTORY_DIR` to a directory there, with at least 5 GiB. Make sure that it is mounted before the server starts. If it is not, the server creates the directory on the parent file system. With systemd, use the tested [drop-in and steps](deployment.md#history-on-its-own-volume); the unit alone does not allow writes there. If both have to share one, keep at least 6 GiB free for the history in addition to what `ting.db` and its backups need, and monitor it. ting-router cannot enforce more than that.
 
 To move an existing history, stop the server, move `history.db` and all files whose name begins with `history.db-` or `history.db.`, set the variable for the server and the CLI, and start it.
 

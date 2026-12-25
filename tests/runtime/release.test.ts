@@ -73,7 +73,7 @@ before(async () => {
   await cli("set-public-url", base());
   await start();
   const admin = new Client(base());
-  assert.equal((await admin.send("POST", "/api/bootstrap", { token: await cli("bootstrap-token"), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
+  assert.equal((await admin.send("POST", "/api/bootstrap", { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
   assert.equal((await admin.login()).status, 200);
   for (const format of PROTOCOLS) {
     const { id } = (await admin.send("POST", "/api/providers", { name: format, format, baseUrl: providerBase(upstream.origin, format), apiKey: `sk-synthetic-key-${format}` })).json.provider;
@@ -200,7 +200,7 @@ test("a new password ends every other sign-in and the old password; API keys go 
   assert.equal((await other.login()).status, 401);
   assert.equal((await other.login(INITIAL_PASSWORD)).status, 401);
   assert.equal((await other.login(next)).status, 200);
-  await assert.rejects(cli("bootstrap-token"), /already set/);
+  await assert.rejects(cli("bootstrap-token"), /Usage/, "no command makes a token any more");
   assert.equal((await openai.chat.completions.create({ model: "my-model", messages })).choices[0]!.message.content, "Looking up.");
   for (const value of [secret, PASSWORD, next, "sk-synthetic"]) assert.equal(output.includes(value), false);
 });

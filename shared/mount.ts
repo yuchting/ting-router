@@ -60,6 +60,60 @@ function normalizeMountPath(rawPath: string): string {
   return path;
 }
 
+/** One X-Forwarded-Prefix, by the rules for the path of a public URL. Null if it is anything else. */
+function parseForwardedPrefix(value: string): string | null {
+  if (value !== "" && !value.startsWith("/")) return null;
+  try {
+    return normalizeMountPath(value);
+  } catch (error) {
+    if (error instanceof InvalidPublicUrlError) return null;
+    throw error;
+  }
+}
+
+/** What a proxy says about the path. Each is undefined if the header is missing. */
+export interface ForwardedPath {
+  /** X-Forwarded-Prefix */
+  prefix: string | undefined;
+  /** X-Ting-Original-Uri: the request target as the browser has sent it, before the proxy decoded or changed it. */
+  originalUri: string | undefined;
+}
+
+/**
+ * Finds the target that the browser sees. Whether the proxy has removed the
+ * prefix is never concluded from what the received path looks like:
+ *
+ * - With the original target, that one counts, and its spelling is checked
+ *   later. The received path must be the same, or the same without the prefix.
+ * - With a prefix alone, the proxy has removed it, always. How the path was
+ *   spelled before is then unknown here.
+ * - With neither, the path is complete.
+ *
+ * A prefix can never replace a configured mount path (null if there is none),
+ * and grants nothing. Only the path of the original target is used: the query
+ * is the received one, and may be encoded in any way.
+ */
+export function externalTarget(rawTarget: string, configured: string | null, { prefix: header, originalUri }: ForwardedPath): { target: string; mountPath: string } | "bad_prefix" | "bad_original_uri" {
+  const asReceived = { target: rawTarget, mountPath: configured ?? "" };
+  if (!rawTarget.startsWith("/")) return asReceived;
+  const received = pathOf(rawTarget);
+  const prefix = header === undefined ? "" : parseForwardedPrefix(header);
+  // API clients get no redirects, links or cookies, so without a configured prefix a wrong one does not matter to them.
+  const unusable = received.startsWith("/v1/") ? asReceived : "bad_prefix";
+  if (originalUri !== undefined) {
+    const original = pathOf(originalUri);
+    if (original !== received && (prefix === null || original !== prefix + received)) return "bad_original_uri";
+    const mountPath = configured ?? prefix;
+    return mountPath === null ? unusable : { target: original + rawTarget.slice(received.length), mountPath };
+  }
+  if (header === undefined || (configured !== null && prefix !== configured)) return asReceived;
+  return prefix === null ? unusable : { target: prefix + rawTarget, mountPath: prefix };
+}
+
+function pathOf(target: string): string {
+  return target.split("?", 1)[0] ?? "";
+}
+
 export function resolveTarget(rawTarget: string, mountPath: string): Target {
   const queryAt = rawTarget.indexOf("?");
   const pathname = queryAt === -1 ? rawTarget : rawTarget.slice(0, queryAt);

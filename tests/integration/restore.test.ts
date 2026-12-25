@@ -30,7 +30,7 @@ beforeEach(async () => {
   copy = join(dir.path, "backup.db");
   db = openDatabase(file);
   auth = new AdminAuth(db);
-  await auth.bootstrap({ token: auth.issueBootstrapToken(), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD });
+  await auth.bootstrap({ initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD });
 });
 afterEach(() => {
   if (db.isOpen) db.close();
@@ -164,13 +164,13 @@ test("sessions and bootstrap tokens never return, even from an edited backup", a
   }
 });
 
-test("restore removes a pending bootstrap token from an uninitialized server", async () => {
+test("restore removes the pending bootstrap token of an earlier release from an uninitialized server", async () => {
   await backupDatabase(file, copy);
   const target = join(dir.path, "fresh.db");
   const fresh = openDatabase(target);
   try {
     const pending = new AdminAuth(fresh);
-    pending.issueBootstrapToken();
+    fresh.prepare("INSERT INTO bootstrap_token VALUES (1, ?, ?)").run(digest("synthetic-token"), Date.now() + 60_000);
     await restoreDatabase(copy, target, ACCEPT);
     assert.equal(fresh.prepare("SELECT count(*) n FROM bootstrap_token").get()?.n, 0);
     assert.ok((await pending.login(PASSWORD)).token);

@@ -85,17 +85,16 @@ echo "OK: installed, not started"
 ```
 
 3. [Start and check](#start-and-check) it with an empty `BASE_PATH`.
-4. Set the public address and create the token for the first password:
+4. Set the public address. This is optional, but then nobody can use another one for the first setup:
 
    ```sh
    cd /opt/ting-router/current
    sudo -u ting-router /usr/bin/node --env-file=/etc/ting-router.env server/cli.ts set-public-url https://example.com/ting
-   sudo -u ting-router /usr/bin/node --env-file=/etc/ting-router.env server/cli.ts bootstrap-token
    ```
 
-5. Configure the [proxy](../README.md#https-with-a-reverse-proxy), then open `https://example.com/ting/` and enter the token, the initial password `123456`, and a new password. Without the public address from step 4, setup through the proxy is refused, because forwarding headers are not trusted. With an SSH tunnel to `TING_PORT`, `/setup` does the same without the proxy.
+5. Configure the [proxy](../README.md#https-with-a-reverse-proxy), then open `https://example.com/ting/` at once. Enter the first login password `123456`, which the page shows, and a new password. **Until then, everybody who can open the address can do that and take over the instance.** To be the first for certain, do it before the ingress is open, at `/setup` through an SSH tunnel to `TING_PORT`.
 
-**Admin commands.** Always run them as in step 4: as the service user, from the release directory, and with the environment file. `/usr/bin/node --env-file=/etc/ting-router.env server/cli.ts` does the same as `npm run admin --`, but with the settings of the service. Without the file, a command would look for `./data`. Variables that are already set in the shell win over the file.
+**Admin commands.** Always run them as in step 4: as the service user, from the release directory, and with the environment file. `/usr/bin/node --env-file=/etc/ting-router.env server/cli.ts` does the same as `npm run admin --`, but with the settings of the service. Without the file, a command would look for `./data`. Variables that are already set in the shell win over the file. A lost admin password is removed with `reset-admin-password --confirm`, also while the service runs, and only by the release that has opened the database; [set a new one at once](../README.md#reset-the-admin-password). `sop.sh`, which the help of the login page names, is not for this kind of installation.
 
 ## Ports
 
@@ -289,8 +288,16 @@ Now install changed `deploy/` files, if there are any, and run `sudo systemctl d
 
 **First find out whether the old release is from before HTTP ingress.** Those are commit `390df25` and everything older. In their `deploy/ting-router.env`, the line `TING_TLS_PROXY_PORT=9176` is active; in the systemd sample of newer releases it is turned off with a `#`.
 
-- **Both releases are newer:** the public URL, `/etc/ting-router.env`, and the proxy rule fit both. Leave them as they are, also an `http://` LAN address, and skip what is marked "before HTTP ingress" below. Only a rollback to another schema brings back the public URL of its recovery point; compare that one with the proxy.
+- **Both releases are newer:** the public URL and `/etc/ting-router.env` fit both. Leave them as they are, also an `http://` LAN address, and skip what is marked "before HTTP ingress" below. Only a rollback to another schema brings back the public URL of its recovery point; compare that one with the proxy.
 - **The old one is from before HTTP ingress:** it needs its old settings back, with the same schema and with another one. Read [Return to a release from before HTTP ingress](#return-to-a-release-from-before-http-ingress) before you begin.
+
+**Then, whatever the answer was, find out whether the old release accepts a proxy that removes the prefix.** Commit `ab9ef71` and everything older do not. This prints `keep the prefix` for them:
+
+```sh
+grep -q x-forwarded-prefix /opt/ting-router/FULL_COMMIT_SHA/server/http-boundary.ts || echo "keep the prefix"
+```
+
+If it does, and your proxy rule removes the prefix, [change the rule](#return-to-a-release-that-needs-the-prefix) before you open the ingress.
 
 Then:
 
@@ -304,6 +311,30 @@ Then:
    ```
 
 5. If `schema=` is the same, follow [the same schema](#rollback-with-the-same-schema), otherwise [another schema](#rollback-to-another-schema). If only `history_schema=` differs, follow the first one, and [set the history aside](#set-the-history-aside) before the start, with the recovery point from before the upgrade.
+
+### Return to a release that needs the prefix
+
+Releases without support for `X-Forwarded-Prefix` find their pages and API only below the prefix of the public URL. Behind a rule that removes it, the console and all API clients get `404`, although "Start and check" ends with `OK:`, because that one does not use the proxy. This has nothing to do with HTTP or HTTPS, and no rollback block changes the proxy.
+
+1. While the ingress is closed, replace the rule by one that **keeps the path**. For nginx, that is `proxy_pass http://127.0.0.1:9175;` without a slash or path at the end, in `location /ting/`, as in the [first example of the README](../README.md#https-with-a-reverse-proxy), with your prefix. Remove the `proxy_redirect` lines and every `rewrite` that belonged to the old rule, and replace an old `location = /ting` by the one of the example. nginx answers that one itself, so it does not depend on the release. The additional headers of the example do no harm, and the same rule fits newer releases, so it can stay after the next upgrade. *Before HTTP ingress only:* use the [rule for those releases](#return-to-a-release-from-before-http-ingress) instead, which keeps the path too.
+2. The public URL must be set, with the prefix: these releases do not learn it from the proxy. Set it with `set-public-url` as an [admin command](#first-installation) if `/ting/login` on `TING_PORT` is answered with `404`.
+3. Open the new rule for this machine only: add `allow 127.0.0.1; deny all;` to `location /ting/`, and reload the proxy. Then run this on the server. If the name does not lead to this machine from here, add `--resolve example.com:443:127.0.0.1` to each `curl`.
+
+```sh
+# Check through the proxy.
+PUBLIC_URL=https://example.com/ting
+(
+set -eux
+test "$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$PUBLIC_URL/")" = "303 $PUBLIC_URL/login"
+test "$(curl -sS -o /dev/null -w '%{http_code}' "$PUBLIC_URL/login")" = 200
+curl -sS "$PUBLIC_URL/api/session" | grep -q '"initialized":true'
+curl -sS "$PUBLIC_URL/v1/models" | grep -q invalid_api_key
+test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{}' "$PUBLIC_URL/v1/messages")" = 401
+echo "OK: the console, the admin API and the inference API answer through the proxy"
+)
+```
+
+4. Remove `allow` and `deny` again when you [open the ingress](#close-and-open-the-ingress), and sign in once through the public address.
 
 ### Return to a release from before HTTP ingress
 
@@ -360,7 +391,8 @@ The old release reads the present files. No data is restored, so nothing is lost
 1. [Activate](#activate) with the **old** release as `REVISION` and the **new** recovery point as `SET`.
 2. *Before HTTP ingress only:* [restore the old settings](#return-to-a-release-from-before-http-ingress). Set the public URL now if that was not done before "Stop and save", and correct `/etc/ting-router.env`.
 3. [Start and check](#start-and-check) the old release, with the prefix of its public URL as `BASE_PATH`. The rollback is not finished before that. *Before HTTP ingress only:* check the port for the proxy too, as described there.
-4. [Open the ingress](#close-and-open-the-ingress). *Before HTTP ingress only:* with the old proxy rule, not the one that was closed.
+4. If the old release [needs the prefix](#return-to-a-release-that-needs-the-prefix), change the proxy rule and check through the proxy.
+5. [Open the ingress](#close-and-open-the-ingress). *Before HTTP ingress only:* with the old proxy rule, not the one that was closed.
 
 ### Rollback to another schema
 
@@ -436,8 +468,9 @@ EOF
 4. Install the unit files of the old release if they differ, and run `sudo systemctl daemon-reload`. Do not replace `/etc/ting-router.env` with the sample; change single lines.
 5. *Before HTTP ingress only:* [restore the old settings](#return-to-a-release-from-before-http-ingress). A recovery point that the old release made itself never contains a LAN address, but its public URL can be missing or out of date. Set the HTTPS address that the proxy serves now, and correct `/etc/ting-router.env`.
 6. [Start and check](#start-and-check) the old release, with the prefix of its public URL as `BASE_PATH`. *Before HTTP ingress only:* check the port for the proxy too, as described there.
-7. **Before you open the ingress,** sign in through the SSH tunnel. Check the outgoing proxy, change the password, and revoke keys again if they were withdrawn for a reason. Nobody is signed in after a restore. Bootstrap tokens and the sign-ins of [accounts](accounts.md) are never in a backup.
-8. [Open the ingress](#close-and-open-the-ingress). *Before HTTP ingress only:* with the old proxy rule, not the one that was closed.
+7. **Before you open the ingress,** sign in through the SSH tunnel. Check the outgoing proxy, change the password, and revoke keys again if they were withdrawn for a reason. Nobody is signed in after a restore. The sign-ins of [accounts](accounts.md) are never in a backup.
+8. If the old release [needs the prefix](#return-to-a-release-that-needs-the-prefix), change the proxy rule and check through the proxy.
+9. [Open the ingress](#close-and-open-the-ingress). *Before HTTP ingress only:* with the old proxy rule, not the one that was closed.
 
 The quarantined files belong to the newer release. Keep them until you are sure that nothing in them is needed.
 
@@ -543,7 +576,7 @@ Everything ran on one x86-64 machine with Ubuntu 24.04, on loopback, with synthe
 | --- | --- |
 | Command blocks of this page | As written, on temporary directories, with the real server and stand-ins for `sudo`, `systemctl`, `useradd`, and `npm` (`tests/runtime/runbook.test.ts`): repeated upgrades, rollbacks with the same and another schema, failed backups, a wrong key, and the move of the history |
 | The same blocks with a real `npm ci` and build, separate users, and a real mount | In a private mount namespace of an ordinary user, with stand-ins for `sudo` and `systemctl`. The upgrade came from an earlier development version with an older schema of `ting.db` |
-| nginx sample from the README | nginx 1.24.0: `/ting`, `/tools/ting`, and the domain root |
+| nginx samples from the README | nginx 1.24.0: `/ting` with the path kept, `/ting-router` with the prefix removed, over HTTP and HTTPS (`tests/integration/nginx.test.ts` and `tests/runtime/management.test.ts`, only where nginx is installed). "Check through the proxy" ran against them too |
 | Caddy sample from the README | Caddy 2.6.2: `/ting` |
 | [Proxy rules for a release from before HTTP ingress](#return-to-a-release-from-before-http-ingress) | The same nginx and Caddy with commit `390df25`: `/ting`, API requests only |
 | Unit and drop-in | Syntax with `systemd-analyze verify`. The process settings (environment, start, restart, stop, `UMask=`) and the two checks of the drop-in ran in temporary units of a user's systemd |

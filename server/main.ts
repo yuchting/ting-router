@@ -40,7 +40,7 @@ if (config.tlsProxyPort !== null) {
   console.log(`The TLS proxy listener is on 127.0.0.1 port ${config.tlsProxyPort}.`);
 }
 if (!new AdminAuth(db).isInitialized()) {
-  console.log("No admin password is set. On this machine run: npm run admin -- bootstrap-token");
+  console.log("No admin password is set. Open the console in a browser and set one now. Until then, everybody who can open it can do that.");
 }
 
 let stopping = false;

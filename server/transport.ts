@@ -1,6 +1,6 @@
 import type { IncomingMessage } from "node:http";
 import { isIP } from "node:net";
-import type { PublicBaseUrl } from "../shared/mount.ts";
+import { InvalidPublicUrlError, parsePublicBaseUrl, type PublicBaseUrl } from "../shared/mount.ts";
 
 /** The listener that accepted a connection. Clients cannot influence this. */
 export type Ingress = "direct" | "tls-proxy";
@@ -9,11 +9,12 @@ export type Ingress = "direct" | "tls-proxy";
  * How a request reached this server. Without trust, neither API keys nor admin
  * access are possible. `origins` are the only browser origins that may use
  * admin access over it, first the one that was most likely opened. There can
- * be none.
+ * be none. `setupOrigins` may ask for the state and do the first setup, and
+ * nothing else: no session is ever issued to an origin that is only there.
  */
-export type Transport = { trusted: false } | { trusted: true; origins: readonly string[] };
+export type Transport = { trusted: false } | { trusted: true; origins: readonly string[]; setupOrigins: readonly string[] };
 
-const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+export const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 /**
  * The main listener accepts plain HTTP from everywhere. Whether it is reachable,
@@ -24,23 +25,49 @@ const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
  * - always the loopback address that was opened, for recovery at /setup.
  * - without a public URL, any IP address that was opened. Names are left out,
  *   because everybody can point a name of their own at this server.
+ * - at the first run, with neither a password nor a public URL, the address that
+ *   was opened, whatever it is, but only for the setup. No session exists then,
+ *   and whoever comes first may set the password anyway.
  *
- * Forwarding headers are never read here. The listener for TLS proxies keeps its
- * own contract: the proxy has to state that the client used HTTPS.
+ * Forwarding headers are read only at the first run. The listener for TLS proxies
+ * keeps its own contract: the proxy has to state that the client used HTTPS.
  */
-export function classifyTransport(req: IncomingMessage, ingress: Ingress, publicUrl: PublicBaseUrl | null, port: number): Transport {
+export function classifyTransport(req: IncomingMessage, ingress: Ingress, publicUrl: PublicBaseUrl | null, port: number, firstRun: boolean): Transport {
   if (ingress === "tls-proxy") {
     const isStated = isLoopback(req.socket.remoteAddress) && isLoopback(req.socket.localAddress) && req.headers["x-forwarded-proto"] === "https";
-    return isStated && publicUrl?.origin.startsWith("https:") ? { trusted: true, origins: [publicUrl.origin] } : { trusted: false };
+    return isStated && publicUrl?.origin.startsWith("https:") ? { trusted: true, origins: [publicUrl.origin], setupOrigins: [publicUrl.origin] } : { trusted: false };
   }
   const opened = addressOpened(req.headers.host, port);
   const origins = opened && (!publicUrl || LOOPBACK_HOSTNAMES.has(opened.hostname)) ? [opened.origin] : [];
   if (publicUrl) origins.push(publicUrl.origin);
-  return { trusted: true, origins };
+  return { trusted: true, origins, setupOrigins: firstRun ? firstRunOrigins(req) : origins };
 }
 
 export function allowsAdmin(transport: Transport): boolean {
   return transport.trusted && transport.origins.length > 0;
+}
+
+/** Whether the login page has a form here: to sign in, or for the first setup. */
+export function allowsLoginPage(transport: Transport): boolean {
+  return transport.trusted && transport.setupOrigins.length > 0;
+}
+
+/**
+ * The address in the browser, by the proxy's headers or else by Host. Without
+ * X-Forwarded-Proto the scheme is not known, so both are possible. A list or a
+ * malformed value gives none. The browser's Origin still has to match exactly.
+ */
+function firstRunOrigins(req: IncomingMessage): string[] {
+  const { host, "x-forwarded-host": forwardedHost = host, "x-forwarded-proto": proto } = req.headers;
+  const address = String(forwardedHost);
+  if (address.includes("/")) return [];
+  const schemes = proto === undefined ? ["http", "https"] : proto === "http" || proto === "https" ? [proto] : [];
+  try {
+    return schemes.map((scheme) => parsePublicBaseUrl(`${scheme}://${address}`).origin);
+  } catch (error) {
+    if (error instanceof InvalidPublicUrlError) return [];
+    throw error;
+  }
 }
 
 /** The Host header, if it is exactly an IP address or localhost with the port of this server. */

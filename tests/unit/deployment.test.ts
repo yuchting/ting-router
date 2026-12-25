@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
 import { loadConfig } from "../../server/config.ts";
+import { RESET_COMMAND } from "../../shared/pages.ts";
 
 const root = new URL("../../", import.meta.url);
 const read = (name: string) => readFileSync(new URL(name, root), "utf8");
@@ -66,10 +67,18 @@ test("the drop-in for a history volume names the directory of the environment fi
   assert.ok(read("docs/deployment.md").includes(`TING_HISTORY_DIR=${history}`));
 });
 
-test("the proxy samples use the main port and keep the path", () => {
+test("the proxy samples use the main port", () => {
   const readme = read("README.md");
-  for (const language of ["nginx", "caddy"]) {
-    const [, sample] = new RegExp(`^\`\`\`${language}\\n(.*?)^\`\`\``, "ms").exec(readme)!;
-    assert.match(sample!, new RegExp(`127\\.0\\.0\\.1:${config.port}(?:;|$)`, "m"));
-  }
+  const samples = (language: string) => [...readme.matchAll(new RegExp(`^\`\`\`${language}\\n(.*?)^\`\`\``, "gms"))].map(([, sample]) => sample!);
+  const [kept, removed, ...others] = samples("nginx");
+  assert.deepEqual([others.length, samples("caddy").length], [0, 1]);
+  assert.match(kept!, new RegExp(`proxy_pass http://127\\.0\\.0\\.1:${config.port};`));
+  assert.match(removed!, new RegExp(`proxy_pass http://127\\.0\\.0\\.1:${config.port}/;`));
+  assert.match(samples("caddy")[0]!, new RegExp(`127\\.0\\.0\\.1:${config.port} \\{$`, "m"));
+});
+
+test("no step needs a token, and the reset command of the login page is the one of the README and of sop.sh", () => {
+  for (const name of ["README.md", "docs/deployment.md", "sop.sh", "server/cli.ts", "server/main.ts", "components/bootstrap-form.tsx", "server/recovery-page.ts"]) assert.doesNotMatch(read(name), /bootstrap[- ]token/i, name);
+  assert.ok(read("README.md").includes(`\`\`\`sh\n${RESET_COMMAND}\n\`\`\``));
+  assert.ok(read("sop.sh").includes(RESET_COMMAND.replace("./sop.sh ", "")));
 });

@@ -71,7 +71,7 @@ export async function startTing(options: StartOptions = {}): Promise<TestInstanc
   const db = openDatabase(join(dir.path, "ting.db"));
   const auth = new AdminAuth(db);
   if (options.bootstrapped ?? true) {
-    await auth.bootstrap({ token: auth.issueBootstrapToken(), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD });
+    await auth.bootstrap({ initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD });
   }
   const renderer: Renderer = options.renderer ?? {
     page: async (_req, res, page) => void res.end(`page ${page.path}`),

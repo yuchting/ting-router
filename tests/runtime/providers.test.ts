@@ -105,7 +105,7 @@ async function openPage(path: string): Promise<{ page: Page; problems: string[] 
   await page.goto(`${origin + mount}/login`);
   await page.getByLabel("Password").fill(PASSWORD);
   await page.getByRole("button", { name: "Sign in" }).click();
-  await page.waitForURL(`${origin + mount}/`);
+  await page.waitForURL(`${origin + mount}/management`);
   await page.goto(`${origin + mount}${path}`);
   return { page, problems };
 }
@@ -127,7 +127,7 @@ before(async () => {
   publicProxy = await startProxy(() => `http://127.0.0.1:${tlsPort}`, () => mount, certificate);
   browser = await chromium.launch(launchOptions());
   await start();
-  const input = { token: await cli("bootstrap-token"), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
+  const input = { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
   assert.equal((await new Client(origin).send("POST", "/api/bootstrap", input)).status, 200);
   secret = (await (await signedIn()).send("POST", "/api/keys", { name: "sdk" })).json.secret;
 });

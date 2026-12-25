@@ -5,10 +5,13 @@ export interface PageInfo {
   label: string;
 }
 
+/** The first page of the console. The mount root itself only leads here or to the login page. */
+export const HOME_PATH = "/management";
+
 // Every page is a single segment below the mount root. Document-relative
 // asset and link URLs depend on this; use query parameters for detail views.
 export const PAGES: readonly PageInfo[] = [
-  { path: "/", label: "Overview" },
+  { path: HOME_PATH, label: "Overview" },
   { path: "/endpoint", label: "Endpoint" },
   { path: "/keys", label: "API keys" },
   { path: "/providers", label: "Providers" },
@@ -25,6 +28,9 @@ export const PAGES: readonly PageInfo[] = [
 
 export const LOGIN_PATH = "/login";
 
+/** For the help of the login pages, from the top of the checkout. */
+export const RESET_COMMAND = "./sop.sh reset-admin-password --confirm";
+
 /** Internal header carrying PageContext from the Node boundary to Next. */
 export const CONTEXT_HEADER = "x-ting-context";
 
@@ -38,5 +44,5 @@ export interface PageContext {
 
 /** Link relative to the current page, valid under every mount. */
 export function relativeHref(path: string): string {
-  return path === "/" ? "./" : `.${path}`;
+  return `.${path}`;
 }

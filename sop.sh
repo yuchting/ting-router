@@ -6,13 +6,17 @@
 set -euo pipefail
 umask 077
 
-USAGE='Usage: ./sop.sh status | start | stop | restart | build
+USAGE='Usage: ./sop.sh status | start | stop | restart | build | reset-admin-password --confirm
 
   status   Show the running release, the source, the paths, the last log lines, and the health
   start    Build the current source if needed, and start it
   stop     End the server gracefully; SIGKILL only after TING_SOP_STOP_TIMEOUT seconds
   restart  Build first, back up the database, then switch; returns to the earlier release if the new one fails
-  build    Only build the current source; the running server is not touched'
+  build    Only build the current source; the running server is not touched
+
+  reset-admin-password --confirm
+           Remove the admin password and end all sessions, also while the server runs. Then
+           everybody who can open the console can set a new password, so do it at once'
 
 # What the server reads, and what only this script reads. No other name is allowed in .env.
 SERVER_NAMES=(TING_HOST TING_PORT TING_TLS_PROXY_PORT TING_DATA_DIR TING_HISTORY_DIR TING_KEY_FILE TING_PRIVATE_UPSTREAMS)
@@ -465,20 +469,19 @@ launch() { # <id> <settings...>
 }
 
 report_started() { # <settings...>
-  local host name command=''
+  local host
   host=$(probe_host "$@")
   if [[ $host == *:* ]]; then host="[$host]"; fi
   say "Running: release $ID, PID $LAUNCHED_PID, http://$host:$(value_of TING_PORT "$@")"
   say "Log: $LOG"
   # The server says so at every start until the first password was set.
   if grep -q 'No admin password is set' < <(log_since_launch); then
-    for name in TING_DATA_DIR TING_HISTORY_DIR TING_KEY_FILE; do command+="$name=$(printf %q "$(value_of "$name" "$@")") "; done
     say
     say "Next steps:"
-    say "1. Create the one-time bootstrap token:"
-    say "   (cd $(printf %q "$SOP_HOME/current") && ${command}npm run admin -- bootstrap-token)"
-    say "2. Open http://$host:$(value_of TING_PORT "$@")/setup"
-    say "3. Enter the token, the initial password 123456, and a new password. The change is mandatory."
+    say "1. Open http://$host:$(value_of TING_PORT "$@")/ or the address of your reverse proxy in a browser."
+    say "   If a public URL is configured already, open that one, or on this machine http://$host:$(value_of TING_PORT "$@")/setup."
+    say "2. Enter the first login password shown there, and a new password. The change is mandatory."
+    say "Do it now: until then, everybody who can open the console can set the password."
   fi
 }
 
@@ -617,8 +620,29 @@ cmd_status() {
   return "$code"
 }
 
+# The database is the one of TING_DATA_DIR, as for start. The release that uses it does the work, because the command
+# refuses a file with the schema of another release.
+cmd_reset_admin_password() {
+  need_node
+  lock
+  local data running dir
+  data=$(value_of TING_DATA_DIR "${TARGET[@]}")
+  if find_running; then
+    running=$(value_of TING_DATA_DIR "${RUN_SETTINGS[@]}")
+    [[ $running == "$data" ]] || die "The running server uses the data in $running, but the settings name $data. Nothing was changed. To choose one, set TING_DATA_DIR for this command, or stop the server first."
+  fi
+  dir=$RELEASES/${RUN_ID:-$(linked current)}
+  if [[ ! -f $dir/.sop-release ]]; then
+    # Started with npm start.
+    dir=$ROOT
+    [[ -d $ROOT/node_modules ]] || die "There is no release, and no node_modules in $ROOT. Run ./sop.sh start, or npm ci, first."
+  fi
+  grep -q reset-admin-password "$dir/server/cli.ts" || die "Release ${dir##*/} cannot do this yet. Run ./sop.sh restart first."
+  (cd "$dir" && with_settings "${TARGET[@]}" -- node server/cli.ts reset-admin-password --confirm < /dev/null 9>&-) || die "The admin password was not reset."
+}
+
 main() {
-  if [[ $# != 1 || ! $1 =~ ^(status|start|stop|restart|build)$ ]]; then
+  if [[ $* != "reset-admin-password --confirm" || $# != 2 ]] && [[ $# != 1 || ! $1 =~ ^(status|start|stop|restart|build)$ ]]; then
     printf '%s\n' "$USAGE" >&2
     exit 2
   fi
@@ -629,7 +653,7 @@ main() {
   ROOT=${ROOT%/*}
   RUN_PID='' RUN_ID='' STALE_PID='' RUN_SETTINGS=() BACKUP=''
   load_settings
-  "cmd_$1"
+  "cmd_${1//-/_}"
 }
 
 # On one line, so that an edit of this file during a long build changes nothing.

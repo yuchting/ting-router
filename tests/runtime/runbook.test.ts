@@ -195,7 +195,7 @@ test("the deployment guide works as written", async (t) => {
     assert.match(check(revisions.first, ""), new RegExp(`written and read: ${DATA}/history.db`));
     cli("set-public-url", "https://example.com/ting");
     const client = new Client(`http://127.0.0.1:${port}/ting`);
-    assert.equal((await client.send("POST", "/api/bootstrap", { token: cli("bootstrap-token"), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
+    assert.equal((await client.send("POST", "/api/bootstrap", { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
     await client.login();
     const { id } = (await client.send("POST", "/api/providers", { name: "one", format: "openai-chat", baseUrl: `${upstream.origin}/v1`, apiKey: PROVIDER_KEY })).json.provider;
     await client.send("PUT", `/api/providers/${id}/models`, { models: [{ upstreamModel: "real-model", alias: "chat" }] });
@@ -399,5 +399,5 @@ test("the unit and its drop-in are valid for systemd, and the drop-in is really 
 
 test("the guide can be copied: blocks with a here-document are not indented", () => {
   for (const [, indent] of guide.matchAll(/^( *)EOF$/gm)) assert.equal(indent, "");
-  assert.equal(blocks.size, 13);
+  assert.equal(blocks.size, 15);
 });

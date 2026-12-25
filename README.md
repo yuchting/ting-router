@@ -11,7 +11,7 @@ It runs as a single Node.js process backed by SQLite, exposing OpenAI- and Anthr
 - **Ordered Combos and session-pinned Context Modifiers**: Alias an ordered fallback list of models under one public name; once output starts, a Combo never switches models. Context Modifier profiles, immutable revisions, and per-session pinning are active (built-in compression rules are not included in this release).
 - **Runtime public URL and path prefix**: Serve the same build at `/`, `/ting`, or another prefix, and switch at runtime from `/setup`, Settings, or the CLI. `/setup` stays reachable at the server root for recovery.
 - **Usage, pricing, and bounded logs**: Tracks requests and individual Combo attempts separately, estimates costs from versioned USD prices you enter (reporting unknown counts and prices as unknown, never zero), records a structured Console log, and stores opt-in redacted Detail logs in a separate `history.db`.
-- **Security and egress control**: Single-admin password auth with a one-time bootstrap token, scoped inference API keys, AES-256-GCM encrypted credentials using a separate `provider.key` file, response credential-leak protection, and an optional global SOCKS5 or HTTPS outgoing proxy with no direct fallback.
+- **Security and egress control**: Single-admin password auth with a mandatory change of the initial password, scoped inference API keys, AES-256-GCM encrypted credentials using a separate `provider.key` file, response credential-leak protection, and an optional global SOCKS5 or HTTPS outgoing proxy with no direct fallback.
 
 ## Requirements
 
@@ -68,6 +68,7 @@ cp deploy/.env_example .env
 | `start` | Builds if needed, starts, and waits until healthy. Refuses and points to `restart` if an older release is running. |
 | `restart` | Builds while the old release keeps serving, backs up `ting.db` and the key file, then switches. Restarts the earlier release and fails if the new one is not healthy. |
 | `stop` | Lets the server finish. Sends `SIGKILL` after 30 seconds, reports it, and fails. |
+| `reset-admin-password --confirm` | [Removes a lost admin password](#reset-the-admin-password). |
 | `status` | Shows release, source, paths, log, and health. Exits `0` if healthy, `3` if stopped, and `1` on error or no response. |
 
 The other commands exit `0` or `1`, and wrong usage exits `2`. Only one command runs at a time; a second one is refused.
@@ -135,7 +136,7 @@ TING_DATA_DIR="$DATA" npm run admin -- restore "$STATE/backups/BACKUP/ting.db" -
 
 Pass `TING_KEY_FILE` too if customized, and set `STATE` to `TING_SOP_HOME` if used.
 
-**Before checking out an older source, stop the server with the current `sop.sh` and export `TING_DATA_DIR=/PATH/OF/THE/DATA` (absolute).** Older versions do not read `.env` and default to `~/.local/share/ting-router`. If rolling back to commit `390df25` or older (before HTTP ingress), follow [Return to a release from before HTTP ingress](docs/deployment.md#return-to-a-release-from-before-http-ingress) and also export `TING_TLS_PROXY_PORT`, `TING_PORT`, and `TING_HOST=127.0.0.1`. Then check out the commit listed in `manifest` (plus any uncommitted changes saved in `data/releases/RELEASE`) and run `./sop.sh start`.
+**Before checking out an older source, stop the server with the current `sop.sh` and export `TING_DATA_DIR=/PATH/OF/THE/DATA` (absolute).** Older versions do not read `.env` and default to `~/.local/share/ting-router`. If rolling back to commit `390df25` or older (before HTTP ingress), follow [Return to a release from before HTTP ingress](docs/deployment.md#return-to-a-release-from-before-http-ingress) and also export `TING_TLS_PROXY_PORT`, `TING_PORT`, and `TING_HOST=127.0.0.1`. **Behind a proxy that removes the prefix, commit `ab9ef71` and older need [a rule that keeps it](docs/deployment.md#return-to-a-release-that-needs-the-prefix).** Then check out the commit listed in `manifest` (plus any uncommitted changes saved in `data/releases/RELEASE`) and run `./sop.sh start`.
 
 ## Network access and encryption
 
@@ -147,41 +148,41 @@ ting-router speaks plain HTTP and does not terminate TLS itself. It binds to `12
 | [HTTPS reverse proxy](#https-with-a-reverse-proxy) on the same host | Keep `TING_HOST=127.0.0.1`, proxy to `TING_PORT`, and set an `https://` public URL |
 | [Plain HTTP in a LAN](#plain-http-in-a-lan) | Set `TING_HOST` to a LAN IP, `0.0.0.0`, or `::`, and preferably set an `http://` public URL |
 
-**Over plain HTTP, anyone on the network path can read and modify passwords, sessions, bootstrap tokens, API keys, prompts, and answers.** Use HTTPS or an SSH tunnel on any network you do not fully trust, and never expose the port directly to the internet. The server cannot inspect whether a reverse proxy uses TLS, so it does not refuse plain HTTP or warn about it.
+**Over plain HTTP, anyone on the network path can read and modify passwords, sessions, API keys, prompts, and answers.** Use HTTPS or an SSH tunnel on any network you do not fully trust, and never expose the port directly to the internet. The server cannot inspect whether a reverse proxy uses TLS, so it does not refuse plain HTTP or warn about it.
 
 Admin mutations, sign-in, and setup require an exact matching `Origin` header (browsers send this automatically):
 
 | Public URL | Accepted browser origins |
 | --- | --- |
+| not set, no admin password yet | The address that was opened, whatever it is, for the [first run](#first-run) |
 | not set | `http://` with `TING_PORT` and any IP address of the server or `localhost` |
 | set | The public URL's origin, plus `http://` loopback (`127.0.0.1`, `localhost`, `[::1]`) with `TING_PORT` for [recovery](#recovery) |
 
-- `Forwarded` and `X-Forwarded-*` headers never change accepted origins, redirects, or cookies.
+- At the first run only, `X-Forwarded-Host` and `X-Forwarded-Proto` tell which address was opened. Each must be one plain value; a list is refused. Later they change nothing. The browser's `Origin` has to match in any case.
+- `X-Forwarded-Prefix` and `X-Ting-Original-Uri` only say what the proxy [did to the path](#what-the-proxy-says-about-the-path). They never replace a configured prefix and never give access.
+- `Forwarded` and `X-Forwarded-For` are never used, also not to tell visitors apart.
 - The session cookie is `Secure` over the configured `https://` address and non-`Secure` over plain HTTP.
 - Inference API keys work at any address that reaches the port.
 
 ## First run
 
-The initial password is `123456`. It cannot sign in directly: it is accepted once alongside a one-time bootstrap token generated on the server (valid for 30 minutes).
+Open the console in a browser, directly or through your [reverse proxy](#public-base-url-and-reverse-proxy). Nothing has to be prepared on the server.
 
-1. Create a bootstrap token on the server:
+1. The page shows `First login password: 123456`. Enter it, and choose a new password (12–256 characters). `123456` never signs anybody in; it is accepted only together with a new password.
+2. Check the public base URL. It is filled in with the address in your browser, including port and path prefix. The loopback default, such as `http://127.0.0.1:9175`, is not stored, so the other addresses of the server go on working.
+3. Sign in with the new password.
 
-   ```sh
-   npm run admin -- bootstrap-token
-   ```
+The password and the public URL are stored together, and only once: if two browsers try at the same time, one of them wins. The address that was opened is accepted for this setup only; signing in follows the [table above](#network-access-and-encryption). Afterwards the hint is gone, and `123456` is refused.
 
-2. On a remote server, open an SSH tunnel keeping the local port equal to `TING_PORT`:
+**Until the password is set, everybody who can open the console can set it, take over the instance, and use what is stored in it.** This is so on a local, LAN, or public address alike. Set it right after the first start. If somebody else was faster, [reset it](#reset-the-admin-password).
 
-   ```sh
-   ssh -L 9175:127.0.0.1:9175 user@server
-   ```
+On a remote server that listens on loopback only, open an SSH tunnel keeping the local port equal to `TING_PORT`, then open `http://127.0.0.1:9175`:
 
-3. Open `http://127.0.0.1:9175/setup`, enter the token, `123456`, and a new password (12–256 characters).
-4. Sign in and configure the public base URL.
+```sh
+ssh -L 9175:127.0.0.1:9175 user@server
+```
 
-On a trusted LAN without a tunnel, `http://192.168.1.4:9175/setup` works directly over plain HTTP.
-
-**Behind an HTTPS proxy, set the public URL before opening `/setup` through the proxy** (forwarding headers are not trusted):
+If there is a password but no public URL, a host name cannot be used for signing in. Open the console at an IP address of the server, or set the URL on the server:
 
 ```sh
 npm run admin -- set-public-url https://example.com/ting
@@ -191,8 +192,20 @@ Run CLI commands as the same user and with the same `TING_DATA_DIR`, `TING_HISTO
 
 ```sh
 cd data/current
-TING_DATA_DIR=/PATH/OF/THE/DATA TING_HISTORY_DIR=/PATH/OF/THE/HISTORY npm run admin -- bootstrap-token
+TING_DATA_DIR=/PATH/OF/THE/DATA TING_HISTORY_DIR=/PATH/OF/THE/HISTORY npm run admin -- reset-public-url
 ```
+
+### Reset the admin password
+
+On the server, at the top of the checkout:
+
+```sh
+./sop.sh reset-admin-password --confirm
+```
+
+This removes the password and ends all admin sessions, also while the server runs. The public URL, providers, accounts, API keys, and usage stay, and API keys go on working. Then open the console: it is in the state of the [first run](#first-run) again, **also for everybody else who can open it, so set a new password at once**.
+
+The command uses the database that `start` would use, from `.env` and exported variables. It refuses if a server started by `sop.sh` uses another data directory, and it never creates or upgrades a database: if there is none, or its schema is not that of the release in use, nothing is changed. A first setup or sign-in that is under way at that moment is refused with `access_changed` or as a wrong password. Without `sop.sh`, run `npm run admin -- reset-admin-password --confirm` with the settings of the server; for systemd, see [Admin commands](docs/deployment.md#first-installation).
 
 ## Public base URL and reverse proxy
 
@@ -200,14 +213,23 @@ Configure the full URL (for example `https://example.com`, `https://example.com/
 
 ### HTTPS with a reverse proxy
 
-Run the proxy on the same machine, keep `TING_HOST=127.0.0.1`, and forward to `TING_PORT`. The proxy must **keep the path unchanged** (prefix-stripping proxies are not supported). DNS, TLS certificates, and proxy rules are yours to manage; do not serve the same path over plain HTTP.
+Run the proxy on the same machine, keep `TING_HOST=127.0.0.1`, and forward to `TING_PORT`. The proxy can **keep the path unchanged**, or [remove the prefix and name it](#a-proxy-that-removes-the-prefix). DNS, TLS certificates, and proxy rules are yours to manage; do not serve the same path over plain HTTP.
 
 nginx, inside the `ssl` `server` block:
 
 ```nginx
+location = /ting {
+    absolute_redirect off;              # stay on the origin that the browser has opened
+    if ($request_uri !~ "^/ting(\?|$)") { return 400; }  # only this spelling, see below
+    return 308 /ting/$is_args$args;
+}
 location /ting/ {
     proxy_pass http://127.0.0.1:9175;   # no trailing slash: keep the path
-    proxy_set_header Host $http_host;   # recommended, see below
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Prefix /ting;
+    proxy_set_header X-Ting-Original-Uri $request_uri;  # needed next to X-Forwarded-Prefix, see below
     proxy_http_version 1.1;
     proxy_buffering off;                # deliver streams immediately
     proxy_read_timeout 1h;
@@ -219,10 +241,62 @@ Caddy, inside an HTTPS site block:
 
 ```caddy
 @ting path /ting /ting/*
-reverse_proxy @ting 127.0.0.1:9175
+reverse_proxy @ting 127.0.0.1:9175 {
+    header_up X-Forwarded-Prefix /ting
+    header_up X-Ting-Original-Uri {http.request.orig_uri}
+}
 ```
 
-Passing `Host $http_host` lets the Accounts page show accurate origin info before starting a sign-in flow. If the proxy runs on another host, protect the plain-HTTP hop (for example, with a VPN).
+The `X-Forwarded-*` and `X-Ting-Original-Uri` lines are needed for the first run through the proxy. Rules without any of them work once a public URL is configured. **A rule that keeps the path must not send `X-Forwarded-Prefix` alone:** that means the prefix was removed, and every page is then answered with `404`. Passing `Host $http_host` lets the Accounts page show accurate origin info before starting a sign-in flow. If the proxy runs on another host, protect the plain-HTTP hop (for example, with a VPN).
+
+#### A proxy that removes the prefix
+
+This nginx example serves `/ting-router/` and passes the path on without it. It works in `server` blocks with and without `ssl`, on any port:
+
+```nginx
+location = /ting-router {
+    absolute_redirect off;              # stay on the origin that the browser has opened
+    if ($request_uri !~ "^/ting-router(\?|$)") { return 400; }  # only this spelling, see below
+    return 308 /ting-router/$is_args$args;
+}
+location ^~ /ting-router/ {
+    proxy_pass http://127.0.0.1:9175/;  # the trailing slash removes the prefix
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Prefix /ting-router;
+    proxy_set_header X-Ting-Original-Uri $request_uri;  # the address before nginx decodes it
+    proxy_redirect default;
+    proxy_redirect ~^/(?!ting-router(?:/|$))(.*)$ /ting-router/$1;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    gzip off;
+    proxy_read_timeout 1h;
+    client_max_body_size 16m;
+}
+```
+
+- **Set these five headers to fixed values or nginx variables, as shown.** `proxy_set_header` replaces what the client sent. Do not append to them, and do not pass on the client's own.
+- `X-Forwarded-Prefix` must be one path that follows the [URL rules](#plain-http-in-a-lan), equal to the prefix of the public URL. Without a public URL, any other value is answered with `bad_prefix`; with one, a path without the right prefix gets `404`.
+- The server's own redirects already contain the prefix. The second `proxy_redirect` changes only those that do not.
+- `/setup` is not available through such a proxy.
+
+#### What the proxy says about the path
+
+The server never concludes from the path itself whether a proxy has removed the prefix. The headers decide:
+
+| Headers | Meaning |
+| --- | --- |
+| neither | The path is complete: no proxy, or one that keeps the path. |
+| `X-Forwarded-Prefix` alone | The proxy has removed this prefix. |
+| `X-Ting-Original-Uri` too | The address as the browser has sent it. The received path must be the same, or the same without the prefix. Everything else is refused with `bad_original_uri`. |
+
+If a public URL is configured, an `X-Forwarded-Prefix` that differs from its prefix is ignored, and the path has to be complete.
+
+**`X-Ting-Original-Uri` is the one line to add to older rules that remove the prefix:** `proxy_set_header X-Ting-Original-Uri $request_uri;`. When nginx removes a prefix, it first decodes the path and resolves `//`, `/./`, and `/../`, so the server cannot see that `/ting-router//login` or `/ting-router/%6cogin` was requested. With the line, only the plain spelling of a page or API path that nginx passes on is accepted, as without a proxy. Rules without it go on working, but **not with the same guarantee**: other spellings that nginx turns into a valid path are then served too. Sign-in, `Origin` checks, and API keys are the same in both cases. The query is passed on as it was sent, in any encoding.
+
+**The redirect from the mount root is the work of nginx alone.** The server never sees that request, so `X-Ting-Original-Uri` cannot check it. nginx compares the decoded path with `location = /ting-router` too, so `//ting-router` or `/%74ing-router` also ends there. The `if` line looks at the address as it was sent: `/ting-router`, with or without a query, is redirected on the same origin, and every other spelling gets `400` without a redirect. The first example does the same for `/ting`. Without a `location = /ting`, nginx adds the slash itself, with `301` and for every spelling that it decodes to `/ting`. This exception opens neither a page nor the API; the request that follows is checked like any other.
 
 #### The extra listener for TLS proxies
 
@@ -231,7 +305,7 @@ Installations using `TING_TLS_PROXY_PORT` continue to work unchanged. That liste
 ### Plain HTTP in a LAN
 
 1. Set `TING_HOST` to the server's LAN IP (or `0.0.0.0` / `::`), restart, and restrict the port to the LAN in your firewall.
-2. Optionally set the public URL to the client-facing address, such as `http://192.168.1.4:9175/ting` or `http://router.lan:9175`. Without it, the console shows loopback URLs and rejects non-IP hostnames.
+2. Optionally set the public URL to the client-facing address, such as `http://192.168.1.4:9175/ting` or `http://router.lan:9175`. Without it, the console shows loopback URLs and, after the [first run](#first-run), rejects non-IP hostnames.
 
 When an `https://` public URL is configured, admin sign-ins on the LAN IP are rejected, while API keys keep working.
 
@@ -239,7 +313,7 @@ URL rules:
 
 - Only `https://` and `http://` are accepted.
 - Path segments may contain letters, digits, `.`, `_`, `~`, and `-`. `_next`, `api`, `v1`, and `setup` are reserved. Encoded paths are rejected.
-- `/ting` redirects to `/ting/`; other pages have no trailing slash. After changing the prefix, the old prefix returns `404` with no redirect.
+- `/ting` redirects to `/ting/`, which leads to the login page or, with a session, to the console at `/ting/management`; pages have no trailing slash. After changing the prefix, the old prefix returns `404` with no redirect.
 
 ### Recovery
 
@@ -309,7 +383,7 @@ npm run admin -- backup /path/to/ting-backup.db
 npm run admin -- restore /path/to/ting-backup.db --accept-credential-rollback
 ```
 
-Both work online. Backups contain settings, password hash, API-key digests, Combos, context modifier profiles, pinned sessions, and prices — keep them private. They omit admin sessions, bootstrap tokens, and [sign-ins of accounts](docs/accounts.md#security-and-transport-guarantees) (sign in again after restore). Provider credentials are encrypted, and **`provider.key` is not included** — store a separate copy (see [Stored credentials](docs/providers.md#stored-credentials)).
+Both work online. Backups contain settings, password hash, API-key digests, Combos, context modifier profiles, pinned sessions, and prices — keep them private. They omit admin sessions and [sign-ins of accounts](docs/accounts.md#security-and-transport-guarantees) (sign in again after restore). Provider credentials are encrypted, and **`provider.key` is not included** — store a separate copy (see [Stored credentials](docs/providers.md#stored-credentials)).
 
 **Usage and logs live in `history.db`**, untouched by `backup`/`restore`. Use `backup-usage` and `restore-usage` for usage records (see [Backup of usage records](docs/usage.md#backup-of-usage-records)). Detail logs and the console log are not backed up.
 
@@ -329,8 +403,8 @@ If the server refuses its own database on startup, move `ting.db`, `ting.db-wal`
 
 ## Security notes
 
-- Passwords use scrypt after Unicode NFKC normalization (12–256 characters). Sessions, bootstrap tokens, and API keys are stored only as SHA-256 digests of 256-bit random values.
-- Admin sessions expire after 12 hours (or 2 hours idle); changing the password signs out all other sessions.
+- Passwords use scrypt after Unicode NFKC normalization (12–256 characters). Sessions and API keys are stored only as SHA-256 digests of 256-bit random values.
+- Admin sessions expire after 12 hours (or 2 hours idle); changing the password signs out all other sessions. **Logout** on the Settings page and **Sign out** in the sidebar end the session on the server too.
 - Inference API keys never grant admin access, and admin sessions never grant inference.
 - Credentials are encrypted at rest with AES-256-GCM and never returned to the browser. A [credential guard](docs/providers.md#what-providers-send-back) blocks verbatim credential echoes in provider errors and answers within documented limits.
 - Upstream requests omit client credentials, cookies, and client addresses. Session IDs are stored only as digests. Bodies are stored only when [detail logs](docs/usage.md#detail-logs) are turned on.

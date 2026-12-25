@@ -1,21 +1,28 @@
 import type { DatabaseSync } from "node:sqlite";
+import { assertAccessUnchanged, readAccessState, renewAccessRevision } from "./access-state.ts";
 import { transaction } from "./database.ts";
 import { AppError } from "./errors.ts";
-import { canonicalPassword, digest, hashPassword, randomToken, sameDigest, verifyPassword, type CanonicalPassword } from "./secrets.ts";
+import { canonicalPassword, digest, hashPassword, randomToken, verifyPassword, type CanonicalPassword } from "./secrets.ts";
 
 export const INITIAL_PASSWORD = "123456";
 export const SESSION_LIFETIME_MS = 12 * 3_600_000;
 const SESSION_IDLE_MS = 2 * 3_600_000;
 const SESSION_TOUCH_MS = 60_000;
 const MAX_SESSIONS = 20;
-const BOOTSTRAP_LIFETIME_MS = 30 * 60_000;
 const MIN_PASSWORD = 12;
 const MAX_PASSWORD = 256;
 
 export interface BootstrapInput {
-  token: string;
   initialPassword: string;
   newPassword: string;
+}
+
+/** Ties what a request commits to what it was allowed to do. */
+export interface Admission {
+  /** From readAccessState(), read before anything that the request was judged by. */
+  revision: string;
+  /** Judges the request again, by the state in which it commits. Throws if it is refused. */
+  confirm(): void;
 }
 
 export class AdminAuth {
@@ -31,43 +38,47 @@ export class AdminAuth {
     return this.passwordHash() !== null;
   }
 
-  /** Returns a new one-time token and invalidates any earlier one. */
-  issueBootstrapToken(): string {
-    const token = randomToken();
-    transaction(this.db, () => {
-      this.assertUninitialized();
-      this.db
-        .prepare("INSERT OR REPLACE INTO bootstrap_token (id, digest, expires_at) VALUES (1, ?, ?)")
-        .run(digest(token), this.now() + BOOTSTRAP_LIFETIME_MS);
-    });
-    return token;
-  }
-
   /**
-   * Sets the first real password. The token, the initial password and the
-   * replacement are checked together, so a session that only knows the initial
-   * password never exists.
+   * Sets the first real password. The initial password and its replacement are
+   * checked together, so a session that only knows the initial password never
+   * exists. The first caller wins, but never one from before a reset. What
+   * `alsoStore` writes is stored with the password or not at all.
    */
-  async bootstrap(input: BootstrapInput): Promise<void> {
+  async bootstrap(input: BootstrapInput, admission = this.admission(), alsoStore: () => void = () => undefined): Promise<void> {
     this.assertUninitialized();
-    this.assertBootstrapToken(input.token);
-    if (!sameDigest(digest(canonicalPassword(input.initialPassword)), digest(INITIAL_PASSWORD))) throw bootstrapRejected();
+    if (canonicalPassword(input.initialPassword) !== INITIAL_PASSWORD) throw bootstrapRejected();
     const password = canonicalPassword(input.newPassword);
     assertStrongPassword(password);
     const hash = await hashPassword(password);
     transaction(this.db, () => {
       this.assertUninitialized();
-      this.assertBootstrapToken(input.token);
+      this.assertAdmitted(admission);
+      // Earlier releases stored a one-time token here.
       this.db.exec("DELETE FROM bootstrap_token");
       this.db.prepare("INSERT INTO admin (id, password_hash, updated_at) VALUES (1, ?, ?)").run(hash, this.now());
+      alsoStore();
+    });
+  }
+
+  /**
+   * Removes the password and every session, which leads back to the first setup.
+   * Requests that are under way end without effect. Nothing else is changed.
+   * `check` runs first, in the same transaction.
+   */
+  reset(check: () => void = () => undefined): void {
+    transaction(this.db, () => {
+      check();
+      this.db.exec("DELETE FROM sessions; DELETE FROM bootstrap_token; DELETE FROM admin;");
+      renewAccessRevision(this.db, this.now());
     });
   }
 
   /** Verifies the password and issues a fresh session, revoking the ones presented. */
-  async login(password: string, presented: readonly string[] = []): Promise<{ token: string }> {
+  async login(password: string, presented: readonly string[] = [], admission = this.admission()): Promise<{ token: string }> {
     const hash = await this.verifiedHash(canonicalPassword(password));
     return transaction(this.db, () => {
       if (this.passwordHash() !== hash) throw invalidCredentials();
+      this.assertAdmitted(admission);
       for (const token of presented) this.logout(token);
       return { token: this.createSession() };
     });
@@ -98,7 +109,7 @@ export class AdminAuth {
   }
 
   /** Replaces the password, revokes every session and returns one new session. */
-  async changePassword(session: string, current: string, next: string): Promise<{ token: string }> {
+  async changePassword(session: string, current: string, next: string, admission = this.admission()): Promise<{ token: string }> {
     const currentPassword = canonicalPassword(current);
     const nextPassword = canonicalPassword(next);
     assertStrongPassword(nextPassword);
@@ -107,10 +118,21 @@ export class AdminAuth {
     const hash = await hashPassword(nextPassword);
     return transaction(this.db, () => {
       if (this.passwordHash() !== verified || this.findSession([session]) === null) throw invalidCredentials();
+      this.assertAdmitted(admission);
       this.db.prepare("UPDATE admin SET password_hash = ?, updated_at = ? WHERE id = 1").run(hash, this.now());
       this.db.exec("DELETE FROM sessions");
       return { token: this.createSession() };
     });
+  }
+
+  /** For a caller that has nothing else to be judged by. */
+  private admission(): Admission {
+    return { revision: readAccessState(this.db).revision, confirm: () => undefined };
+  }
+
+  private assertAdmitted({ revision, confirm }: Admission): void {
+    assertAccessUnchanged(this.db, revision);
+    confirm();
   }
 
   private createSession(): string {
@@ -139,13 +161,6 @@ export class AdminAuth {
   private assertUninitialized(): void {
     if (this.isInitialized()) throw new AppError(409, "already_initialized", "The admin password is already set.");
   }
-
-  private assertBootstrapToken(token: string): void {
-    const row = this.db.prepare("SELECT digest, expires_at FROM bootstrap_token WHERE id = 1").get();
-    if (!row || Number(row.expires_at) <= this.now() || !sameDigest(digest(token), row.digest as Uint8Array)) {
-      throw bootstrapRejected();
-    }
-  }
 }
 
 function assertStrongPassword(password: CanonicalPassword): void {
@@ -161,5 +176,5 @@ function invalidCredentials(): AppError {
 }
 
 function bootstrapRejected(): AppError {
-  return new AppError(403, "bootstrap_rejected", "The bootstrap token or initial password is incorrect or expired.");
+  return new AppError(403, "bootstrap_rejected", "The first login password is incorrect.");
 }

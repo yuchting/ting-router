@@ -2,7 +2,7 @@ import http, { type IncomingMessage, type Server, type ServerResponse } from "no
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { LOGIN_PATH, PAGES, type PageContext } from "../shared/pages.ts";
+import { HOME_PATH, LOGIN_PATH, PAGES, type PageContext } from "../shared/pages.ts";
 import { Accounts } from "./accounts/accounts.ts";
 import { Authorizations, CALLBACK_PATH, type AuthorizationOptions } from "./accounts/authorizations.ts";
 import { sendCallbackPage } from "./accounts/callback-page.ts";
@@ -11,6 +11,7 @@ import { OAuthClient } from "./accounts/oauth-client.ts";
 import { PRODUCTION_VENDORS } from "./accounts/providers.ts";
 import { Quotas } from "./accounts/quota.ts";
 import type { VendorAdapter } from "./accounts/vendor.ts";
+import { readAccessState, type AccessState } from "./access-state.ts";
 import { createAdminApi, publicUrlState, type Services } from "./admin-api.ts";
 import { AdminAuth } from "./admin-auth.ts";
 import { ApiKeys } from "./api-keys.ts";
@@ -32,7 +33,7 @@ import { sendRecoveryPage } from "./recovery-page.ts";
 import { SecretStore } from "./secret-store.ts";
 import { SessionBindings } from "./session-bindings.ts";
 import { presentedSessions } from "./session-cookie.ts";
-import { allowsAdmin, classifyTransport, type Ingress } from "./transport.ts";
+import { allowsAdmin, allowsLoginPage, classifyTransport, type Ingress } from "./transport.ts";
 
 export interface Renderer {
   page(req: IncomingMessage, res: ServerResponse, context: PageContext, search: string): Promise<void>;
@@ -59,7 +60,7 @@ export interface TingServerOptions {
   authorizationOptions?: AuthorizationOptions | undefined;
 }
 
-const PAGE_PATHS = new Set([LOGIN_PATH, ...PAGES.map((page) => page.path)]);
+const PAGE_PATHS = new Set(["/", LOGIN_PATH, ...PAGES.map((page) => page.path)]);
 
 export interface TingServers {
   /** For TING_HOST and TING_PORT. */
@@ -103,13 +104,16 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
   const inference = createInference(services, { limits: inferenceLimits, rules: modifierRules, hooks: combineHooks(createRecorder(db, pricing, history), inferenceHooks ?? {}) });
   /** Requests for a model that have not ended here, whether or not their connection is still open. */
   const running = new Set<Promise<void>>();
-  const transportOf = (req: IncomingMessage, ingress: Ingress) => classifyTransport(req, ingress, services.publicUrl.get(), config.port);
+  const transportOf = (req: IncomingMessage, ingress: Ingress, { publicUrl, initialized }: AccessState) =>
+    classifyTransport(req, ingress, publicUrl, config.port, publicUrl === null && !initialized);
+  const callApi = (context: RequestContext, ingress: Ingress, state: AccessState) =>
+    api(context, { revision: state.revision, transport: transportOf(context.req, ingress, state), currentTransport: () => transportOf(context.req, ingress, readAccessState(db)) });
 
-  const app = async (context: RequestContext, ingress: Ingress): Promise<void> => {
+  const app = async (context: RequestContext, ingress: Ingress, state: AccessState): Promise<void> => {
     const { req, res, path, search, basePath } = context;
     if (extraRoutes && (await extraRoutes(context))) return;
-    const transport = transportOf(req, ingress);
-    if (path.startsWith("/api/")) return api(context, transport);
+    if (path.startsWith("/api/")) return callApi(context, ingress, state);
+    const transport = transportOf(req, ingress, state);
     if (path.startsWith("/v1/")) {
       const request = inference(context, transport).finally(() => running.delete(request));
       running.add(request);
@@ -128,37 +132,40 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     if (isCallback) return sendCallbackPage(res, allowsAdmin(transport));
 
     // Without admin access there is still the login page, which then only explains how to connect.
-    const signInAllowed = allowsAdmin(transport);
-    const signedIn = signInAllowed && services.auth.findSession(presentedSessions(req)) !== null;
-    if (signedIn === (path === LOGIN_PATH)) {
-      res.writeHead(303, { Location: basePath + (signedIn ? "/" : LOGIN_PATH) }).end();
+    const signInAllowed = allowsLoginPage(transport);
+    const signedIn = allowsAdmin(transport) && services.auth.findSession(presentedSessions(req)) !== null;
+    if (path === "/" || signedIn === (path === LOGIN_PATH)) {
+      res.writeHead(303, { Location: basePath + (signedIn ? HOME_PATH : LOGIN_PATH) }).end();
       return;
     }
     const page = {
       path,
       signInAllowed,
-      initialized: services.auth.isInitialized(),
+      initialized: state.initialized,
       publicUrl: publicUrlState(services),
     };
     await renderer.page(req, res, page, search);
   };
 
-  const recovery = async (context: RequestContext, ingress: Ingress): Promise<void> => {
+  const recovery = async (context: RequestContext, ingress: Ingress, state: AccessState): Promise<void> => {
     const { req, res, path } = context;
-    const transport = transportOf(req, ingress);
-    if (path.startsWith("/api/")) return api(context, transport);
-    if (path === "/" && (req.method === "GET" || req.method === "HEAD")) return sendRecoveryPage(res, allowsAdmin(transport));
+    if (path.startsWith("/api/")) return callApi(context, ingress, state);
+    if (path === "/" && (req.method === "GET" || req.method === "HEAD")) return sendRecoveryPage(res, allowsLoginPage(transportOf(req, ingress, state)));
     sendError(res, 404, "not_found", "Not found.");
   };
 
   const createServer = (ingress: Ingress): Server => {
     const server = http.createServer(
       { maxHeaderSize: 16 * 1024, headersTimeout: 20_000, requestTimeout: 60_000 },
-      createBoundary({
-        getMountPath: () => services.publicUrl.get()?.mountPath ?? "",
-        app: (context) => app(context, ingress),
-        recovery: (context) => recovery(context, ingress),
-      }),
+      (req, res) => {
+        // Read once, before anything else, so that the path, the origin and the revision belong together.
+        let state: AccessState;
+        createBoundary({
+          getMountPath: () => (state = readAccessState(db)).publicUrl?.mountPath ?? null,
+          app: (context) => app(context, ingress, state),
+          recovery: (context) => recovery(context, ingress, state),
+        })(req, res);
+      },
     );
     server.maxConnections = 1_024;
     // Without a limit on the number, which would hide later duplicates. The size limit remains.

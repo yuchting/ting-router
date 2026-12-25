@@ -90,19 +90,17 @@ test("the TLS ingress refuses a peer that is not on loopback", async () => {
   assert.equal(errorCode(response), "insecure_transport");
 });
 
-test("bootstrap works over the TLS ingress and still needs every factor", async () => {
+test("bootstrap works over the TLS ingress and still needs the initial password", async () => {
   ting = await startTing({ renderer, bootstrapped: false });
   ting.publicUrl.set(`${PUBLIC_ORIGIN}/ting`);
-  const token = ting.auth.issueBootstrapToken();
-  const input = { token, initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
+  const input = { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
   const plain = new Client(`${ting.tlsOrigin}/ting`, PUBLIC_ORIGIN);
   assert.equal((await plain.send("POST", "/api/bootstrap", input)).json.error.code, "insecure_transport");
   const secure = new Client(`${ting.tlsOrigin}/ting`, PUBLIC_ORIGIN, HTTPS);
-  assert.equal((await secure.send("POST", "/api/bootstrap", { ...input, token: "wrong" })).status, 403);
   assert.equal((await secure.send("POST", "/api/bootstrap", { ...input, initialPassword: "wrong" })).status, 403);
   assert.equal((await secure.send("POST", "/api/bootstrap", { ...input, newPassword: INITIAL_PASSWORD })).status, 422);
   const done = await secure.send("POST", "/api/bootstrap", input);
-  assert.equal(done.status, 200, "refused attempts must not consume the token");
+  assert.equal(done.status, 200);
   assert.equal(done.setCookies.length, 0);
   assert.equal((await secure.login(INITIAL_PASSWORD)).status, 401);
   assert.equal((await secure.login()).status, 200);

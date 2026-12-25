@@ -70,7 +70,7 @@ async function openPage(base: string, path: string): Promise<{ page: Page; probl
   await page.goto(`${base}/login`);
   await page.getByLabel("Password").fill(PASSWORD);
   await page.getByRole("button", { name: "Sign in" }).click();
-  await page.waitForURL(`${base}/`);
+  await page.waitForURL(`${base}/management`);
   await page.goto(base + path);
   return { page, problems };
 }
@@ -87,7 +87,7 @@ before(async () => {
   env = { PATH: process.env.PATH, NODE_ENV: "production", TING_HOST: "127.0.0.1", TING_PORT: String(port), TING_DATA_DIR: dir.path, TING_PRIVATE_UPSTREAMS: upstream.origin };
   browser = await chromium.launch(launchOptions());
   await start();
-  const input = { token: await cli("bootstrap-token"), initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
+  const input = { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
   assert.equal((await new Client(origin).send("POST", "/api/bootstrap", input)).status, 200);
   const admin = await signedIn();
   for (const name of ["one", "two"]) {

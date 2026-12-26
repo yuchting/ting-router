@@ -4,7 +4,7 @@ import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { RATE_LABELS, RATE_NAMES } from "../shared/pricing-types.ts";
 import { FORMAT_LABELS } from "../shared/provider-types.ts";
 import type { DetailState, UsageAttempt, UsageRequestDetail } from "../shared/usage-types.ts";
-import { Card, ErrorText } from "./ui.tsx";
+import { Card, ErrorText, LINK } from "./ui.tsx";
 import { cost, duration, time, tokens } from "./usage-format.ts";
 import { request, useAction } from "./use-request.ts";
 
@@ -24,7 +24,7 @@ export function UsageRequestPanel({ traceId }: { traceId: string }) {
   const entry = data?.request;
   return (
     <>
-      <p className="mb-4"><a className="text-teal-800 underline" href="./usage">All requests</a></p>
+      <p className="mb-200"><a className={LINK} href="./usage">All requests</a></p>
       <ErrorText>{error}</ErrorText>
       {data && entry && (
         <>
@@ -47,7 +47,7 @@ export function UsageRequestPanel({ traceId }: { traceId: string }) {
           {data.attempts.length === 0 && <Card title="Attempts"><p>No provider was asked.</p></Card>}
           <Card title="Detail">
             <p>{DETAILS[entry.detail]}</p>
-            {data.detail !== null && <pre data-testid="detail" tabIndex={0} aria-label="Recorded detail" className="mt-4 max-h-screen overflow-auto rounded bg-slate-100 p-4 text-sm break-all whitespace-pre-wrap">{JSON.stringify(data.detail, null, 2)}</pre>}
+            {data.detail !== null && <pre data-testid="detail" tabIndex={0} aria-label="Recorded detail" className="mt-200 max-h-screen overflow-auto rounded-lg border border-line bg-surface-sunken p-200 font-mono text-code break-all whitespace-pre-wrap">{JSON.stringify(data.detail, null, 2)}</pre>}
           </Card>
         </>
       )}
@@ -57,8 +57,13 @@ export function UsageRequestPanel({ traceId }: { traceId: string }) {
 
 function Facts({ entries }: { entries: [string, ReactNode][] }) {
   return (
-    <dl className="grid grid-cols-[14rem_1fr] gap-y-2">
-      {entries.map(([label, value]) => <Fragment key={label}><dt>{label}</dt><dd className="break-all">{value}</dd></Fragment>)}
+    <dl className="grid grid-cols-1 gap-x-200 gap-y-100 sm:grid-cols-facts">
+      {entries.map(([label, value]) => (
+        <Fragment key={label}>
+          <dt className="text-ink-subtle">{label}</dt>
+          <dd className="break-all text-ink tabular-nums">{value}</dd>
+        </Fragment>
+      ))}
     </dl>
   );
 }

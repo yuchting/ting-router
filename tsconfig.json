@@ -36,6 +36,7 @@
     "next-env.d.ts",
     "**/*.ts",
     "**/*.tsx",
+    ".agents/skills/frontend-design/scripts/*.ts",
     ".next/types/**/*.ts",
     ".next/dev/types/**/*.ts"
   ],

@@ -10,7 +10,7 @@ export function PasswordForm() {
   return (
     <form
       method="post"
-      className="max-w-md space-y-4"
+      className="max-w-form-sm space-y-200"
       onSubmit={(event) => {
         event.preventDefault();
         const form = event.currentTarget;
@@ -26,7 +26,7 @@ export function PasswordForm() {
       <Field label="Current password" name="currentPassword" type="password" autoComplete="current-password" required />
       <Field label="New password" name="newPassword" type="password" autoComplete="new-password" minLength={12} required />
       <ErrorText>{error}</ErrorText>
-      <p role="status">{changed && "Password changed. All other sessions were signed out."}</p>
+      <p role="status" className="text-body-md text-ink">{changed && "Password changed. All other sessions were signed out."}</p>
       <Button type="submit" disabled={busy}>Change password</Button>
     </form>
   );

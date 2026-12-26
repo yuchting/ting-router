@@ -14,6 +14,7 @@
 - **Clean-room design**: Study 9router and CLIProxyAPI for observable behavior and protocol compatibility only. Design layout, filenames, types, functions, tests, and UI assets independently; do not copy and rename their code (except protocol-mandated fields and framework conventions). Credit both projects in `README.md`; never vendor or depend on them.
 - **Git & operational safety**: Keep concurrent writers in separate worktrees. Commit only reviewed changes when authorized; never push, merge, deploy, or restart a live service without explicit approval.
 - **Runtime prefix & single-build contract**: Public URL and mount prefix are runtime state (never Next.js `basePath`). Verify root and prefixed mounts with the same build. Keep every console page exactly one path segment below the mount root.
+- **UI design system & visual QA**: Follow [DESIGN.md](DESIGN.md) — **Atlassian Design System (ADS)** with an 8px `rem`-native spacing scale (`space.0`–`space.1000`), responsive main-content grid (`1296px` wide / `864px` narrow), and locked semantic tokens in `shared/design-tokens.ts` and `app/globals.css`. Never mix competing design systems, use raw palette or off-scale classes, or add inline styles. For every new or modified frontend page, activate `.agents/skills/frontend-design/SKILL.md` and run `visual-check.ts` screenshot inspection across desktop and mobile before handoff.
 - **Security & egress boundaries**: Default to `127.0.0.1:9175`; preserve admin-password and API-key separation, the atomic first setup (published initial password, mandatory replacement, no token), browser `Origin` checks, and `/setup` recovery. Route **all** outbound provider and vendor traffic through `server/egress.ts` (honor the SOCKS5/HTTPS proxy with no direct fallback, never follow redirects, never disable TLS verification). Keep credentials out of logs, API responses, and fixtures.
 - **Protocol, Combo & Context Modifier invariants**: Preserve OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) wire behavior and refuse unsupported features explicitly instead of dropping them silently. Combos try candidates strictly in order and must never switch models after valid output begins. Pin Context Modifier revisions per `(key_id, combo_id, downstream_id)` from raw downstream requests; keep session identity distinct from request IDs and upstream account state.
 - **OAuth authorization flow priority**:
@@ -32,6 +33,8 @@
 ## Documentation index
 
 - [docs/architecture.md](docs/architecture.md) — module ownership, scope boundaries, SQLite schema rules, CI, and doc-coupled tests
+- [DESIGN.md](DESIGN.md) — unified Atlassian Design System tokens, grid, spacing scale, typography, responsive breakpoints, and prohibitions
+- [.agents/skills/frontend-design/SKILL.md](.agents/skills/frontend-design/SKILL.md) — reusable frontend design & Playwright screenshot QA workflow
 - [docs/providers.md](docs/providers.md) — API providers, protocol compatibility, egress proxy, credential guard, and limits
 - [docs/combos.md](docs/combos.md) — ordered fallback Combos, account-bound input refusal, Context Modifier revisions, and session recognition
 - [docs/accounts.md](docs/accounts.md) — OAuth vendor adapters, authorization flows, transport guarantees, and Quota Tracker

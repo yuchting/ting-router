@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import type { ModifierProfile, ModifierRevision, RuleInfo } from "../shared/combo-types.ts";
-import { Button, Card, ErrorText, Field, Notice } from "./ui.tsx";
+import { Button, Card, DataTable, ErrorText, Field, LINK, Notice, SectionTitle, TABLE_CELL, TABLE_ROW, TextArea } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
 
 export function ModifiersPanel({ selected }: { selected: string | null }) {
@@ -30,7 +30,7 @@ export function ModifiersPanel({ selected }: { selected: string | null }) {
           <ProfileList profiles={profiles} />
         </>
       )}
-      {selected !== null && <p className="mb-4"><a className="text-teal-800 underline" href="./modifiers">All profiles</a></p>}
+      {selected !== null && <p className="mb-200"><a className={LINK} href="./modifiers">All profiles</a></p>}
       {profiles !== null && selected !== null && !current && <p>This profile does not exist.</p>}
       {current && (
         <ProfileEditor
@@ -54,7 +54,7 @@ function RulesNotice({ rules }: { rules: RuleInfo[] }) {
   }
   return (
     <Card title="Available rules">
-      <ul className="list-disc pl-5">
+      <ul className="list-disc space-y-100 pl-300">
         {rules.map(({ type, version, description }) => <li key={`${type} ${version}`}><code>{type}</code>, version {version}: {description}</li>)}
       </ul>
     </Card>
@@ -65,10 +65,10 @@ function CreateProfile() {
   const { busy, error, run } = useAction();
   return (
     <Card title="Create a profile">
-      <p className="mb-4">Choose a profile in the settings of a Combo. Each client session keeps the revision that was current at its first request.</p>
+      <p className="mb-200">Choose a profile in the settings of a Combo. Each client session keeps the revision that was current at its first request.</p>
       <form
         method="post"
-        className="max-w-md space-y-4"
+        className="max-w-form-sm space-y-200"
         onSubmit={(event) => {
           event.preventDefault();
           const name = formValue(event.currentTarget, "name");
@@ -91,21 +91,16 @@ function ProfileList({ profiles }: { profiles: ModifierProfile[] }) {
     <Card title="Profiles">
       {profiles.length === 0 && <p>No profiles yet.</p>}
       {profiles.length > 0 && (
-        <table className="w-full text-left">
-          <thead>
-            <tr className="border-b border-slate-300">{["Name", "Status", "Current revision", "Rules"].map((heading) => <th key={heading} scope="col" className="py-2 pr-4">{heading}</th>)}</tr>
-          </thead>
-          <tbody>
-            {profiles.map((profile) => (
-              <tr key={profile.id} className="border-b border-slate-200">
-                <td className="py-2 pr-4"><a className="text-teal-800 underline" href={`./modifiers?id=${profile.id}`}>{profile.name}</a></td>
-                <td className="py-2 pr-4">{profile.status}</td>
-                <td className="py-2 pr-4">{profile.current.revision}</td>
-                <td className="py-2 pr-4">{profile.current.rules.length === 0 ? "none" : profile.current.rules.map(({ type }) => type).join(", ")}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <DataTable headings={["Name", "Status", "Current revision", "Rules"]}>
+          {profiles.map((profile) => (
+            <tr key={profile.id} className={TABLE_ROW}>
+              <td className={TABLE_CELL}><a className={LINK} href={`./modifiers?id=${profile.id}`}>{profile.name}</a></td>
+              <td className={TABLE_CELL}>{profile.status}</td>
+              <td className={`${TABLE_CELL} tabular-nums`}>{profile.current.revision}</td>
+              <td className={TABLE_CELL}>{profile.current.rules.length === 0 ? "none" : profile.current.rules.map(({ type }) => type).join(", ")}</td>
+            </tr>
+          ))}
+        </DataTable>
       )}
     </Card>
   );
@@ -117,15 +112,15 @@ function ProfileEditor({ profile, rules, onChange }: { profile: ModifierProfile;
   const patch = (input: () => object) => run(async () => onChange((await request<{ profile: ModifierProfile }>("PATCH", `modifiers/${profile.id}`, input())).profile));
   return (
     <>
-      <h2 className="mb-4 text-xl font-semibold">{profile.name}</h2>
+      <SectionTitle>{profile.name}</SectionTitle>
       <Card title="Settings">
-        <p className="mb-4">ID: <code className="break-all">{profile.id}</code>. Status: {profile.status}.</p>
+        <p className="mb-200">ID: <code className="break-all">{profile.id}</code>. Status: {profile.status}.</p>
         {archived ? (
           <p>An archived profile cannot be changed. Sessions that started with it keep their revision.</p>
         ) : (
           <form
             method="post"
-            className="max-w-xl space-y-4"
+            className="max-w-form-md space-y-200"
             onSubmit={(event) => {
               event.preventDefault();
               const form = event.currentTarget;
@@ -134,14 +129,11 @@ function ProfileEditor({ profile, rules, onChange }: { profile: ModifierProfile;
           >
             <Field label="Profile name" name="name" defaultValue={profile.name} maxLength={80} autoComplete="off" required />
             {rules.length > 0 && (
-              <label className="block">
-                <span className="mb-1 block font-medium">Rules, as a JSON list</span>
-                <textarea name="rules" rows={8} spellCheck={false} className="w-full rounded border border-slate-500 px-3 py-2 font-mono" defaultValue={JSON.stringify(profile.current.rules, null, 2)} />
-              </label>
+              <TextArea label="Rules, as a JSON list" name="rules" rows={8} spellCheck={false} defaultValue={JSON.stringify(profile.current.rules, null, 2)} />
             )}
-            <p className="text-sm">Changed rules become a new revision for new sessions. A new name does not. Without an active profile, new sessions start with &quot;change nothing&quot; and keep that.</p>
+            <p className="text-body-sm text-ink-subtle">Changed rules become a new revision for new sessions. A new name does not. Without an active profile, new sessions start with &quot;change nothing&quot; and keep that.</p>
             <ErrorText>{error}</ErrorText>
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-100">
               <Button type="submit" disabled={busy}>Save profile</Button>
               <Button quiet disabled={busy} onClick={() => void patch(() => ({ enabled: profile.status !== "active" }))}>{profile.status === "active" ? "Disable profile" : "Enable profile"}</Button>
               <Button
@@ -182,9 +174,9 @@ function Revisions({ id }: { id: string }) {
   }, [id]);
   return (
     <Card title="Revisions">
-      <p className="mb-4">Revisions never change. The newest one applies to new sessions.</p>
+      <p className="mb-200">Revisions never change. The newest one applies to new sessions.</p>
       <ErrorText>{error}</ErrorText>
-      <ul className="space-y-2" data-testid="revisions">
+      <ul className="space-y-100" data-testid="revisions">
         {revisions.map(({ revision, rules, createdAt }) => (
           <li key={revision}>
             Revision {revision}, {new Date(createdAt).toLocaleString()}: {rules.length === 0 ? "no rules" : <code className="break-all">{JSON.stringify(rules)}</code>}

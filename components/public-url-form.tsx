@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import type { PublicUrlState } from "../shared/api-types.ts";
-import { Button, ErrorText, Field } from "./ui.tsx";
+import { Button, ErrorText, Field, LINK } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
 
 export function PublicUrlForm({ configured }: { configured: string | null }) {
@@ -14,27 +14,27 @@ export function PublicUrlForm({ configured }: { configured: string | null }) {
     const entry = `${saved.effective}/`;
     return (
       <p role="status">
-        Saved. This page has moved and you were signed out. Continue at <a className="text-teal-800 underline" href={entry}>{entry}</a>
+        Saved. This page has moved and you were signed out. Continue at <a className={`${LINK} break-all`} href={entry}>{entry}</a>
       </p>
     );
   }
   return (
     <form
       method="post"
-      className="space-y-4"
+      className="max-w-form-md space-y-200"
       onSubmit={(event) => {
         event.preventDefault();
         void save(formValue(event.currentTarget, "url"));
       }}
     >
       <Field label="Public base URL" name="url" type="url" defaultValue={configured ?? ""} placeholder="https://example.com/ting" required />
-      <p>
+      <p className="text-body-sm text-ink-subtle">
         A reverse proxy must forward this path unchanged, or remove it and name it in <code>X-Forwarded-Prefix</code>. With <code>http://</code>, everyone on the network between can read passwords and keys. Saving signs out every session. If the address is wrong, open{" "}
         <code>/setup</code> on the server itself or through an SSH tunnel.
       </p>
       <ErrorText>{error}</ErrorText>
       <p role="status">{saved && "No change."}</p>
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-100">
         <Button type="submit" disabled={busy}>Save public URL</Button>
         <Button quiet disabled={busy || configured === null} onClick={() => void save(null)}>Reset to default</Button>
       </div>

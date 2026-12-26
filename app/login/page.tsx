@@ -7,8 +7,8 @@ export default async function LoginPage() {
   const { initialized, publicUrl, signInAllowed } = await pageContext();
   const title = !signInAllowed ? "Sign-in is not available here" : initialized ? "Sign in" : "First-time setup";
   return (
-    <main className="mx-auto max-w-lg p-8">
-      <h1 className="mb-6 text-2xl font-semibold">ting-router</h1>
+    <main className="mx-auto w-full max-w-auth px-200 py-400 md:py-600">
+      <h1 className="mb-300 text-heading-xl font-bold text-ink">ting-router</h1>
       <Card title={title}>
         {!signInAllowed ? <AddressNotice /> : initialized ? <LoginForm /> : <BootstrapForm configured={publicUrl.configured} />}
       </Card>
@@ -18,7 +18,7 @@ export default async function LoginPage() {
 
 function AddressNotice() {
   return (
-    <p>
+    <p className="text-body-md text-ink">
       Open the configured public URL or, if there is none, the IP address of the server. You can also connect through an SSH
       tunnel and use the loopback address of the server.
     </p>

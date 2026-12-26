@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { KEY_LIMITS, type ApiKey } from "../shared/api-types.ts";
-import { Button, Card, ErrorText, Field } from "./ui.tsx";
+import { Button, Card, DataTable, ErrorText, Field, LINK, Notice, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
 
 const FILTERS = [
@@ -38,7 +38,7 @@ export function KeysPanel({ filter }: { filter: ApiKey["status"] | null }) {
       <Card title="Create a key">
         <form
           method="post"
-          className="max-w-md space-y-4"
+          className="max-w-form-sm space-y-200"
           onSubmit={(event) => {
             event.preventDefault();
             const form = event.currentTarget;
@@ -55,62 +55,55 @@ export function KeysPanel({ filter }: { filter: ApiKey["status"] | null }) {
           <Button type="submit" disabled={busy}>Create key</Button>
         </form>
         {secret && (
-          <div role="status" className="mt-4 rounded bg-amber-100 p-4">
-            <p className="mb-2 font-medium">Copy this key now. It is not shown again.</p>
+          <Notice>
+            <p className="mb-100 font-medium">Copy this key now. It is not shown again.</p>
             <code data-testid="new-key" className="break-all">{secret}</code>
-          </div>
+          </Notice>
         )}
         <ErrorText>{error}</ErrorText>
       </Card>
       <Card title="Existing keys">
         <nav aria-label="Filter keys">
-          <ul className="mb-4 flex gap-4">
+          <ul className="mb-200 flex flex-wrap gap-200">
             {FILTERS.map(({ status, label, href }) => (
               <li key={label}>
-                <a href={href} aria-current={status === filter ? "true" : undefined} className="text-teal-800 underline aria-[current=true]:font-semibold">{label}</a>
+                <a href={href} aria-current={status === filter ? "true" : undefined} className={`${LINK} aria-[current=true]:font-semibold`}>{label}</a>
               </li>
             ))}
           </ul>
         </nav>
-        <p className="mb-4">
+        <p className="mb-200 text-body-sm text-ink-subtle">
           Revoked keys do not count toward the limit of {KEY_LIMITS.usable} keys. Only the {KEY_LIMITS.revoked} most recently revoked keys stay listed.
         </p>
         <ErrorText>{loadError}</ErrorText>
         {visible?.length === 0 && <p>{filter === null ? "No keys yet." : `No ${filter} keys.`}</p>}
         {visible !== null && visible.length > 0 && (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left">
-              <thead>
-                <tr className="border-b border-slate-300">
-                  {["Name", "Ends with", "Status", "Created", "Actions"].map((heading) => <th key={heading} scope="col" className="py-2 pr-4">{heading}</th>)}
-                </tr>
-              </thead>
-              <tbody>
-                {visible.map((key) => (
-                  <tr key={key.id} className="border-b border-slate-200">
-                    <td className="py-2 pr-4">{key.name}</td>
-                    <td className="py-2 pr-4"><code>{key.hint}</code></td>
-                    <td className="py-2 pr-4">{key.status}</td>
-                    <td className="py-2 pr-4">{new Date(key.createdAt).toLocaleString()}</td>
-                    <td className="flex gap-2 py-2">
-                      {key.status !== "revoked" && (
-                        <>
-                          <Button quiet disabled={busy} aria-label={`${key.status === "active" ? "Disable" : "Enable"} ${key.name}`} onClick={() => void change("PATCH", key.id, { enabled: key.status !== "active" })}>
-                            {key.status === "active" ? "Disable" : "Enable"}
-                          </Button>
-                          <Button quiet disabled={busy} aria-label={`Revoke ${key.name}`} onClick={() => {
-                            if (window.confirm(`Revoke "${key.name}"? This cannot be undone.`)) void change("DELETE", key.id);
-                          }}>
-                            Revoke
-                          </Button>
-                        </>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <DataTable headings={["Name", "Ends with", "Status", "Created", "Actions"]}>
+            {visible.map((key) => (
+              <tr key={key.id} className={TABLE_ROW}>
+                <td className={`${TABLE_CELL} whitespace-nowrap`}>{key.name}</td>
+                <td className={TABLE_CELL}><code>{key.hint}</code></td>
+                <td className={TABLE_CELL}>{key.status}</td>
+                <td className={`${TABLE_CELL} whitespace-nowrap tabular-nums`}>{new Date(key.createdAt).toLocaleString()}</td>
+                <td className="py-100">
+                  <div className="flex flex-wrap gap-100">
+                    {key.status !== "revoked" && (
+                      <>
+                        <Button quiet size="sm" disabled={busy} aria-label={`${key.status === "active" ? "Disable" : "Enable"} ${key.name}`} onClick={() => void change("PATCH", key.id, { enabled: key.status !== "active" })}>
+                          {key.status === "active" ? "Disable" : "Enable"}
+                        </Button>
+                        <Button quiet size="sm" disabled={busy} aria-label={`Revoke ${key.name}`} onClick={() => {
+                          if (window.confirm(`Revoke "${key.name}"? This cannot be undone.`)) void change("DELETE", key.id);
+                        }}>
+                          Revoke
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </DataTable>
         )}
       </Card>
     </>

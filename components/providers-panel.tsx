@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { FORMAT_LABELS, PROVIDER_LIMITS, type Provider, type SecretKeyState } from "../shared/provider-types.ts";
 import { ProviderEditor } from "./provider-editor.tsx";
 import { FormatSelect } from "./provider-fields.tsx";
-import { Button, Card, ErrorText, Field, Notice } from "./ui.tsx";
+import { Button, Card, DataTable, ErrorText, Field, LINK, Notice, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
 
 const KEY_PROBLEMS: Partial<Record<SecretKeyState, string>> = {
@@ -46,7 +46,7 @@ export function ProvidersPanel({ selected }: { selected: string | null }) {
         </>
       ) : (
         <>
-          <p className="mb-4"><a className="text-teal-800 underline" href="./providers">All providers</a></p>
+          <p className="mb-200"><a className={LINK} href="./providers">All providers</a></p>
           {providers !== null && !current && <p>This provider does not exist.</p>}
           {current && <ProviderEditor provider={current} onChange={(next) => setProviders((all) => all?.map((item) => (item.id === next.id ? next : item)) ?? null)} />}
         </>
@@ -61,7 +61,7 @@ function CreateProvider() {
     <Card title="Add a provider">
       <form
         method="post"
-        className="max-w-xl space-y-4"
+        className="max-w-form-md space-y-200"
         onSubmit={(event) => {
           event.preventDefault();
           const form = event.currentTarget;
@@ -93,26 +93,17 @@ function ProviderList({ providers }: { providers: Provider[] | null }) {
     <Card title="Configured providers">
       {providers?.length === 0 && <p>No providers yet.</p>}
       {providers !== null && providers.length > 0 && (
-        <div className="overflow-x-auto">
-          <table className="w-full text-left">
-            <thead>
-              <tr className="border-b border-slate-300">
-                {["Name", "API format", "Base URL", "Models", "Status"].map((heading) => <th key={heading} scope="col" className="py-2 pr-4">{heading}</th>)}
-              </tr>
-            </thead>
-            <tbody>
-              {providers.map((provider) => (
-                <tr key={provider.id} className="border-b border-slate-200">
-                  <td className="py-2 pr-4"><a className="text-teal-800 underline" href={`./providers?id=${provider.id}`}>{provider.name}</a></td>
-                  <td className="py-2 pr-4">{FORMAT_LABELS[provider.format]}</td>
-                  <td className="py-2 pr-4"><code className="break-all">{provider.baseUrl}</code></td>
-                  <td className="py-2 pr-4">{provider.models.length}</td>
-                  <td className="py-2 pr-4">{provider.account?.available === false ? "account unavailable" : !provider.credentialsReadable ? "credential unreadable" : provider.enabled ? "enabled" : "disabled"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <DataTable headings={["Name", "API format", "Base URL", "Models", "Status"]}>
+          {providers.map((provider) => (
+            <tr key={provider.id} className={TABLE_ROW}>
+              <td className={`${TABLE_CELL} whitespace-nowrap`}><a className={LINK} href={`./providers?id=${provider.id}`}>{provider.name}</a></td>
+              <td className={`${TABLE_CELL} whitespace-nowrap`}>{FORMAT_LABELS[provider.format]}</td>
+              <td className={`${TABLE_CELL} whitespace-nowrap`}><code>{provider.baseUrl}</code></td>
+              <td className={`${TABLE_CELL} tabular-nums`}>{provider.models.length}</td>
+              <td className={`${TABLE_CELL} whitespace-nowrap`}>{provider.account?.available === false ? "account unavailable" : !provider.credentialsReadable ? "credential unreadable" : provider.enabled ? "enabled" : "disabled"}</td>
+            </tr>
+          ))}
+        </DataTable>
       )}
     </Card>
   );

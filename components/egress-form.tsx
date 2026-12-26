@@ -20,7 +20,7 @@ export function EgressForm() {
   return (
     <form
       method="post"
-      className="max-w-xl space-y-4"
+      className="max-w-form-md space-y-200"
       onSubmit={(event) => {
         event.preventDefault();
         const form = event.currentTarget;
@@ -50,23 +50,23 @@ export function EgressForm() {
           The stored proxy credential was discarded. {state.enabled ? "All provider requests are blocked" : "The proxy cannot be enabled"} until you enter it again below, or confirm that the proxy needs none.
         </Notice>
       )}
-      <label className="flex items-center gap-2"><input type="checkbox" name="enabled" defaultChecked={state.enabled} /> Send provider traffic through a proxy</label>
+      <label className="flex items-center gap-100"><input type="checkbox" name="enabled" defaultChecked={state.enabled} /> Send provider traffic through a proxy</label>
       <Field label="Proxy address" name="proxyUrl" defaultValue={state.proxyUrl ?? ""} placeholder="socks5://127.0.0.1:1080 or https://proxy.example:443" autoComplete="off" />
       {/* Remounted after saving, so that entered credentials leave the page. */}
-      <div key={saves} className="space-y-4">
+      <div key={saves} className="space-y-200">
         <Field label="Proxy user name" name="username" autoComplete="off" placeholder={state.hasCredential ? "A credential is stored. Leave empty to keep it." : "Optional"} />
         <Field label="Proxy password" name="password" type="password" autoComplete="new-password" />
         {(state.hasCredential || state.credentialRequired) && (
-          <label className="flex items-center gap-2">
+          <label className="flex items-center gap-100">
             <input type="checkbox" name="removeCredential" /> {state.hasCredential ? "Remove the stored proxy credential" : "This proxy needs no credential"}
           </label>
         )}
       </div>
-      <p className="text-sm">SOCKS5 sends its credential and the target name unencrypted to the proxy. Use it on this machine or over a trusted network. The proxy resolves host names.</p>
+      <p className="text-body-sm text-ink-subtle">SOCKS5 sends its credential and the target name unencrypted to the proxy. Use it on this machine or over a trusted network. The proxy resolves host names.</p>
       <Field label="Test URL" name="testUrl" type="url" defaultValue={state.testUrl} required />
       <ErrorText>{error}</ErrorText>
       <p role="status">{saved && "Saved."}</p>
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-100">
         <Button type="submit" disabled={busy}>Save proxy settings</Button>
         <Button
           quiet

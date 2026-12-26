@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import type { QuotaReport, QuotaState } from "../shared/account-types.ts";
-import { Button, Card, DataTable, ErrorText } from "./ui.tsx";
+import { Button, Card, DataTable, ErrorText, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { LINK, time } from "./usage-format.ts";
 import { request, useAction } from "./use-request.ts";
 
@@ -34,7 +34,7 @@ export function QuotaPanel() {
 
   return (
     <>
-      <p className="mb-4 max-w-4xl">
+      <p className="mb-200 max-w-narrow">
         Limits that vendors report for signed-in accounts, exactly as reported. Nothing here is estimated. Requests, tokens and estimated costs that ting-router has recorded are on the <a className={LINK} href="./usage">Usage</a> page.
       </p>
       <ErrorText>{error}</ErrorText>
@@ -43,23 +43,23 @@ export function QuotaPanel() {
       {reports?.map(({ account, state, message, items, readAt, nextAt, manageUrl }) => (
         <Card key={account.id} title={account.label}>
           <div data-testid="quota" aria-label={account.label} role="group">
-            <p className="mb-2">{account.vendorName}{account.identity && `, ${account.identity}`}</p>
-            <p role="status" className="mb-2"><span className="font-medium">{STATES[state]}.</span> {message}</p>
+            <p className="mb-100 text-ink-subtle">{account.vendorName}{account.identity && `, ${account.identity}`}</p>
+            <p role="status" className="mb-150"><span className="font-semibold">{STATES[state]}.</span> {message}</p>
             {items.length > 0 && (
               <DataTable headings={["Quota", "Period", "Limit", "Used", "Remaining", "Unit", "Resets"]}>
                 {items.map((item, index) => (
-                  <tr key={index} className="border-b border-slate-200">
-                    <td className="py-2 pr-4">{item.name}</td>
-                    {[item.window, item.limit, item.used, item.remaining, item.unit].map((value, column) => <td key={column} className="py-2 pr-4">{value ?? "not reported"}</td>)}
-                    <td className="py-2 pr-4">{item.resetsAt === null ? "not reported" : time(item.resetsAt)}</td>
+                  <tr key={index} className={TABLE_ROW}>
+                    <td className={TABLE_CELL}>{item.name}</td>
+                    {[item.window, item.limit, item.used, item.remaining, item.unit].map((value, column) => <td key={column} className={`${TABLE_CELL} tabular-nums`}>{value ?? "not reported"}</td>)}
+                    <td className={`${TABLE_CELL} whitespace-nowrap tabular-nums`}>{item.resetsAt === null ? "not reported" : time(item.resetsAt)}</td>
                   </tr>
                 ))}
               </DataTable>
             )}
-            {readAt !== null && <p className="mt-2 text-sm">Read {time(readAt)}.</p>}
-            <div className="mt-4 flex items-center gap-4">
+            {readAt !== null && <p className="mt-100 text-body-sm text-ink-subtle">Read {time(readAt)}.</p>}
+            <div className="mt-200 flex flex-wrap items-center gap-200">
               {!["unsupported", "authentication_required"].includes(state) && <Button quiet aria-label={`Refresh ${account.label}`} disabled={busy || (nextAt !== null && nextAt > now)} onClick={() => refresh(account.id)}>Refresh</Button>}
-              {nextAt !== null && nextAt > now && <span className="text-sm">Possible again at {time(nextAt)}.</span>}
+              {nextAt !== null && nextAt > now && <span className="text-body-sm text-ink-subtle">Possible again at {time(nextAt)}.</span>}
               {manageUrl && <a className={LINK} href={manageUrl} target="_blank" rel="noopener noreferrer">Manage usage at the vendor</a>}
             </div>
           </div>

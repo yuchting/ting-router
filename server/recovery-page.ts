@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { ServerResponse } from "node:http";
+import { STANDALONE_PAGE_CSS } from "../shared/design-tokens.ts";
 import { RESET_COMMAND } from "../shared/pages.ts";
 
 /**
@@ -27,16 +28,7 @@ const render = (nonce: string, content: string) => `<!doctype html>
 <title>Setup - ting-router</title>
 <link rel="icon" href="data:,">
 <style nonce="${nonce}">
-body { margin: 0; background: #f1f5f9; color: #0f172a; font: 16px/1.5 system-ui, sans-serif; }
-main { max-width: 34rem; margin: 3rem auto; padding: 2rem; background: #fff; border: 1px solid #cbd5e1; border-radius: .5rem; }
-h1 { margin-top: 0; font-size: 1.4rem; }
-label { display: block; margin: 1rem 0 .25rem; font-weight: 600; }
-input { box-sizing: border-box; width: 100%; padding: .55rem; font: inherit; border: 1px solid #64748b; border-radius: .3rem; }
-button { margin: 1rem .5rem 0 0; padding: .55rem 1rem; font: inherit; color: #fff; background: #0f766e; border: 0; border-radius: .3rem; cursor: pointer; }
-button.plain { color: #0f172a; background: #e2e8f0; }
-:focus-visible { outline: 3px solid #0ea5e9; outline-offset: 2px; }
-code { overflow-wrap: anywhere; }
-#message { min-height: 1.5rem; margin-top: 1rem; }
+${STANDALONE_PAGE_CSS}
 </style>
 </head>
 <body>

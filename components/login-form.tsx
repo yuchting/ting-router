@@ -15,7 +15,7 @@ export function LoginForm() {
   return (
     <form
       method="post"
-      className="space-y-4"
+      className="space-y-200"
       onSubmit={(event) => {
         event.preventDefault();
         const password = formValue(event.currentTarget, "password");
@@ -28,11 +28,11 @@ export function LoginForm() {
       <Field label="Password" name="password" type="password" autoComplete="current-password" required />
       <ErrorText>{error}</ErrorText>
       <Button type="submit" disabled={busy}>Sign in</Button>
-      <details>
-        <summary className="cursor-pointer">Help</summary>
-        <p className="mt-2">To reset a lost password, run this on the server, at the top of the checkout:</p>
-        <p className="my-2"><code className="break-all">{RESET_COMMAND}</code></p>
-        <p>It signs everybody out and brings back the first setup. Set a new password there at once: until then, everybody who can open the console can do that. All other data is kept.</p>
+      <details className="pt-100">
+        <summary className="cursor-pointer font-medium text-ink">Help</summary>
+        <p className="mt-100">To reset a lost password, run this on the server, at the top of the checkout:</p>
+        <p className="my-100"><code className="break-all rounded-sm bg-surface-sunken px-100 py-050">{RESET_COMMAND}</code></p>
+        <p className="text-body-sm text-ink-subtle">It signs everybody out and brings back the first setup. Set a new password there at once: until then, everybody who can open the console can do that. All other data is kept.</p>
       </details>
     </form>
   );

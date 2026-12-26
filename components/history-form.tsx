@@ -23,7 +23,7 @@ export function HistoryForm() {
   if (!data) return <ErrorText>{error}</ErrorText>;
   const { settings, status } = data;
   return (
-    <div className="space-y-4">
+    <div className="space-y-200">
       {status.state !== "ok" && <Notice>{`Usage and logs are not being recorded reliably. ${status.problem ?? "The history file is not available."} Requests of clients are not affected.`}</Notice>}
       {status.pendingOff !== null && <Notice>{`Details are not being recorded any more, but the history file could not store that yet. The server keeps trying. ${status.pendingOff === "marked" ? "Details also stay off after a restart." : "If the server restarts before it succeeds, details can be on again."}`}</Notice>}
       {settings?.detailEnabled && !status.detailActive && <Notice>Details are turned on, but none are recorded until the storage works again.</Notice>}
@@ -32,7 +32,7 @@ export function HistoryForm() {
         <form
           key={`${settings.detailEnabled} ${settings.detailDays} ${settings.consoleDays}`}
           method="post"
-          className="max-w-xl space-y-4"
+          className="max-w-form-md space-y-200"
           onSubmit={(event) => {
             event.preventDefault();
             const form = event.currentTarget;
@@ -53,14 +53,14 @@ export function HistoryForm() {
             });
           }}
         >
-          <label className="flex items-center gap-2"><input type="checkbox" name="detailEnabled" defaultChecked={settings.detailEnabled} /> Record details of each request</label>
+          <label className="flex items-center gap-100"><input type="checkbox" name="detailEnabled" defaultChecked={settings.detailEnabled} /> Record details of each request</label>
           <p>
             Details contain shortened <strong>texts of prompts, tool calls and answers</strong>. Well-known forms of keys, tokens, cookies and session IDs are removed, as are binary data and the content of streams. Nothing can recognize every secret or private text, so turn this on only while you need it. Everyone with the admin password, and with access to the data directory, can read the details.
           </p>
           <p>Turning it off stops the recording at once, also for running requests. Details that are stored already stay until their time is over.</p>
           <Retention label="Keep details for" name="detailDays" value={settings.detailDays} />
           <Retention label="Keep the console log for" name="consoleDays" value={settings.consoleDays} />
-          <p className="text-sm">
+          <p className="text-body-sm text-ink-subtle">
             {`Without a limit in time, entries still have a limit in size: ${mib(HISTORY_LIMITS.detailBytes)} of details, ${HISTORY_LIMITS.events.toLocaleString()} log entries and ${HISTORY_LIMITS.requests.toLocaleString()} requests. Beyond it, the oldest are deleted.`}
           </p>
           <ErrorText>{error}</ErrorText>
@@ -68,15 +68,15 @@ export function HistoryForm() {
           <Button type="submit" disabled={busy}>Save log settings</Button>
         </form>
       )}
-      <dl data-testid="history-status" className="grid grid-cols-[14rem_1fr] gap-y-1 text-sm">
-        <dt>Stored now</dt>
-        <dd>{status.stored ? `${amounts(status.stored)}; ${mib(status.stored.detailBytes)} of details, ${mib(status.stored.fileBytes)} in the main file, ${mib(status.stored.walBytes)} waiting to be written back to it` : "unknown"}</dd>
-        <dt>{`Since ${new Date(status.since).toLocaleString()}`}</dt>
-        <dd>{`Not recorded because of storage problems: ${amounts(status.lost)}`}</dd>
-        <dt />
-        <dd>{`Deleted because of age or limits: ${amounts(status.purged)}`}</dd>
-        <dt />
-        <dd>{`Shortened details: ${status.shortened}. Refused requests that were only counted: ${status.suppressed}.`}</dd>
+      <dl data-testid="history-status" className="grid grid-cols-1 gap-x-200 gap-y-100 border-t border-line-subtle pt-200 text-body-sm sm:grid-cols-facts">
+        <dt className="font-medium text-ink-subtle">Stored now</dt>
+        <dd className="text-ink">{status.stored ? `${amounts(status.stored)}; ${mib(status.stored.detailBytes)} of details, ${mib(status.stored.fileBytes)} in the main file, ${mib(status.stored.walBytes)} waiting to be written back to it` : "unknown"}</dd>
+        <dt className="font-medium text-ink-subtle">{`Since ${new Date(status.since).toLocaleString()}`}</dt>
+        <dd className="text-ink">{`Not recorded because of storage problems: ${amounts(status.lost)}`}</dd>
+        <dt className="hidden sm:block" />
+        <dd className="text-ink">{`Deleted because of age or limits: ${amounts(status.purged)}`}</dd>
+        <dt className="hidden sm:block" />
+        <dd className="text-ink">{`Shortened details: ${status.shortened}. Refused requests that were only counted: ${status.suppressed}.`}</dd>
       </dl>
     </div>
   );

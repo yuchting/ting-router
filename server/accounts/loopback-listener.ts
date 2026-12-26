@@ -1,5 +1,6 @@
 import http, { type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { STANDALONE_PAGE_CSS } from "../../shared/design-tokens.ts";
 import { AppError } from "../errors.ts";
 import type { FixedRedirect } from "./vendor.ts";
 
@@ -23,7 +24,7 @@ function sendResult(res: ServerResponse, status: number, ok: boolean, message: s
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title} - ting-router</title>
-<style>body{margin:0;background:#f1f5f9;color:#0f172a;font:16px/1.5 system-ui,sans-serif}main{max-width:34rem;margin:3rem auto;padding:2rem;background:#fff;border:1px solid #cbd5e1;border-radius:.5rem}h1{margin-top:0;font-size:1.4rem}</style>
+<style>${STANDALONE_PAGE_CSS}</style>
 </head>
 <body><main><h1>${title}</h1><p>${escaped}</p><p>You can close this tab and return to ting-router.</p></main></body>
 </html>`);

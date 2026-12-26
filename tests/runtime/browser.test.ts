@@ -367,3 +367,42 @@ test("the login page bootstraps and the key table disables, enables and revokes"
     await fresh.stop();
   }
 });
+
+test("mobile viewport collapses sidebar into drawer and prevents horizontal overflow", async () => {
+  mount = "";
+  new PublicUrlSetting(ting.db).set(null);
+  const context = await browser.newContext({ viewport: { width: 375, height: 812 } });
+  const page = await context.newPage();
+  const problems: string[] = [];
+  page.on("pageerror", (error) => problems.push(`page error: ${error.message}`));
+  page.on("console", (message) => {
+    if (message.type() === "error" || message.type() === "warning") problems.push(`console: ${message.text()}`);
+  });
+  page.on("response", (response) => {
+    if (response.status() >= 400) problems.push(`${response.status()} ${response.url()}`);
+  });
+  try {
+    await page.goto(`${ting.origin}/login`);
+    await page.getByLabel("Password").fill("synthetic-password-2");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.waitForURL(`${ting.origin}/management`);
+
+    assert.equal(await page.getByRole("complementary").isVisible(), false, "sidebar must start collapsed on mobile");
+    const main = await page.getByRole("main").boundingBox();
+    assert.ok(main && main.x === 0 && main.width === 375, "main content must fill the mobile viewport");
+
+    await page.getByRole("button", { name: "Open navigation menu" }).click();
+    assert.equal(await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Overview" }).isVisible(), true);
+    await page.getByRole("button", { name: "Close navigation menu" }).click();
+    assert.equal(await page.getByRole("complementary").isVisible(), false);
+
+    for (const path of ["/management", "/keys", "/providers", "/combos", "/usage", "/pricing", "/logs", "/settings", "/accounts"]) {
+      await page.goto(`${ting.origin}${path}`, { waitUntil: "networkidle" });
+      const dims = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, inner: window.innerWidth }));
+      assert.ok(dims.scroll <= dims.inner, `horizontal overflow on mobile ${path}: ${dims.scroll} > ${dims.inner}`);
+    }
+    assert.deepEqual(problems, []);
+  } finally {
+    await context.close();
+  }
+});

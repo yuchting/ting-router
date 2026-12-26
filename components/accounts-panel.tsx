@@ -5,7 +5,7 @@ import type { Account, Capability, CapabilityState, Revocation, Vendor } from ".
 import type { Provider, SecretKeyState } from "../shared/provider-types.ts";
 import { AuthorizationDialog } from "./authorization-dialog.tsx";
 import { REVOCATIONS } from "./revocations.ts";
-import { Button, Card, DataTable, ErrorText, Field, Notice } from "./ui.tsx";
+import { Button, Card, DataTable, ErrorText, Field, Notice, SectionTitle, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { LINK, time } from "./usage-format.ts";
 import { formValue, request, useAction } from "./use-request.ts";
 
@@ -41,7 +41,7 @@ export function AccountsPanel() {
   const others = state?.vendors.filter((vendor) => !vendor.signIn) ?? [];
   return (
     <>
-      <p className="mb-4 max-w-4xl">
+      <p className="mb-200 max-w-narrow">
         {usable.length === 0 ? "Account sign-in is unavailable in this release. Below is why, for each vendor, and what works instead." : "An account is used instead of an API key."} Providers with API keys are on the <a className={LINK} href="./providers">Providers</a> page.
       </p>
       <ErrorText>{error}</ErrorText>
@@ -50,7 +50,7 @@ export function AccountsPanel() {
       {state && (
         <Card title="Accounts">
           {state.accounts.length === 0 && <p>No accounts yet.</p>}
-          <ul className="space-y-6">
+          <ul className="space-y-300">
             {state.accounts.map((account) => (
               <AccountItem key={account.id} account={account} vendor={usable.find(({ id }) => id === account.vendor) ?? null} busy={busy} act={act} onSignIn={(vendor) => setDialog({ vendor, account })} />
             ))}
@@ -67,10 +67,10 @@ export function AccountsPanel() {
             <Button disabled={busy} onClick={() => setDialog({ vendor, account: null })}>{vendor.signIn!.action}</Button>
           )}
           {vendor.signIn!.needsApp && vendor.signIn!.appOptional && (
-            <details className="rounded border border-slate-200 p-3">
-              <summary className="cursor-pointer font-medium">Custom OAuth client (optional)</summary>
-              <div className="mt-3 space-y-3">
-                <p className="text-sm text-slate-600">Built-in desktop client credentials are used by default. Save a custom client ID and secret here only if you want to override them.</p>
+            <details className="rounded-md border border-line-subtle bg-surface-sunken p-150">
+              <summary className="cursor-pointer font-medium text-ink">Custom OAuth client (optional)</summary>
+              <div className="mt-150 space-y-150">
+                <p className="text-body-sm text-ink-subtle">Built-in desktop client credentials are used by default. Save a custom client ID and secret here only if you want to override them.</p>
                 <AppForm key={vendor.signIn!.app?.clientId ?? ""} vendor={vendor} busy={busy} act={act} />
                 {vendor.signIn!.app && (
                   <Button quiet disabled={busy} onClick={() => act(async () => {
@@ -85,11 +85,12 @@ export function AccountsPanel() {
       ))}
       {state && state.unusedApps.length > 0 && (
         <Card title="Unused registered applications">
-          <p className="mb-4">This release cannot use them. Their secrets are still stored until you delete them here.</p>
-          <ul className="space-y-2">
+          <p className="mb-200">This release cannot use them. Their secrets are still stored until you delete them here.</p>
+          <ul className="space-y-100">
             {state.unusedApps.map(({ vendor, clientId }) => (
-              <li key={vendor}>{vendor}: <code className="break-all">{clientId}</code>{" "}
-                <Button quiet disabled={busy} aria-label={`Delete the application of ${vendor}`} onClick={() => act(async () => {
+              <li key={vendor} className="flex flex-wrap items-center gap-100">
+                <span>{vendor}: <code className="break-all">{clientId}</code></span>
+                <Button quiet size="sm" disabled={busy} aria-label={`Delete the application of ${vendor}`} onClick={() => act(async () => {
                   await request("DELETE", `accounts/apps/${vendor}`);
                   return "The application was deleted.";
                 })}>Delete</Button>
@@ -98,7 +99,7 @@ export function AccountsPanel() {
           </ul>
         </Card>
       )}
-      {others.length > 0 && <h2 className="mb-4 text-xl font-semibold">Unavailable vendors</h2>}
+      {others.length > 0 && <SectionTitle>Unavailable vendors</SectionTitle>}
       {others.map((vendor) => <VendorCard key={vendor.id} vendor={vendor} />)}
       {dialog && (
         <AuthorizationDialog
@@ -131,17 +132,20 @@ function AccountItem({ account, vendor, busy, act, onSignIn }: ActionProps & { a
     ["Access until", !isActive || account.expiresAt === null ? "no access" : `${time(account.expiresAt)}${account.renewable ? ", renewed automatically when used" : ", then a new sign-in is needed"}`],
   ];
   return (
-    <li data-testid="account" aria-label={label} className="border-b border-slate-200 pb-6 last:border-0 last:pb-0">
-      <h3 className="mb-2 font-semibold">{label}</h3>
-      <dl className="mb-2 grid gap-x-4 sm:grid-cols-[10rem_1fr]">
+    <li data-testid="account" aria-label={label} className="border-b border-line-subtle pb-300 last:border-b-0 last:pb-0">
+      <h3 className="mb-100 text-heading-xs font-semibold text-ink">{label}</h3>
+      <dl className="mb-150 grid grid-cols-1 gap-x-200 gap-y-050 sm:grid-cols-facts">
         {facts.map(([name, value]) => (
-          <div key={name} className="contents"><dt className="text-slate-600">{name}</dt><dd className="break-words">{value}</dd></div>
+          <div key={name} className="contents">
+            <dt className="text-ink-subtle">{name}</dt>
+            <dd className="break-words text-ink">{value}</dd>
+          </div>
         ))}
-        <dt className="text-slate-600">Providers</dt>
-        <dd>{account.providers.length === 0 ? "none" : account.providers.map(({ id: provider, name }) => <a key={provider} className={`${LINK} mr-3`} href={`./providers?id=${provider}`}>{name}</a>)}</dd>
+        <dt className="text-ink-subtle">Providers</dt>
+        <dd className="text-ink">{account.providers.length === 0 ? "none" : account.providers.map(({ id: provider, name }) => <a key={provider} className={`${LINK} mr-150`} href={`./providers?id=${provider}`}>{name}</a>)}</dd>
       </dl>
       {account.problem && <Notice>{account.problem.message}</Notice>}
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap items-center gap-100">
         {vendor && !isActive && <Button disabled={busy} onClick={() => onSignIn(vendor)}>Sign in again</Button>}
         {isActive && vendor?.signIn?.inference && account.providers.length === 0 && !naming && <Button disabled={busy} onClick={() => setNaming(true)}>Use as provider</Button>}
         {isActive && account.renewable && <Button quiet disabled={busy} aria-label={`Check ${label} now`} onClick={() => act(async () => {
@@ -159,12 +163,12 @@ function AccountItem({ account, vendor, busy, act, onSignIn }: ActionProps & { a
             return revocation === "nothing" ? "Removed." : `Removed. ${REVOCATIONS[revocation]}`;
           });
         }}>Remove</Button>}
-        {vendor?.signIn?.manageUrl && <a className={`${LINK} py-2`} href={vendor.signIn.manageUrl} target="_blank" rel="noopener noreferrer">Manage usage</a>}
+        {vendor?.signIn?.manageUrl && <a className={`${LINK} inline-flex min-h-control-md items-center px-100`} href={vendor.signIn.manageUrl} target="_blank" rel="noopener noreferrer">Manage usage</a>}
       </div>
       {naming && (
         <form
           method="post"
-          className="mt-4 flex max-w-xl items-end gap-2"
+          className="mt-200 flex max-w-form-md flex-wrap items-end gap-100"
           onSubmit={(event) => {
             event.preventDefault();
             const name = formValue(event.currentTarget, "name");
@@ -175,7 +179,9 @@ function AccountItem({ account, vendor, busy, act, onSignIn }: ActionProps & { a
             });
           }}
         >
-          <Field label="Name of the new provider" name="name" defaultValue={label} maxLength={80} autoComplete="off" required />
+          <div className="min-w-0 flex-1">
+            <Field label="Name of the new provider" name="name" defaultValue={label} maxLength={80} autoComplete="off" required />
+          </div>
           <Button type="submit" disabled={busy}>Create provider</Button>
         </form>
       )}
@@ -186,21 +192,21 @@ function AccountItem({ account, vendor, busy, act, onSignIn }: ActionProps & { a
 function VendorCard({ vendor, children }: { vendor: Vendor; children?: ReactNode }) {
   return (
     <Card title={vendor.name}>
-      <p className="mb-4">{vendor.summary}</p>
-      {children && <div className="mb-4 space-y-4">{children}</div>}
+      <p className="mb-200">{vendor.summary}</p>
+      {children && <div className="mb-200 space-y-200">{children}</div>}
       <details open={!vendor.signIn}>
-        <summary className="cursor-pointer font-medium">What is supported</summary>
+        <summary className="mb-100 cursor-pointer font-medium text-ink">What is supported</summary>
         <DataTable headings={["Area", "State", "Details"]}>
           {vendor.capabilities.map((capability: Capability) => (
-            <tr key={capability.area} className="border-b border-slate-200 align-top">
-              <td className="py-2 pr-4">{capability.area}</td>
-              <td className="py-2 pr-4 whitespace-nowrap">{CAPABILITY[capability.state]}</td>
-              <td className="py-2 pr-4">{capability.detail}</td>
+            <tr key={capability.area} className={TABLE_ROW}>
+              <td className={TABLE_CELL}>{capability.area}</td>
+              <td className={`${TABLE_CELL} whitespace-nowrap`}>{CAPABILITY[capability.state]}</td>
+              <td className={TABLE_CELL}>{capability.detail}</td>
             </tr>
           ))}
         </DataTable>
-        <p className="mt-4"><span className="font-medium">Instead of an account: </span>{vendor.alternative}</p>
-        <p className="mt-2">Sources: {vendor.sources.map(({ label, url }) => <a key={url} className={`${LINK} mr-3`} href={url} target="_blank" rel="noopener noreferrer">{label}</a>)}</p>
+        <p className="mt-200"><span className="font-medium">Instead of an account: </span>{vendor.alternative}</p>
+        <p className="mt-100 text-body-sm text-ink-subtle">Sources: {vendor.sources.map(({ label, url }) => <a key={url} className={`${LINK} mr-150`} href={url} target="_blank" rel="noopener noreferrer">{label}</a>)}</p>
       </details>
     </Card>
   );
@@ -212,7 +218,7 @@ function AppForm({ vendor, busy, act }: ActionProps & { vendor: Vendor }) {
   return (
     <form
       method="post"
-      className="max-w-xl space-y-4"
+      className="max-w-form-md space-y-200"
       onSubmit={(event) => {
         event.preventDefault();
         const form = event.currentTarget;

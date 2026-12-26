@@ -1,13 +1,26 @@
 import type { ComponentProps, ReactNode } from "react";
 
+export const LINK = "break-words text-link underline underline-offset-2 hover:text-link-hover";
+export const TABLE_ROW = "border-b border-line-subtle align-top last:border-b-0";
+export const TABLE_CELL = "py-150 pr-150 text-body-md text-ink last:pr-0";
+
+export function PageSection({ width = "wide", children }: { width?: "wide" | "narrow"; children: ReactNode }) {
+  const maxWidth = width === "narrow" ? "max-w-narrow" : "max-w-wide";
+  return <div className={`w-full ${maxWidth}`}>{children}</div>;
+}
+
 export function PageTitle({ children }: { children: ReactNode }) {
-  return <h1 className="mb-6 text-2xl font-semibold">{children}</h1>;
+  return <h1 className="mb-300 text-heading-lg font-bold text-ink">{children}</h1>;
+}
+
+export function SectionTitle({ children }: { children: ReactNode }) {
+  return <h2 className="mb-200 break-words text-heading-md font-semibold text-ink">{children}</h2>;
 }
 
 export function Card({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section className="mb-6 max-w-4xl rounded-lg border border-slate-300 bg-white p-6">
-      <h2 className="mb-4 text-lg font-semibold">{title}</h2>
+    <section className="mb-300 rounded-lg border border-line bg-surface p-200 shadow-raised md:p-300">
+      <h2 className="mb-200 text-heading-sm font-semibold text-ink">{title}</h2>
       {children}
     </section>
   );
@@ -15,41 +28,92 @@ export function Card({ title, children }: { title: string; children: ReactNode }
 
 export function Field({ label, ...input }: { label: string } & ComponentProps<"input">) {
   return (
-    <label className="block">
-      <span className="mb-1 block font-medium">{label}</span>
-      <input className="w-full rounded border border-slate-500 px-3 py-2" {...input} />
+    <label className="block min-w-0">
+      <span className="mb-050 block text-body-md font-medium text-ink">{label}</span>
+      <input
+        className="h-control-md w-full rounded-md border border-line-input bg-surface px-150 text-body-md text-ink disabled:bg-surface-sunken disabled:text-ink-subtle"
+        {...input}
+      />
     </label>
   );
 }
 
 export function Select({ label, ...select }: { label: string } & ComponentProps<"select">) {
   return (
-    <label className="block">
-      <span className="mb-1 block font-medium">{label}</span>
-      <select className="w-full rounded border border-slate-500 bg-white px-3 py-2" {...select} />
+    <label className="block min-w-0">
+      <span className="mb-050 block text-body-md font-medium text-ink">{label}</span>
+      <select
+        className="h-control-md w-full rounded-md border border-line-input bg-surface px-150 text-body-md text-ink disabled:bg-surface-sunken disabled:text-ink-subtle"
+        {...select}
+      />
+    </label>
+  );
+}
+
+export function TextArea({ label, ...textarea }: { label: string } & ComponentProps<"textarea">) {
+  return (
+    <label className="block min-w-0">
+      <span className="mb-050 block text-body-md font-medium text-ink">{label}</span>
+      <textarea
+        className="w-full rounded-md border border-line-input bg-surface px-150 py-100 font-mono text-code text-ink disabled:bg-surface-sunken disabled:text-ink-subtle"
+        {...textarea}
+      />
     </label>
   );
 }
 
 export function Notice({ children }: { children: ReactNode }) {
-  return <div role="status" className="my-4 max-w-4xl rounded bg-amber-100 p-3">{children}</div>;
+  return (
+    <div role="status" className="my-200 rounded-lg border border-line-warning bg-warning-subtle px-200 py-150 text-body-md text-ink">
+      {children}
+    </div>
+  );
 }
 
-export function Button({ quiet = false, ...button }: { quiet?: boolean } & ComponentProps<"button">) {
-  const color = quiet ? "bg-slate-200 text-slate-900 hover:bg-slate-300" : "bg-teal-700 text-white hover:bg-teal-800";
-  return <button type="button" className={`rounded px-4 py-2 disabled:opacity-60 ${color}`} {...button} />;
+export function Button({
+  quiet = false,
+  size = "md",
+  ...button
+}: { quiet?: boolean; size?: "sm" | "md" } & ComponentProps<"button">) {
+  const color = quiet
+    ? "border border-line bg-surface-subtle text-ink hover:bg-surface-subtle-hover"
+    : "border border-transparent bg-brand text-ink-on-brand hover:bg-brand-hover";
+  const sizeClass = size === "sm"
+    ? "min-h-control-sm px-150 py-050 text-body-md"
+    : "min-h-control-md px-200 py-100 text-body-md";
+  return (
+    <button
+      type="button"
+      className={`inline-flex shrink-0 items-center justify-center rounded-md font-medium whitespace-nowrap transition-colors disabled:opacity-60 ${sizeClass} ${color}`}
+      {...button}
+    />
+  );
 }
 
 export function ErrorText({ children }: { children: string | null }) {
-  return <p role="alert" className="text-red-800 empty:hidden">{children}</p>;
+  return <p role="alert" className="text-body-md font-medium text-danger empty:hidden">{children}</p>;
 }
 
-export function DataTable({ headings, children }: { headings: readonly string[]; children: ReactNode }) {
+export function DataTable({
+  headings,
+  testId,
+  children,
+}: {
+  headings: readonly string[];
+  testId?: string;
+  children: ReactNode;
+}) {
   return (
     <div className="overflow-x-auto">
-      <table className="w-full text-left">
+      <table className="w-full border-collapse text-left" data-testid={testId}>
         <thead>
-          <tr className="border-b border-slate-300">{headings.map((heading) => <th key={heading} scope="col" className="py-2 pr-4">{heading}</th>)}</tr>
+          <tr className="border-b border-line">
+            {headings.map((heading) => (
+              <th key={heading} scope="col" className="py-100 pr-150 align-bottom text-heading-xs font-semibold text-ink-subtle last:pr-0">
+                {heading}
+              </th>
+            ))}
+          </tr>
         </thead>
         <tbody>{children}</tbody>
       </table>

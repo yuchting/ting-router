@@ -1,6 +1,6 @@
 import type { CostState, UsageRequestRow } from "../shared/usage-types.ts";
 
-export const LINK = "break-all text-teal-800 underline";
+export { LINK } from "./ui.tsx";
 
 /** Groups the digits of a decimal string of any length. */
 export function tokens(count: string | number | null): string {

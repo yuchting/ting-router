@@ -67,14 +67,14 @@ export function ProviderModels({ provider, onChange }: EditorProps) {
 
   return (
     <Card title="Models">
-      <p className="mb-4">
+      <p className="mb-200">
         Clients see only the public names of the models you select. An empty public name is filled in when you save and then stays the same.
       </p>
-      <div className="mb-4 flex flex-wrap items-end gap-2">
+      <div className="mb-200 flex flex-wrap items-end gap-150">
         <Button quiet disabled={busy || !isUsable} onClick={() => void discover()}>Discover models</Button>
         <form
           method="post"
-          className="flex items-end gap-2"
+          className="flex min-w-0 flex-wrap items-end gap-100"
           onSubmit={(event) => {
             event.preventDefault();
             const model = formValue(event.currentTarget, "model").trim();
@@ -96,31 +96,37 @@ export function ProviderModels({ provider, onChange }: EditorProps) {
         </Notice>
       )}
       {rows.size === 0 ? (
-        <p className="my-4">No models yet. Discover them, or add names manually.</p>
+        <p className="my-200">No models yet. Discover them, or add names manually.</p>
       ) : (
         <>
-          <div className="my-4 flex flex-wrap items-end gap-4">
+          <div className="my-200 flex flex-wrap items-end gap-200">
             <Field label="Filter" type="search" value={filter} onChange={(event) => setFilter(event.target.value)} />
-            <label className="flex items-center gap-2 py-2">
+            <label className="flex h-control-md items-center gap-100">
               <input type="checkbox" checked={allVisible} disabled={visible.length === 0} onChange={() => edit(visible.map(([model]) => model), { selected: !allVisible })} />
               Select all shown ({visible.length})
             </label>
-            <p className="py-2">{chosen} selected</p>
+            <p className="flex h-control-md items-center text-body-sm text-ink-subtle tabular-nums">{chosen} selected</p>
           </div>
-          <div className="max-h-96 overflow-auto border border-slate-300">
-            <table className="w-full text-left">
-              <thead className="sticky top-0 bg-white">
-                <tr>{["Use", "Provider model", "Public name", "Test"].map((heading) => <th key={heading} scope="col" className="px-3 py-2">{heading}</th>)}</tr>
+          <div className="max-h-scroll-table overflow-auto rounded-md border border-line">
+            <table className="w-full border-collapse text-left">
+              <thead className="sticky top-0 bg-surface">
+                <tr className="border-b border-line">
+                  {["Use", "Provider model", "Public name", "Test"].map((heading) => (
+                    <th key={heading} scope="col" className="px-150 py-100 text-heading-xs font-semibold whitespace-nowrap text-ink-subtle">
+                      {heading}
+                    </th>
+                  ))}
+                </tr>
               </thead>
               <tbody>
                 {visible.map(([model, row]) => (
-                  <tr key={model} className="border-t border-slate-200">
-                    <td className="px-3 py-2"><input type="checkbox" aria-label={`Use ${model}`} checked={row.selected} onChange={() => edit([model], { selected: !row.selected })} /></td>
-                    <td className="px-3 py-2"><code className="break-all">{model}</code></td>
-                    <td className="px-3 py-2">
+                  <tr key={model} className="border-t border-line-subtle align-middle">
+                    <td className="px-150 py-100"><input type="checkbox" aria-label={`Use ${model}`} checked={row.selected} onChange={() => edit([model], { selected: !row.selected })} /></td>
+                    <td className="px-150 py-100"><code className="break-all">{model}</code></td>
+                    <td className="px-150 py-100">
                       <input
                         aria-label={`Public name for ${model}`}
-                        className="w-full rounded border border-slate-500 px-2 py-1 disabled:bg-slate-100"
+                        className="h-control-sm w-full rounded-md border border-line-input bg-surface px-100 text-body-md text-ink disabled:bg-surface-sunken disabled:text-ink-subtle"
                         value={row.alias}
                         disabled={!row.selected}
                         maxLength={128}
@@ -128,7 +134,7 @@ export function ProviderModels({ provider, onChange }: EditorProps) {
                         onChange={(event) => edit([model], { alias: event.target.value })}
                       />
                     </td>
-                    <td className="px-3 py-2"><Button quiet aria-label={`Test ${model}`} disabled={busy || !isUsable} onClick={() => runTest(model)}>Test</Button></td>
+                    <td className="px-150 py-100"><Button quiet size="sm" aria-label={`Test ${model}`} disabled={busy || !isUsable} onClick={() => runTest(model)}>Test</Button></td>
                   </tr>
                 ))}
               </tbody>
@@ -136,7 +142,7 @@ export function ProviderModels({ provider, onChange }: EditorProps) {
           </div>
         </>
       )}
-      <div className="mt-4"><Button disabled={busy} onClick={() => void save()}>Save models</Button></div>
+      <div className="mt-200"><Button disabled={busy} onClick={() => void save()}>Save models</Button></div>
     </Card>
   );
 }

@@ -4,7 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import type { ApiKey } from "../shared/api-types.ts";
 import type { Provider } from "../shared/provider-types.ts";
 import { REQUEST_OUTCOMES, USAGE_GROUPS, type CostState, type UsageBucket, type UsageGroup, type UsageReport, type UsageRequestRow, type UsageScope, type UsageTotals } from "../shared/usage-types.ts";
-import { Button, Card, DataTable, ErrorText, Field, Select } from "./ui.tsx";
+import { Button, Card, DataTable, ErrorText, Field, Select, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { cost, duration, LINK, time, tokens } from "./usage-format.ts";
 import { request, useAction } from "./use-request.ts";
 
@@ -60,43 +60,43 @@ export function UsagePanel({ query }: { query: Query }) {
               {report.groups[group].rows.length > 0 && (
                 <DataTable headings={["Name", "Requests", "Attempts", "Input tokens", "Output tokens", "Known cost"]}>
                   {report.groups[group].rows.map((row) => (
-                    <tr key={row.id ?? ""} className="border-b border-slate-200">
-                      <td className="py-2 pr-4">{row.id === null ? "none" : <a className={LINK} href={filtered(group, row.id)}>{row.label ?? row.id}</a>}</td>
-                      <td className="py-2 pr-4">{row.requests}</td>
-                      <td className="py-2 pr-4">{row.attempts}</td>
-                      <td className="py-2 pr-4"><Sum total={row} name="input" /></td>
-                      <td className="py-2 pr-4"><Sum total={row} name="output" /></td>
-                      <td className="py-2 pr-4">{costOf(row)}</td>
+                    <tr key={row.id ?? ""} className={TABLE_ROW}>
+                      <td className={`${TABLE_CELL} whitespace-nowrap`}>{row.id === null ? "none" : <a className={LINK} href={filtered(group, row.id)}>{row.label ?? row.id}</a>}</td>
+                      <td className={`${TABLE_CELL} tabular-nums`}>{row.requests}</td>
+                      <td className={`${TABLE_CELL} tabular-nums`}>{row.attempts}</td>
+                      <td className={`${TABLE_CELL} tabular-nums`}><Sum total={row} name="input" /></td>
+                      <td className={`${TABLE_CELL} tabular-nums`}><Sum total={row} name="output" /></td>
+                      <td className={`${TABLE_CELL} tabular-nums`}>{costOf(row)}</td>
                     </tr>
                   ))}
                 </DataTable>
               )}
-              {report.groups[group].more && <p className="mt-2">Only the 100 entries with the most attempts are shown.</p>}
+              {report.groups[group].more && <p className="mt-150 text-body-sm text-ink-subtle">Only the 100 entries with the most attempts are shown.</p>}
             </Card>
           ))}
         </>
       )}
       <Card title="Requests">
         {report && rows.length === 0 && <p>No requests in this period.</p>}
-        {isPart && rows.length > 0 && <p className="mb-2 text-sm">Tokens and costs cover only the attempts that match the filter, as in the overview. Open a request to see all of its attempts.</p>}
+        {isPart && rows.length > 0 && <p className="mb-150 text-body-sm text-ink-subtle">Tokens and costs cover only the attempts that match the filter, as in the overview. Open a request to see all of its attempts.</p>}
         {rows.length > 0 && (
           <DataTable headings={["Time", "Name", "Last provider", "Outcome", ...(isPart ? ["Matching attempts", "Matching input", "Matching output", "Matching cost"] : ["Attempts", "Input", "Output", "Cost"]), "Duration"]}>
             {rows.map((row) => (
-              <tr key={row.traceId} className="border-b border-slate-200">
-                <td className="py-2 pr-4"><a className="text-teal-800 underline" href={`./usage?request=${row.traceId}`}>{time(row.at)}</a></td>
-                <td className="py-2 pr-4 break-all">{row.route?.alias ?? "none"}</td>
-                <td className="py-2 pr-4 break-all">{row.provider === null ? "none" : `${row.model ?? "unknown model"} (${row.provider})`}</td>
-                <td className="py-2 pr-4">{row.outcome}{row.code && ` (${row.code})`}</td>
-                <td className="py-2 pr-4">{isPart ? `${row.matching} of ${row.attempts}` : row.attempts}</td>
-                <td className="py-2 pr-4"><Counted row={row} name="input" /></td>
-                <td className="py-2 pr-4"><Counted row={row} name="output" /></td>
-                <td className="py-2 pr-4">{cost(row.cost)}</td>
-                <td className="py-2 pr-4">{duration(row.durationMs)}</td>
+              <tr key={row.traceId} className={TABLE_ROW}>
+                <td className={`${TABLE_CELL} whitespace-nowrap tabular-nums`}><a className={LINK} href={`./usage?request=${row.traceId}`}>{time(row.at)}</a></td>
+                <td className={`${TABLE_CELL} whitespace-nowrap`}>{row.route?.alias ?? "none"}</td>
+                <td className={TABLE_CELL}>{row.provider === null ? "none" : `${row.model ?? "unknown model"} (${row.provider})`}</td>
+                <td className={TABLE_CELL}>{row.outcome}{row.code && ` (${row.code})`}</td>
+                <td className={`${TABLE_CELL} tabular-nums`}>{isPart ? `${row.matching} of ${row.attempts}` : row.attempts}</td>
+                <td className={`${TABLE_CELL} tabular-nums`}><Counted row={row} name="input" /></td>
+                <td className={`${TABLE_CELL} tabular-nums`}><Counted row={row} name="output" /></td>
+                <td className={`${TABLE_CELL} tabular-nums`}>{cost(row.cost)}</td>
+                <td className={`${TABLE_CELL} whitespace-nowrap tabular-nums`}>{duration(row.durationMs)}</td>
               </tr>
             ))}
           </DataTable>
         )}
-        {next && <div className="mt-4"><Button quiet disabled={busy} onClick={() => void run(() => load(filter, next))}>Load older requests</Button></div>}
+        {next && <div className="mt-200"><Button quiet disabled={busy} onClick={() => void run(() => load(filter, next))}>Load older requests</Button></div>}
       </Card>
     </>
   );
@@ -119,14 +119,14 @@ function Counted({ row, name }: { row: UsageRequestRow; name: "input" | "output"
   // Without a contacted provider there is nothing to count.
   if (row.cost.state === null) return <>none</>;
   const isPartial = row[name] !== null && row.unknownAttempts > 0;
-  return <>{tokens(row[name])}{isPartial && <span className="text-sm">{`, ${row.unknownAttempts} attempts not fully known`}</span>}</>;
+  return <>{tokens(row[name])}{isPartial && <span className="text-body-sm text-ink-subtle">{`, ${row.unknownAttempts} attempts not fully known`}</span>}</>;
 }
 
 /** The sum of the known counts, and how many attempts it does not cover. */
 function Sum<Name extends keyof UsageTotals["tokens"]>({ total, name }: { total: { attempts: number; tokens: Pick<UsageTotals["tokens"], Name> }; name: Name }) {
   const { known, unknownAttempts } = total.tokens[name];
   if (total.attempts > 0 && unknownAttempts === total.attempts) return <>unknown</>;
-  return <>{tokens(known)}{unknownAttempts > 0 && <span className="text-sm">{`, unknown for ${unknownAttempts} of ${total.attempts}`}</span>}</>;
+  return <>{tokens(known)}{unknownAttempts > 0 && <span className="text-body-sm text-ink-subtle">{`, unknown for ${unknownAttempts} of ${total.attempts}`}</span>}</>;
 }
 
 function Overview({ report: { totals, outcomes, buckets, bucketMs, from, to, scope } }: { report: UsageReport }) {
@@ -144,15 +144,20 @@ function Overview({ report: { totals, outcomes, buckets, bucketMs, from, to, sco
   ];
   return (
     <Card title="Overview">
-      {scope === "matching" && <p className="mb-4 text-sm">Requests are counted if at least one of their attempts matches the filter. Attempts, tokens and costs are those of the matching attempts only. The outcomes are those of the whole requests.</p>}
-      <dl data-testid="totals" className="grid grid-cols-3 gap-4">
-        {figures.map(([label, value]) => <div key={label}><dt className="text-sm">{label}</dt><dd className="font-semibold break-all">{value}</dd></div>)}
+      {scope === "matching" && <p className="mb-200 text-body-sm text-ink-subtle">Requests are counted if at least one of their attempts matches the filter. Attempts, tokens and costs are those of the matching attempts only. The outcomes are those of the whole requests.</p>}
+      <dl data-testid="totals" className="grid grid-cols-1 gap-150 xs:grid-cols-2 md:grid-cols-3">
+        {figures.map(([label, value]) => (
+          <div key={label} className="rounded-md border border-line-subtle bg-surface-sunken p-150">
+            <dt className="mb-050 text-body-sm text-ink-subtle">{label}</dt>
+            <dd className="break-all text-metric-sm font-bold text-ink tabular-nums">{value}</dd>
+          </div>
+        ))}
       </dl>
-      <p className="mt-4">
+      <p className="mt-200">
         {REQUEST_OUTCOMES.filter((outcome) => outcomes[outcome]).map((outcome) => `${outcome}: ${outcomes[outcome]}`).join(", ")}
       </p>
       {states.partial + states.unknown + states.assumed > 0 && (
-        <p className="mt-2 text-sm">
+        <p className="mt-100 text-body-sm text-ink-subtle">
           {`Cost of the ${totals.attempts} attempts: ${states.complete} complete, ${states.assumed} with unreported cache use counted as none, ${states.partial} known in part, ${states.unknown} unknown. `}
           Unknown counts and prices are never treated as zero.
         </p>
@@ -168,30 +173,32 @@ function Series({ buckets, bucketMs, from, to }: Pick<UsageReport, "buckets" | "
   const highest = Math.max(1, ...buckets.map(({ requests }) => requests));
   const label = ({ from: at }: UsageBucket) => (bucketMs === HOUR ? time(at) : `${new Date(at).toISOString().slice(0, 10)} UTC`);
   return (
-    <figure className="mt-6">
-      <figcaption className="mb-2 font-medium">{`Requests per ${bucketMs === HOUR ? "hour" : "day"}, at most ${highest}. The dark part did not complete.`}</figcaption>
+    <figure className="mt-300">
+      <figcaption className="mb-100 font-medium text-ink">{`Requests per ${bucketMs === HOUR ? "hour" : "day"}, at most ${highest}. The dark part did not complete.`}</figcaption>
       {/* Attributes instead of styles, which the content security policy refuses. */}
-      <svg viewBox={`0 0 ${count * 10} 100`} preserveAspectRatio="none" className="h-32 w-full border-b border-slate-500" role="img" aria-label="Requests over time. The table below has the same data.">
+      <svg viewBox={`0 0 ${count * 10} 100`} preserveAspectRatio="none" className="h-chart w-full border-b border-line-input" role="img" aria-label="Requests over time. The table below has the same data.">
         {buckets.map((bucket) => {
           const x = (Math.round(bucket.from / bucketMs) - first) * 10 + 1;
           const [all, problems] = [(bucket.requests / highest) * 96, (bucket.problems / highest) * 96];
           return (
             <g key={bucket.from}>
-              <rect x={x} y={100 - all} width={8} height={all} className="fill-teal-500" />
-              <rect x={x} y={100 - problems} width={8} height={problems} className="fill-slate-800" />
+              <rect x={x} y={100 - all} width={8} height={all} className="fill-chart-primary" />
+              <rect x={x} y={100 - problems} width={8} height={problems} className="fill-chart-problem" />
             </g>
           );
         })}
       </svg>
-      <details className="mt-2">
-        <summary>Values</summary>
-        <DataTable headings={["From", "Requests", "Not completed", "Known input", "Known output", "Known cost"]}>
-          {buckets.map((bucket) => (
-            <tr key={bucket.from} className="border-b border-slate-200">
-              {[label(bucket), bucket.requests, bucket.problems, <Sum key="i" total={bucket} name="input" />, <Sum key="o" total={bucket} name="output" />, costOf(bucket)].map((value, index) => <td key={index} className="py-1 pr-4">{value}</td>)}
-            </tr>
-          ))}
-        </DataTable>
+      <details className="mt-150">
+        <summary className="cursor-pointer font-medium text-ink">Values</summary>
+        <div className="mt-100">
+          <DataTable headings={["From", "Requests", "Not completed", "Known input", "Known output", "Known cost"]}>
+            {buckets.map((bucket) => (
+              <tr key={bucket.from} className={TABLE_ROW}>
+                {[label(bucket), bucket.requests, bucket.problems, <Sum key="i" total={bucket} name="input" />, <Sum key="o" total={bucket} name="output" />, costOf(bucket)].map((value, index) => <td key={index} className={`${TABLE_CELL} tabular-nums`}>{value}</td>)}
+              </tr>
+            ))}
+          </DataTable>
+        </div>
       </details>
     </figure>
   );
@@ -220,7 +227,7 @@ function UsageFilters({ query, range }: { query: Query; range: string }) {
   };
   return (
     <Card title="Filter">
-      <form method="get" action="./usage" className="grid grid-cols-3 gap-4">
+      <form method="get" action="./usage" className="grid grid-cols-1 gap-150 xs:grid-cols-2 md:grid-cols-3">
         <Select label="Period" name="range" defaultValue={range}>
           {Object.entries(RANGES).map(([value, [label]]) => <option key={value} value={value}>{label}</option>)}
         </Select>
@@ -232,9 +239,9 @@ function UsageFilters({ query, range }: { query: Query; range: string }) {
           <option value="">All</option>
           {REQUEST_OUTCOMES.map((outcome) => <option key={outcome} value={outcome}>{outcome}</option>)}
         </Select>
-        <div className="col-span-3 flex items-center gap-4">
+        <div className="col-span-full flex flex-wrap items-center gap-200">
           <Button type="submit">Apply</Button>
-          <a className="text-teal-800 underline" href="./usage">Reset</a>
+          <a className={LINK} href="./usage">Reset</a>
         </div>
       </form>
     </Card>

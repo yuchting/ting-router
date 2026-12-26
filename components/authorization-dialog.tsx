@@ -71,18 +71,18 @@ export function AuthorizationDialog({ vendor, account, onClose }: Props) {
     <dialog
       ref={dialog}
       aria-labelledby="authorization-title"
-      className="m-auto w-full max-w-xl rounded-lg border border-slate-300 bg-white p-6 backdrop:bg-slate-900/50"
+      className="m-auto w-dialog rounded-xl border border-line bg-surface p-200 text-ink shadow-overlay backdrop:bg-nav/50 md:p-300"
       onCancel={(event) => {
         event.preventDefault();
         close();
       }}
     >
-      <h2 id="authorization-title" className="mb-4 text-lg font-semibold">{account ? `Sign in to ${account.label} again` : `Add an account: ${vendor.name}`}</h2>
+      <h2 id="authorization-title" className="mb-200 text-heading-sm font-semibold text-ink">{account ? `Sign in to ${account.label} again` : `Add an account: ${vendor.name}`}</h2>
       {!current && flows.length === 0 && signIn.callbackProblem && <Notice>{signIn.callbackProblem}</Notice>}
       {!current && flow && (
         <form
           method="post"
-          className="space-y-4"
+          className="space-y-200"
           onSubmit={(event) => {
             event.preventDefault();
             const form = event.currentTarget;
@@ -97,9 +97,9 @@ export function AuthorizationDialog({ vendor, account, onClose }: Props) {
             </Select>
           )}
           {signIn.riskNotice && <Notice>{signIn.riskNotice}</Notice>}
-          <label className="flex items-start gap-2"><input type="checkbox" name="confirmed" className="mt-1.5" required /> {signIn.confirmation}</label>
+          <label className="flex items-start gap-100"><input type="checkbox" name="confirmed" className="mt-050" required /> <span>{signIn.confirmation}</span></label>
           <ErrorText>{error}</ErrorText>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-100">
             <Button type="submit" disabled={busy}>Continue</Button>
             <Button quiet onClick={close}>Cancel</Button>
           </div>
@@ -107,13 +107,13 @@ export function AuthorizationDialog({ vendor, account, onClose }: Props) {
       )}
       {!current && !flow && <Button quiet onClick={close}>Close</Button>}
       {current && isOpen(current) && (
-        <div className="space-y-4">
+        <div className="space-y-200">
           <Steps authorization={current} />
           {current.paste && current.state === "waiting" && (
             <form
               method="post"
               autoComplete="off"
-              className="space-y-4"
+              className="space-y-200"
               onSubmit={(event) => {
                 event.preventDefault();
                 const form = event.currentTarget;
@@ -132,11 +132,11 @@ export function AuthorizationDialog({ vendor, account, onClose }: Props) {
         </div>
       )}
       {current && !isOpen(current) && (
-        <div className="space-y-4">
+        <div className="space-y-200">
           {current.state === "completed" ? (
             <p role="status">The account is signed in.{signIn.manageUrl && <> Requests with its models use the plan of this account. <a className={LINK} href={signIn.manageUrl} target="_blank" rel="noopener noreferrer">Manage usage</a></>}</p>
           ) : (
-            <p role="alert" className="text-red-800">{current.message ?? "The sign-in was not finished."}{current.revocation && ` The vendor had already issued access, which was not stored. ${REVOCATIONS[current.revocation]}`}</p>
+            <p role="alert" className="font-medium text-danger">{current.message ?? "The sign-in was not finished."}{current.revocation && ` The vendor had already issued access, which was not stored. ${REVOCATIONS[current.revocation]}`}</p>
           )}
           <Button onClick={close}>Close</Button>
         </div>
@@ -156,7 +156,7 @@ function Steps({ authorization: { url, flow, userCode, paste, pasteAcceptsCode, 
           ? `Open the vendor's page and sign in there. The final browser redirect (${redirectHint ?? "to localhost"}) does not need to load — copy its complete URL from the address bar and paste it below.${pasteAcceptsCode ? " You can also paste the one-time code or code#state." : ""}`
           : "Open the vendor's page and sign in there. Copy the one-time code that it shows at the end.")}
       </p>
-      {userCode && <p>Code: <code data-testid="user-code" className="rounded bg-slate-100 px-3 py-2 text-xl font-semibold tracking-widest">{userCode}</code></p>}
+      {userCode && <p>Code: <code data-testid="user-code" className="rounded-sm bg-surface-sunken px-150 py-100 text-metric-sm font-bold tracking-widest text-ink">{userCode}</code></p>}
       <p><a data-testid="authorization-url" className={LINK} href={url} target="_blank" rel="noopener noreferrer">Open the sign-in page at {new URL(url).host}</a></p>
     </>
   );

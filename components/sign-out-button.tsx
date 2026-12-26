@@ -17,7 +17,7 @@ function useSignOut() {
 export function LogoutForm() {
   const { busy, error, signOut } = useSignOut();
   return (
-    <div className="space-y-4">
+    <div className="space-y-200">
       <p>Ends this session in the browser and on the server.</p>
       <ErrorText>{error}</ErrorText>
       <Button disabled={busy} onClick={signOut}>Log out</Button>
@@ -29,11 +29,11 @@ export function SignOutButton() {
   const { busy, error, signOut } = useSignOut();
   return (
     <>
-      <p role="alert" className="px-3 text-sm text-red-200 empty:hidden">{error}</p>
+      <p role="alert" className="px-150 text-body-sm text-danger-inverse empty:hidden">{error}</p>
       <button
         type="button"
         disabled={busy}
-        className="rounded px-3 py-2 text-left hover:bg-slate-700 disabled:opacity-60"
+        className="flex min-h-control-md w-full items-center rounded-md px-150 py-100 text-left text-body-md text-ink-inverse transition-colors hover:bg-nav-hover disabled:opacity-60"
         onClick={signOut}
       >
         Sign out

@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { ServerResponse } from "node:http";
+import { STANDALONE_PAGE_CSS } from "../../shared/design-tokens.ts";
 
 /**
  * The page to which a vendor sends the browser back. The session cookie is
@@ -23,10 +24,7 @@ export function sendCallbackPage(res: ServerResponse, trusted: boolean): void {
 <title>Account sign-in - ting-router</title>
 <link rel="icon" href="data:,">
 <style nonce="${nonce}">
-body { margin: 0; background: #f1f5f9; color: #0f172a; font: 16px/1.5 system-ui, sans-serif; }
-main { max-width: 34rem; margin: 3rem auto; padding: 2rem; background: #fff; border: 1px solid #cbd5e1; border-radius: .5rem; }
-h1 { margin-top: 0; font-size: 1.4rem; }
-a { color: #115e59; }
+${STANDALONE_PAGE_CSS}
 </style>
 </head>
 <body>

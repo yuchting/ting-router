@@ -7,6 +7,7 @@ import type { VendorAdapter } from "../../server/accounts/vendor.ts";
 import { AdminAuth, INITIAL_PASSWORD } from "../../server/admin-auth.ts";
 import { openDatabase } from "../../server/database.ts";
 import type { History, HistoryConfig } from "../../server/history/history.ts";
+import type { DraftLimits } from "../../server/draft-tests.ts";
 import type { RequestContext } from "../../server/http-boundary.ts";
 import type { InferenceLimits } from "../../server/inference/gateway.ts";
 import type { InferenceHooks } from "../../server/inference/telemetry.ts";
@@ -61,6 +62,7 @@ export interface StartOptions {
   /** Without them the server is as in production, which has none. */
   vendors?: readonly VendorAdapter[];
   authorization?: AuthorizationOptions;
+  draftLimits?: Partial<DraftLimits>;
   /** Pretends every connection comes from this address, without an external listener. */
   peerAddress?: string;
 }
@@ -79,7 +81,7 @@ export async function startTing(options: StartOptions = {}): Promise<TestInstanc
   };
   const servers = createTingServer({
     config: { host: "127.0.0.1", port, tlsProxyPort: null, dataDir: dir.path, historyDir: dir.path, keyFile: join(dir.path, "provider.key"), privateUpstreams: options.privateUpstreams ?? new Set() }, db, renderer, extraRoutes: options.extraRoutes, inferenceLimits: options.limits,
-    inferenceHooks: options.hooks, modifierRules: options.rules, sessionLimits: options.sessionLimits, historyConfig: options.history, vendorAdapters: options.vendors, authorizationOptions: options.authorization,
+    inferenceHooks: options.hooks, modifierRules: options.rules, sessionLimits: options.sessionLimits, historyConfig: options.history, vendorAdapters: options.vendors, authorizationOptions: options.authorization, draftLimits: options.draftLimits,
   });
   if (options.peerAddress) {
     for (const server of [servers.direct, servers.tlsProxy]) {

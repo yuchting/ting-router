@@ -29,7 +29,7 @@ test("pages redirect to login under the mount and back once signed in", async ()
   const root = new Client(ting.origin);
   assert.equal((await root.send("GET", "/keys")).headers.get("location"), "/login");
   await root.login();
-  assert.equal((await root.send("GET", "/keys")).text, "page /keys");
+  assert.equal((await root.send("GET", "/endpoint")).text, "page /endpoint");
   assert.equal((await root.send("GET", "/login")).headers.get("location"), "/management");
   assert.equal((await root.send("PUT", "/api/public-url", { url: `${ting.origin}/ting` })).status, 200);
 
@@ -37,7 +37,7 @@ test("pages redirect to login under the mount and back once signed in", async ()
   assert.equal((await mounted.send("GET", "/keys")).headers.get("location"), "/ting/login");
   const login = await mounted.login();
   assert.match(login.setCookies[0]!, /; Path=\/ting(;|$)/);
-  assert.equal((await mounted.send("GET", "/keys")).text, "page /keys");
+  assert.equal((await mounted.send("GET", "/endpoint")).text, "page /endpoint");
   assert.equal((await mounted.send("GET", "/login")).headers.get("location"), "/ting/management");
   assert.equal((await mounted.send("GET", "/unknown")).status, 404);
   assert.equal((await mounted.send("POST", "/keys", {})).status, 405);

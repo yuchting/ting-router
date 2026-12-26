@@ -13,6 +13,8 @@ const base64 = (value: unknown) => Buffer.from(typeof value === "string" ? value
 export interface VendorRequest {
   method: string;
   path: string;
+  /** The query, with its question mark, or "". */
+  search: string;
   headers: http.IncomingHttpHeaders;
   form: Record<string, string>;
   body: any;
@@ -76,7 +78,7 @@ export async function startVendor(): Promise<FakeVendor> {
     for await (const chunk of req.setEncoding("utf8")) text += chunk;
     const url = new URL(req.url!, vendor.origin);
     const isForm = req.headers["content-type"]?.startsWith("application/x-www-form-urlencoded") ?? false;
-    const request: VendorRequest = { method: req.method!, path: url.pathname, headers: req.headers, form: isForm ? Object.fromEntries(new URLSearchParams(text)) : {}, body: isForm || text === "" ? null : JSON.parse(text) };
+    const request: VendorRequest = { method: req.method!, path: url.pathname, search: url.search, headers: req.headers, form: isForm ? Object.fromEntries(new URLSearchParams(text)) : {}, body: isForm || text === "" ? null : JSON.parse(text) };
     vendor.requests.push(request);
     const override = vendor.override.get(url.pathname);
     if (override) return void override(res, request);

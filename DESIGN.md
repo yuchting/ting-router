@@ -27,10 +27,10 @@ Per ADS Grid rules:
 
 | Token | CSS / Tailwind | Value | Usage |
 | --- | --- | --- | --- |
-| `wide` | `max-w-wide` (`--container-wide`) | `81rem` (`1296px`) | ADS Fixed-Wide default shell cap for data-dense pages: `/keys`, `/providers`, `/accounts`, `/quota`, `/models`, `/combos`, `/modifiers`, `/usage`, `/pricing`, `/logs` |
+| `wide` | `max-w-wide` (`--container-wide`) | `81rem` (`1296px`) | ADS Fixed-Wide default shell cap for data-dense pages: `/providers`, `/quota`, `/combos`, `/modifiers`, `/usage`, `/pricing`, `/logs` |
 | `narrow` | `max-w-narrow` (`--container-narrow`) | `54rem` (`864px`) | ADS Fixed-Narrow via `<PageSection width="narrow">` for prose/settings pages: `/management`, `/endpoint`, `/settings` |
 | `auth` | `max-w-auth` (`--container-auth`) | `30rem` (`480px`) | Centered single-card surfaces: `/login`, `/setup`, `/oauth-callback`, and loopback sign-in results |
-| `dialog` | `w-dialog` (`--container-dialog`) | `min(36rem, calc(100vw - 2rem))` | Modal `<dialog>` overlays (for example, `AuthorizationDialog`) |
+| `dialog` | `w-dialog` (`--container-dialog`) | `min(36rem, calc(100vw - 2rem))` | Modal `<dialog>` overlays through the shared `Dialog` (for example, `AuthorizationDialog`, `ProviderDraftDialog`) |
 | `form-sm` | `max-w-form-sm` | `30rem` (`480px`) | Short single-column forms (create key, change password, create modifier profile) |
 | `form-md` | `max-w-form-md` | `36rem` (`576px`) | Standard multi-field forms (provider connection, egress proxy, history retention, OAuth app config) |
 | `form-lg` | `max-w-form-lg` | `44rem` (`704px`) | Complex stacked editors (Combo candidate ordering) |
@@ -79,7 +79,7 @@ Every margin, padding, and gap uses one of the 14 ADS spacing tokens anchored at
 | --- | --- | --- | --- | --- |
 | `heading-xl` | `text-heading-xl` | `1.75rem / 2rem` (`28px / 32px`) | `700` bold | Standalone brand title on `/login` |
 | `heading-lg` | `text-heading-lg` | `1.5rem / 1.75rem` (`24px / 28px`) | `700` bold | Single `<h1>` page title (`PageTitle`) and standalone `/setup` heading |
-| `heading-md` | `text-heading-md` | `1.25rem / 1.5rem` (`20px / 24px`) | `600` semibold | Major section / entity detail heading (`SectionTitle`) |
+| `heading-md` | `text-heading-md` | `1.25rem / 1.5rem` (`20px / 24px`) | `600` semibold | Major section / entity detail heading (`SectionTitle`, or `SectionHeader` for a linkable section with actions) |
 | `heading-sm` | `text-heading-sm` | `1rem / 1.25rem` (`16px / 20px`) | `600` semibold | `Card` title, `<dialog>` title, sidebar brand label |
 | `heading-xs` | `text-heading-xs` | `0.875rem / 1.25rem` (`14px / 20px`) | `600` semibold | Table column headers (`<th>`) and compact subheadings |
 | `body-lg` | `text-body-lg` | `1rem / 1.5rem` (`16px / 24px`) | `400` regular | Extended prose (use sparingly) |
@@ -138,7 +138,7 @@ Mobile adaptation invariants:
 | `sm` | `4px` | Compact tags, inline code highlights |
 | `md` | `6px` | Interactive controls: buttons, inputs, selects, textareas, nav links, KPI tiles |
 | `lg` | `8px` | Containment surfaces: cards, notices, console log box, detail blocks |
-| `xl` | `12px` | Modal dialogs (`AuthorizationDialog`) |
+| `xl` | `12px` | Modal dialogs (`Dialog`) |
 | `full` | `999px` | Circular/pill indicators |
 
 ### Borders, Focus Ring, Elevation, and Z-Index

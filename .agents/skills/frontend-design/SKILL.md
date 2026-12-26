@@ -18,7 +18,7 @@ Follow this workflow for every frontend addition or edit so visual layout, token
    - Do not mix other design systems or arbitrary Tailwind defaults into the ADS token set.
 
 2. **Build with locked ADS Design Tokens and shared primitives**
-   - Reuse `PageSection`, `PageTitle`, `SectionTitle`, `Card`, `Field`, `Select`, `TextArea`, `Notice`, `Button`, `ErrorText`, `DataTable`, `LINK`, `TABLE_ROW`, and `TABLE_CELL` from `components/ui.tsx`.
+   - Reuse `PageSection`, `PageTitle`, `SectionTitle`, `SectionHeader`, `Card`, `Field`, `Select`, `TextArea`, `Notice`, `Button`, `ErrorText`, `DataTable`, `LINK`, `TABLE_ROW`, and `TABLE_CELL` from `components/ui.tsx`, and `Dialog` from `components/dialog.tsx` for modal dialogs.
    - Use only ADS `@theme` tokens (`p-200`, `gap-100`, `rounded-md`, `text-body-md`, `bg-surface`, `text-ink`, etc.). Never use inline `style={...}`, arbitrary bracket values, legacy numeric spacing, bare `rounded`, legacy font sizes/max-widths, or raw Tailwind palettes.
    - Keep every console page exactly one path segment below the mount root; navigate with relative links (`./path`) or `relativeHref()`. Keep `<aside>` and `<nav aria-label="Main">` unique in the DOM.
    - Reuse `STANDALONE_PAGE_CSS` from `shared/design-tokens.ts` for plain-HTML server pages (`/setup`, `/oauth-callback`, loopback callback).

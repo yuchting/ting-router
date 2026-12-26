@@ -37,7 +37,7 @@ after(async () => {
   await renderer?.close();
 });
 
-async function openConsole(mount: string, heading = "ChatGPT"): Promise<{ context: BrowserContext; page: Page; problems: string[] }> {
+async function openConsole(mount: string, path = "/providers?vendor=chatgpt", heading = "ChatGPT"): Promise<{ context: BrowserContext; page: Page; problems: string[] }> {
   base = ting.origin + mount;
   new PublicUrlSetting(ting.db).set(base);
   const context = await browser.newContext();
@@ -57,7 +57,7 @@ async function openConsole(mount: string, heading = "ChatGPT"): Promise<{ contex
   await page.getByLabel("Password").fill(PASSWORD);
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.waitForURL(`${base}/management`);
-  await page.goto(`${base}/accounts`);
+  await page.goto(base + path);
   await page.getByRole("heading", { name: heading, exact: true }).waitFor();
   return { context, page, problems };
 }
@@ -79,12 +79,18 @@ test("without vendors: no sign-in and no quota is offered, and what is left can 
   ting = await startTing({ renderer, vendors: [] });
   addStaleAccounts(ting.db, ting.dataDir);
   try {
-    const { context, page, problems } = await openConsole("/ting", "ChatGPT plans");
-    await page.getByText("Account sign-in is unavailable in this release").waitFor();
-    assert.equal(await page.getByRole("button", { name: /sign in|continue|check|use as/i }).filter({ hasNotText: "Sign out" }).count(), 0);
-    const plan = page.locator("section").filter({ has: page.getByRole("heading", { name: "ChatGPT plans", exact: true }) });
+    const { context, page, problems } = await openConsole("/ting", "/providers?vendor=chatgpt", "ChatGPT plans");
+    const offers = page.getByRole("button", { name: /sign in|continue|check|use as|refresh/i }).filter({ hasNotText: "Sign out" });
+    assert.equal(await offers.count(), 0);
+    const plan = page.locator("section").filter({ has: page.getByRole("heading", { name: "Unavailable", exact: true }) });
     assert.deepEqual([await plan.getByRole("button").count(), await plan.getByText("not available", { exact: true }).count()], [0, 3]);
     if (shots) await page.screenshot({ path: `${shots}/unavailable-accounts.png`, fullPage: true });
+    await page.goto(`${base}/providers`);
+    await page.getByText("Account sign-in is unavailable in this release").waitFor();
+    assert.equal(await offers.count(), 0);
+    assert.equal(await page.getByRole("list", { name: "OAuth Providers" }).count(), 0);
+    await page.getByRole("link", { name: "ChatGPT plans" }).waitFor();
+    if (shots) await page.screenshot({ path: `${shots}/unavailable-providers.png`, fullPage: true });
     const account = page.getByRole("listitem", { name: "Stale plan" });
     await account.getByText("unavailable, this release cannot use it").waitFor();
     await account.getByRole("button", { name: "Disconnect" }).click();
@@ -113,8 +119,7 @@ test("without vendors: no sign-in and no quota is offered, and what is left can 
     assert.equal(await page.getByRole("button", { name: "Test real-model" }).isDisabled(), true);
     await page.getByRole("button", { name: "Delete provider" }).click();
     await page.waitForURL(`${base}/providers`);
-    await page.getByText("account unavailable").waitFor();
-    await page.goto(`${base}/accounts`);
+    await page.getByRole("listitem", { name: "Stale other" }).getByRole("link", { name: "Stale other" }).waitFor();
     await account.getByRole("button", { name: "Remove" }).click();
     await page.getByText("Removed.").waitFor();
     assert.equal(await page.getByTestId("account").count(), 1);
@@ -137,10 +142,14 @@ test("in the browser: sign in with ChatGPT, use the plan, disconnect and remove,
     };
     // Vendors without a sign-in are explained and have no button for one.
     for (const name of ["GitHub Copilot", "Claude subscriptions", "Google AI Ultra and Antigravity", "Grok subscriptions"]) {
-      const card = page.locator("section").filter({ has: page.getByRole("heading", { name, exact: true }) });
+      await page.goto(`${base}/providers`);
+      await page.getByRole("link", { name, exact: true }).click();
+      await page.getByRole("heading", { name, exact: true }).waitFor();
+      const card = page.locator("section").filter({ has: page.getByRole("heading", { name: "Unavailable", exact: true }) });
       assert.equal(await card.getByRole("button").count(), 0, name);
       await card.getByText("Instead of an account:").waitFor();
     }
+    await page.goto(`${base}/providers?vendor=chatgpt`);
 
     await page.getByRole("button", { name: "Continue with ChatGPT" }).click();
     assert.equal(await dialogOf(page).getByText("Risk Notice").count(), 0, "an official integration has no such notice");
@@ -192,7 +201,7 @@ test("in the browser: sign in with ChatGPT, use the plan, disconnect and remove,
     assert.equal(await quota.getByRole("button").count(), 0);
     assert.equal(await quota.getByRole("table").count(), 0);
 
-    await page.goto(`${base}/accounts`);
+    await page.goto(`${base}/providers?vendor=chatgpt`);
     await account.getByRole("button", { name: "Disconnect" }).click();
     await page.getByText("Disconnected. The vendor confirmed that the sign-in was revoked.").waitFor();
     await account.getByText("sign-in required").waitFor();
@@ -207,7 +216,7 @@ test("in the browser: sign in with ChatGPT, use the plan, disconnect and remove,
     await account.getByRole("link", { name: `Plan ${round}` }).click();
     await page.getByRole("button", { name: "Delete provider" }).click();
     await page.waitForURL(`${base}/providers`);
-    await page.goto(`${base}/accounts`);
+    await page.goto(`${base}/providers?vendor=chatgpt`);
     await account.getByRole("button", { name: "Remove" }).click();
     await page.getByText("No accounts yet.").waitFor();
   assert.deepEqual([vendor.live.size, problems, buildId()], [0, [], initialBuildId]);
@@ -219,7 +228,7 @@ test("in the browser: default server renders all 8 OAuth vendors and opens paste
   const injected = ting;
   ting = await startTing({ renderer });
   try {
-    const { context, page, problems } = await openConsole("/ting", "ChatGPT (SIWC Plan)");
+    const { context, page, problems } = await openConsole("/ting", "/accounts", "OAuth Providers");
     for (const name of [
       "ChatGPT (SIWC Plan)",
       "ChatGPT (Codex CLI)",
@@ -230,8 +239,9 @@ test("in the browser: default server renders all 8 OAuth vendors and opens paste
       "Google Gemini CLI",
       "xAI / Grok",
     ]) {
-      await page.getByRole("heading", { name, exact: true }).waitFor();
+      await page.getByRole("list", { name: "OAuth Providers" }).getByRole("link", { name, exact: true }).waitFor();
     }
+    await page.getByRole("link", { name: "Claude (Claude Code)" }).click();
     await page.getByRole("button", { name: "Sign in with Claude" }).click();
     await dialogOf(page).getByText("Risk Notice").waitFor();
     await dialogOf(page).getByLabel("Kind of sign-in").selectOption("paste");
@@ -245,8 +255,8 @@ test("in the browser: default server renders all 8 OAuth vendors and opens paste
 });
 
 test("in the browser: a registered application, a pasted address, a device code, and a quota", async () => {
-  const { context, page, problems } = await openConsole("/ting");
-  const card = page.locator("section").filter({ has: page.getByRole("heading", { name: "Synthetic vendor", exact: true }) });
+  const { context, page, problems } = await openConsole("/ting", "/providers?vendor=synthetic", "Synthetic vendor");
+  const card = page.locator("section").filter({ has: page.getByRole("heading", { name: "Add an account", exact: true }) });
   assert.equal(await card.getByRole("button", { name: "Sign in to the synthetic vendor" }).count(), 0, "no sign-in before there is an application");
   assert.equal(await card.getByTestId("callback").textContent(), `${base}/oauth-callback`);
   await card.getByLabel("Client ID").fill(CLIENT.clientId);
@@ -314,7 +324,7 @@ test("in the browser: a registered application, a pasted address, a device code,
   await page.getByLabel("Password").fill(PASSWORD);
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.waitForURL(`${base}/management`);
-  await page.goto(`${base}/accounts`);
+  await page.goto(`${base}/providers?vendor=synthetic`);
   await card.getByText("The public address changed.").waitFor();
   assert.equal(await card.getByTestId("callback").textContent(), `${base}/oauth-callback`);
   await page.getByTestId("account").getByText("signed in", { exact: true }).waitFor();

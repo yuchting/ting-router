@@ -304,6 +304,41 @@ export class Accounts {
     });
   }
 
+  /** What the models of an account are asked with, also if no provider uses the account yet. Stores nothing. */
+  async discoveryTarget(id: string): Promise<{ target: ProviderTarget; providerId: string | null }> {
+    const row = this.row(id);
+    const { inference } = this.vendor(row);
+    if (!inference) throw unsupported();
+    this.assertActive(row);
+    const providerId = this.providers.ofAccount(id)[0] ?? null;
+    const target = await this.prepare({ id: providerId ?? id, account: { id }, format: inference.format, baseUrl: parseUpstreamUrl(inference.baseUrl), apiKey: null, headers: [] });
+    return { target, providerId };
+  }
+
+  /**
+   * Stores models that the vendor listed for this sign-in, with a new provider
+   * if the account has none. The vendor took its time to answer, so everything
+   * is judged again under the write lock: assertPermitted() throws if the admin
+   * may not or does not want to go on, and the account and its provider have to
+   * be the ones that the vendor was asked for. No other provider stands in for
+   * one that is gone. One that was disabled meanwhile is used and stays disabled.
+   */
+  addModels(id: string, version: number | undefined, providerId: string | null, models: readonly string[], assertPermitted: () => void): { provider: Provider; added: number; omitted: number; unserved: number } {
+    return transaction(this.db, () => {
+      assertPermitted();
+      const row = this.row(id);
+      const vendor = this.vendor(row);
+      this.assertActive(row);
+      if (row.version !== version) throw new AppError(409, "account_changed", "The access of this account was renewed or replaced in the meantime. No models were added. Try again.");
+      if (!vendor.inference) throw unsupported();
+      const bound = this.providers.ofAccount(id);
+      if (providerId !== null && !bound.includes(providerId)) throw new AppError(409, "provider_changed", "The provider of this account was deleted in the meantime. No models were added. Try again if the account should have a provider.");
+      const target = providerId ?? bound[0] ?? this.providers.createForAccount(id, { name: this.providers.nameForAccount(String(row.label), id), format: vendor.inference.format, baseUrl: vendor.inference.baseUrl }).id;
+      const result = this.providers.addAccountModels(target, { id, vendor: vendor.info.id }, models);
+      return { provider: this.providers.get(target), ...result };
+    });
+  }
+
   /** For a permanently lost key file. */
   discardSecrets(): number {
     this.db.exec("UPDATE vendor_apps SET secret = NULL");
@@ -614,6 +649,7 @@ export class Accounts {
       renewable: row.renewable === 1,
       checkedAt: row.checked_at === null ? null : Number(row.checked_at),
       providers: this.db.prepare("SELECT p.id, p.name FROM provider_accounts a JOIN providers p ON p.id = a.provider_id WHERE a.account_id = ? ORDER BY p.name").all(row.id!).map((provider) => ({ id: String(provider.id), name: String(provider.name) })),
+      disabledProviders: this.db.prepare("SELECT p.id FROM provider_accounts a JOIN providers p ON p.id = a.provider_id WHERE a.account_id = ? AND p.enabled = 0 ORDER BY p.name").all(row.id!).map((provider) => String(provider.id)),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     };
@@ -650,7 +686,7 @@ export function parseLabel(value: unknown): string {
 }
 
 export function authenticationRequired(): AppError {
-  return new AppError(503, "account_authentication_required", "The account has to be signed in again on the Accounts page.");
+  return new AppError(503, "account_authentication_required", "The account has to be signed in again on the Providers page.");
 }
 
 function unsupported(): AppError {

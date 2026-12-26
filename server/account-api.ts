@@ -1,10 +1,11 @@
 import { callbackFor, type Requester } from "./accounts/authorizations.ts";
 import { UNAVAILABLE_VENDORS } from "./accounts/vendors.ts";
+import { refreshModels } from "./accounts/refresh-models.ts";
 import type { VendorAdapter } from "./accounts/vendor.ts";
 import { publicUrlState, type Services } from "./admin-api.ts";
 import { AppError } from "./errors.ts";
 import { sendJson, type RequestContext } from "./http-boundary.ts";
-import { readJsonObject } from "./request-guards.ts";
+import { closedSignal, readJsonObject } from "./request-guards.ts";
 import type { Vendor } from "../shared/account-types.ts";
 
 /**
@@ -98,6 +99,9 @@ export async function routeAccounts(services: Services, { req, res, path }: Requ
     }
     case "POST accounts provider":
       return send({ provider: accounts.createProvider(id, (await body()).name) }, 201);
+    case "POST accounts models":
+      await body();
+      return send(await refreshModels(services, id, closedSignal(res), recheck));
     case "POST quota refresh":
       await body();
       return send({ report: await quotas.refresh(id) });

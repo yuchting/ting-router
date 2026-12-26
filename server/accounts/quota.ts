@@ -120,7 +120,7 @@ export class Quotas {
     const now = this.now();
     const [state, message] = ((): [QuotaState, string | null] => {
       if (!vendor?.quota) return ["unsupported", vendor?.info.capabilities.find(({ area }) => area === "Quota")?.detail ?? "This release cannot use accounts of this vendor, so nothing is known about its quota."];
-      if (status !== "active") return ["authentication_required", "Sign in to this account again on the Accounts page."];
+      if (status !== "active") return ["authentication_required", "Sign in to this account again on the Providers page."];
       if (!reading) return ["never", null];
       if (reading.problem && reading.readAt === null) return [reading.problem.state, reading.problem.message];
       const isExpired = reading.items.length > 0 && reading.items.every(({ resetsAt }) => resetsAt !== null && resetsAt <= now);

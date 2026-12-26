@@ -31,7 +31,7 @@ ${STANDALONE_PAGE_CSS}
 <main>
 <h1>Account sign-in</h1>
 <p id="message" role="status">${trusted ? "Finishing the sign-in." : "The sign-in cannot be finished at this address. Open the console at its configured address and start again."}</p>
-<p><a href="./accounts">Back to accounts</a></p>
+<p><a href="./providers">Back to providers</a></p>
 </main>
 ${trusted ? script(nonce) : ""}
 </body>

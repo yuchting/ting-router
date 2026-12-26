@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { FORMAT_LABELS, PROVIDER_LIMITS, type Provider, type SecretKeyState } from "../shared/provider-types.ts";
+import { FORMAT_LABELS, type Provider, type SecretKeyState } from "../shared/provider-types.ts";
+import { usePanelLoading } from "./page-sections.tsx";
+import { DRAFT_KINDS, ProviderDraftDialog, type DraftKind } from "./provider-draft-dialog.tsx";
 import { ProviderEditor } from "./provider-editor.tsx";
-import { FormatSelect } from "./provider-fields.tsx";
-import { Button, Card, DataTable, ErrorText, Field, LINK, Notice, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
-import { formValue, request, useAction } from "./use-request.ts";
+import { Button, Card, DataTable, ErrorText, LINK, Notice, SectionHeader, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
+import { request } from "./use-request.ts";
 
 const KEY_PROBLEMS: Partial<Record<SecretKeyState, string>> = {
   missing: "The provider key file is missing.",
@@ -17,6 +18,7 @@ export function ProvidersPanel({ selected }: { selected: string | null }) {
   const [providers, setProviders] = useState<Provider[] | null>(null);
   const [keyState, setKeyState] = useState<SecretKeyState>("unused");
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [draft, setDraft] = useState<DraftKind | null>(null);
 
   useEffect(() => {
     request<{ keyState: SecretKeyState; providers: Provider[] }>("GET", "providers").then(
@@ -27,6 +29,8 @@ export function ProvidersPanel({ selected }: { selected: string | null }) {
       (cause: Error) => setLoadError(cause.message),
     );
   }, []);
+
+  usePanelLoading(providers !== null || loadError !== null);
 
   const problem = KEY_PROBLEMS[keyState];
   const current = providers?.find((provider) => provider.id === selected);
@@ -41,8 +45,12 @@ export function ProvidersPanel({ selected }: { selected: string | null }) {
       )}
       {selected === null ? (
         <>
-          <CreateProvider />
-          <ProviderList providers={providers} />
+          <SectionHeader id="custom-providers" title="Custom Providers">
+            {DRAFT_KINDS.map((kind) => <Button key={kind.action} onClick={() => setDraft(kind)}>{kind.action}</Button>)}
+          </SectionHeader>
+          {/* Those that use an account are listed with it, on the page of its vendor. */}
+          <ProviderList providers={providers?.filter(({ account }) => account === null) ?? null} />
+          {draft && <ProviderDraftDialog kind={draft} onClose={() => setDraft(null)} />}
         </>
       ) : (
         <>
@@ -55,43 +63,10 @@ export function ProvidersPanel({ selected }: { selected: string | null }) {
   );
 }
 
-function CreateProvider() {
-  const { busy, error, run } = useAction();
-  return (
-    <Card title="Add a provider">
-      <form
-        method="post"
-        className="max-w-form-md space-y-200"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const form = event.currentTarget;
-          const input = {
-            name: formValue(form, "name"),
-            format: formValue(form, "format"),
-            baseUrl: formValue(form, "baseUrl"),
-            apiKey: formValue(form, "apiKey") || null,
-          };
-          void run(async () => {
-            const { provider } = await request<{ provider: Provider }>("POST", "providers", input);
-            window.location.assign(`./providers?id=${provider.id}`);
-          });
-        }}
-      >
-        <Field label="Provider name" name="name" maxLength={80} autoComplete="off" required />
-        <FormatSelect />
-        <Field label="Base URL" name="baseUrl" type="url" placeholder="https://api.example.com/v1" autoComplete="off" required />
-        <Field label="API key (leave empty if the server needs none)" name="apiKey" type="password" autoComplete="new-password" maxLength={PROVIDER_LIMITS.secret} />
-        <ErrorText>{error}</ErrorText>
-        <Button type="submit" disabled={busy}>Add provider</Button>
-      </form>
-    </Card>
-  );
-}
-
 function ProviderList({ providers }: { providers: Provider[] | null }) {
   return (
     <Card title="Configured providers">
-      {providers?.length === 0 && <p>No providers yet.</p>}
+      {providers?.length === 0 && <p>No custom providers yet.</p>}
       {providers !== null && providers.length > 0 && (
         <DataTable headings={["Name", "API format", "Base URL", "Models", "Status"]}>
           {providers.map((provider) => (
@@ -100,7 +75,7 @@ function ProviderList({ providers }: { providers: Provider[] | null }) {
               <td className={`${TABLE_CELL} whitespace-nowrap`}>{FORMAT_LABELS[provider.format]}</td>
               <td className={`${TABLE_CELL} whitespace-nowrap`}><code>{provider.baseUrl}</code></td>
               <td className={`${TABLE_CELL} tabular-nums`}>{provider.models.length}</td>
-              <td className={`${TABLE_CELL} whitespace-nowrap`}>{provider.account?.available === false ? "account unavailable" : !provider.credentialsReadable ? "credential unreadable" : provider.enabled ? "enabled" : "disabled"}</td>
+              <td className={`${TABLE_CELL} whitespace-nowrap`}>{!provider.credentialsReadable ? "credential unreadable" : provider.enabled ? "enabled" : "disabled"}</td>
             </tr>
           ))}
         </DataTable>

@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ACCOUNT_LIMITS, type Account, type Authorization, type FlowKind, type Vendor } from "../shared/account-types.ts";
+import { Dialog } from "./dialog.tsx";
 import { REVOCATIONS } from "./revocations.ts";
 import { Button, ErrorText, Field, Notice, Select } from "./ui.tsx";
 import { LINK, time } from "./usage-format.ts";
@@ -28,16 +29,11 @@ interface Props {
 export function AuthorizationDialog({ vendor, account, onClose }: Props) {
   const signIn = vendor.signIn!;
   const { busy, error, run } = useAction();
-  const dialog = useRef<HTMLDialogElement>(null);
   const flows = signIn.flows.filter((flow) => flow !== "callback" || signIn.callbackProblem === null);
   const [flow, setFlow] = useState<FlowKind | null>(flows[0] ?? null);
   const [current, setCurrent] = useState<Authorization | null>(null);
   const failures = useRef(0);
   const path = current && `accounts/authorizations/${current.id}`;
-
-  useEffect(() => {
-    dialog.current?.showModal();
-  }, []);
 
   // The vendor's page is open in another tab, so this one asks how far it is.
   useEffect(() => {
@@ -63,21 +59,11 @@ export function AuthorizationDialog({ vendor, account, onClose }: Props) {
 
   const close = () => {
     if (current && isOpen(current)) void request("DELETE", path!).catch(() => undefined);
-    dialog.current?.close();
     onClose(current?.state === "completed" ? `${account ? account.label : "The account"} is signed in.` : null);
   };
 
   return (
-    <dialog
-      ref={dialog}
-      aria-labelledby="authorization-title"
-      className="m-auto w-dialog rounded-xl border border-line bg-surface p-200 text-ink shadow-overlay backdrop:bg-nav/50 md:p-300"
-      onCancel={(event) => {
-        event.preventDefault();
-        close();
-      }}
-    >
-      <h2 id="authorization-title" className="mb-200 text-heading-sm font-semibold text-ink">{account ? `Sign in to ${account.label} again` : `Add an account: ${vendor.name}`}</h2>
+    <Dialog title={account ? `Sign in to ${account.label} again` : `Add an account: ${vendor.name}`} onCancel={close}>
       {!current && flows.length === 0 && signIn.callbackProblem && <Notice>{signIn.callbackProblem}</Notice>}
       {!current && flow && (
         <form
@@ -141,7 +127,7 @@ export function AuthorizationDialog({ vendor, account, onClose }: Props) {
           <Button onClick={close}>Close</Button>
         </div>
       )}
-    </dialog>
+    </Dialog>
   );
 }
 

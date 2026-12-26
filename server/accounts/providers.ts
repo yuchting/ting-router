@@ -462,7 +462,7 @@ export function googleAiUltra(overrides: { authOrigin?: string; tokenOrigin?: st
     },
     action: "Sign in with Google AI Ultra",
     confirmation: "I understand this connects my Google AI Ultra plan using DPoP-bound OAuth credentials.",
-    riskNotice: UNLICENSED_NOTICE,
+    riskNotice: null,
     manageUrl: "https://aistudio.google.com/",
     server: {
       issuer: authOrigin,

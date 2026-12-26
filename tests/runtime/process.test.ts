@@ -63,7 +63,7 @@ test("the production process bootstraps, persists, recovers, and has no fixtures
   const client = new Client(origin);
   assert.equal((await client.send("POST", "/api/bootstrap", { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD })).status, 200);
   assert.equal((await client.login()).status, 200);
-  assert.match((await client.send("GET", "/keys")).text, /<h1/);
+  assert.match((await client.send("GET", "/endpoint")).text, /<h1/);
   const { key } = (await client.send("POST", "/api/keys", { name: "persisted" })).json;
   const backup = join(dir.path, "backup.db");
   await cli("backup", backup);
@@ -291,7 +291,7 @@ test("the TLS proxy listener serves admin access only with the proxy header", as
   const input = { initialPassword: INITIAL_PASSWORD, newPassword: PASSWORD };
   assert.equal((await secure.send("POST", "/api/bootstrap", input)).status, 200);
   assert.equal((await secure.login()).status, 200);
-  assert.match((await secure.send("GET", "/keys")).text, /<h1/);
+  assert.match((await secure.send("GET", "/endpoint")).text, /<h1/);
   const plain = new Client(ingress, "https://example.com");
   assert.equal((await plain.login()).json.error.code, "insecure_transport");
   const page = (await plain.send("GET", "/login")).text;

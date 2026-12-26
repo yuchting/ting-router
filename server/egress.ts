@@ -87,6 +87,8 @@ export class Egress {
   private transport: Transport | null = null;
   /** For each running request, the sockets that were opened to a SOCKS proxy for it. */
   private readonly opened = new AsyncLocalStorage<OpenedSockets>();
+  /** Every connection that this object has opened and that is not closed yet, whatever has become of its request. */
+  private readonly live: OpenedSockets = new Map();
 
   constructor(db: DatabaseSync, secrets: SecretStore, privateOrigins: ReadonlySet<string>, options: EgressOptions = {}) {
     this.db = db;
@@ -201,10 +203,45 @@ export class Egress {
     }
   }
 
+  /**
+   * Has the same settings and rules, but shares no connection with this object
+   * or its requests. For work that has to leave nothing behind: close() ends it.
+   */
+  separate(): Egress {
+    return new Egress(this.db, this.secrets, this.privateOrigins, this.options);
+  }
+
+  /**
+   * Ends all requests, and waits until every connection is closed. undici alone
+   * would leave some: a CONNECT that waits for its proxy, or for the TLS
+   * handshake behind it, goes on without the request that it was made for.
+   */
   async close(): Promise<void> {
     const transport = this.transport;
     this.transport = null;
-    if (transport) await Promise.all([transport.forPublic.destroy(), transport.forPrivate.destroy()]);
+    const destroyed = transport ? [transport.forPublic.destroy(), transport.forPrivate.destroy()] : [];
+    // The error reaches the connectors, which then stop their timers.
+    for (const socket of this.live.keys()) socket.destroy(new EgressError("aborted", ABORTED));
+    await Promise.all([...destroyed, ...this.live.values()]);
+  }
+
+  private dialed(dial: buildConnector.connector, target: buildConnector.Options, callback: buildConnector.Callback): Socket {
+    // undici's own connectors return the socket at once, which its type does not say. Its clients use it to cancel.
+    const socket = dial(target, callback) as unknown as Socket;
+    void this.track(socket);
+    return socket;
+  }
+
+  /** Remembers a new connection until it is closed. Returns the promise for that. */
+  private track(socket: Socket): Promise<void> {
+    const closing = new Promise<void>((resolve) => {
+      socket.once("close", () => {
+        this.live.delete(socket);
+        resolve();
+      });
+    });
+    this.live.set(socket, closing);
+    return closing;
   }
 
   private currentTransport(): Transport {
@@ -224,13 +261,17 @@ export class Egress {
   }
 
   private direct(fingerprint: string): Transport {
-    const connect = { ...VERIFIED_TLS, timeout: this.connectTimeout, allowH2: false };
-    return {
-      fingerprint,
-      viaProxy: false,
-      forPublic: new Agent({ allowH2: false, connect: { ...connect, lookup: publicLookup(this.options.resolve) } }),
-      forPrivate: new Agent({ allowH2: false, connect }),
-    };
+    const settings = { ...VERIFIED_TLS, timeout: this.connectTimeout, allowH2: false };
+    // As undici does it by itself, with one connector for each origin, but every connection is remembered.
+    const agent = (extra: buildConnector.BuildOptions) =>
+      new Agent({
+        allowH2: false,
+        factory: (origin, options) => {
+          const dial = buildConnector({ ...settings, ...extra });
+          return new Pool(origin, { ...options, connect: (target, callback) => this.dialed(dial, target, callback) });
+        },
+      });
+    return { fingerprint, viaProxy: false, forPublic: agent({ lookup: publicLookup(this.options.resolve) }), forPrivate: agent({}) };
   }
 
   private proxied(fingerprint: string, proxy: ProxyUrl, credential: Credential | null): Transport {
@@ -251,7 +292,8 @@ export class Egress {
       connect: (options, callback): Socket => {
         const port = Number(options.port || (options.protocol === "https:" ? 443 : 80));
         const socket = connect({ host: proxy.hostname, port: proxy.port });
-        this.opened.getStore()?.set(socket, new Promise((resolve) => socket.once("close", () => resolve())));
+        const closing = this.track(socket);
+        this.opened.getStore()?.set(socket, closing);
         const timer = setTimeout(() => socket.destroy(), timeout);
         const tunnel = new Promise<void>((resolve, reject) => {
           // Every error is followed by "close".
@@ -298,7 +340,7 @@ export class Egress {
         // newer Node versions refuse. Without a name, the certificate is verified for the address.
         const dial: buildConnector.connector = (target, callback) => {
           const { servername, ...rest } = target;
-          connect(isIP(proxy.hostname) || servername === undefined ? rest : target, callback);
+          this.dialed(connect, isIP(proxy.hostname) || servername === undefined ? rest : target, callback);
         };
         return new Pool(origin, { ...options, connect: dial, headersTimeout: timeout });
       },
@@ -347,6 +389,7 @@ function parseCredential(input: unknown): Credential | null {
 }
 
 const CREDENTIAL_REQUIRED = "The credential of the proxy was discarded, so requests are blocked. Enter it again, or state that the proxy needs none.";
+const ABORTED = "The request was canceled.";
 const PROXY_FAILED = "The proxy could not be reached, refused its credential, or refused the connection.";
 
 const FAILURES: [pattern: RegExp, code: string, message: string][] = [
@@ -365,7 +408,7 @@ export function toEgressError(error: unknown, viaProxy = false): EgressError {
   // undici reports a refused CONNECT as an "AbortError".
   if (/^Proxy response/.test(message ?? "")) return new EgressError("proxy_failed", PROXY_FAILED);
   if (name === "TimeoutError") return new EgressError("timeout", "The server did not answer in time.");
-  if (name === "AbortError") return new EgressError("aborted", "The request was canceled.");
+  if (name === "AbortError") return new EgressError("aborted", ABORTED);
   const reason = typeof code === "string" ? code : "";
   const known = FAILURES.find(([pattern]) => pattern.test(reason));
   // Only the proxy itself is dialed when one is enabled.

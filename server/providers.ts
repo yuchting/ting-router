@@ -6,7 +6,8 @@ import { AppError } from "./errors.ts";
 import { describeHeaders, parseManagedHeaders, type HeaderOwner, type ManagedHeaderValue } from "./outbound-headers.ts";
 import type { SecretStore } from "./secret-store.ts";
 import { assertReachable, parseUpstreamUrl, type UpstreamUrl } from "./upstream-url.ts";
-import { isModelAlias, isUpstreamModel, PROVIDER_FORMATS, PROVIDER_LIMITS, type ModelMapping, type Protocol, type Provider, type ProviderAccount } from "../shared/provider-types.ts";
+import { accountTag } from "../shared/account-types.ts";
+import { isModelAlias, isUpstreamModel, PROVIDER_FORMATS, PROVIDER_LIMITS, type ModelMapping, type Protocol, type Provider, type ProviderAccount, type ReplacedModels } from "../shared/provider-types.ts";
 
 /** A provider with decrypted credentials. Never serialize it or put it in a log. */
 export interface ProviderTarget extends HeaderOwner {
@@ -59,6 +60,11 @@ export class Providers {
   /** Decrypts the credentials for one outgoing request. */
   target(id: string): ProviderTarget {
     return this.open(this.row(id));
+  }
+
+  /** The target of a provider that is not stored. It is checked like one that is, and nothing is encrypted or kept. */
+  draft(input: Record<string, unknown>): ProviderTarget {
+    return { id: "draft", format: parseFormat(input.format), baseUrl: this.parseUrl(input.baseUrl), apiKey: parseApiKey(input.apiKey ?? null), headers: [] };
   }
 
   resolveAlias(alias: string): ResolvedModel | null {
@@ -123,6 +129,65 @@ export class Providers {
     return this.get(id);
   }
 
+  /**
+   * The providers that use an account, in the order in which new models look for
+   * one: enabled ones first, then the oldest.
+   */
+  ofAccount(accountId: string): string[] {
+    return this.db.prepare("SELECT p.id FROM provider_accounts l JOIN providers p ON p.id = l.provider_id WHERE l.account_id = ? ORDER BY p.enabled DESC, p.created_at, p.id").all(accountId).map(({ id }) => String(id));
+  }
+
+  /** The name of an account for its provider, with a part of the account's ID if another provider has it. */
+  nameForAccount(label: string, accountId: string): string {
+    if (!this.db.prepare("SELECT 1 FROM providers WHERE name = ?").get(label)) return label;
+    const tail = ` (${accountTag(accountId)})`;
+    return label.slice(0, 80 - tail.length).trimEnd() + tail;
+  }
+
+  /**
+   * Called by Accounts inside its transaction. Adds the models that no provider
+   * of the account has yet, and changes or removes nothing. A model that only a
+   * disabled provider has gets no second mapping, which would undo what the
+   * admin has disabled; "unserved" counts these.
+   *
+   * Public names are "<vendor>/<model>". For each vendor, only one account gets
+   * these plain names. Those of any other account, and names that are taken,
+   * end with a part of the account's ID, which stays the same whatever happens
+   * to labels. The vendor's own name is stored exactly as it was received.
+   */
+  addAccountModels(id: string, account: { id: string; vendor: string }, upstreamModels: readonly string[]): { added: number; omitted: number; unserved: number } {
+    const prefix = `${account.vendor}/`;
+    const ofVendor = this.db
+      .prepare("SELECT a.id AS account, m.provider_id, m.alias, m.upstream_model FROM accounts a JOIN provider_accounts l ON l.account_id = a.id JOIN provider_models m ON m.provider_id = l.provider_id WHERE a.vendor = ?")
+      .all(account.vendor)
+      .map((row) => ({ account: String(row.account), provider: String(row.provider_id), alias: String(row.alias), model: String(row.upstream_model) }));
+    const own = ofVendor.filter((row) => row.account === account.id);
+    const known = new Set(own.map(({ model }) => model));
+    // Names that need no replaced characters come first, so that they get the name that is exactly theirs.
+    const isExact = (model: string) => isModelAlias(prefix + model);
+    const missing = upstreamModels.filter((model) => !known.has(model));
+    const wanted = [...missing.filter(isExact), ...missing.filter((model) => !isExact(model))];
+    const room = Math.max(0, PROVIDER_LIMITS.models - own.filter(({ provider }) => provider === id).length);
+
+    const tagged = (row: { account: string; alias: string }) => row.alias.includes(`@${accountTag(row.account)}`);
+    const plainOwners = new Set(ofVendor.filter((row) => row.alias.startsWith(prefix) && !tagged(row)).map((row) => row.account));
+    const usesTag = !plainOwners.has(account.id) && (plainOwners.size > 0 || own.some(tagged));
+    const taken = new Set(this.db.prepare("SELECT alias FROM provider_models UNION ALL SELECT alias FROM combos").all().map(({ alias }) => String(alias)));
+    const insert = this.db.prepare("INSERT INTO provider_models (id, alias, provider_id, upstream_model, created_at) VALUES (?, ?, ?, ?, ?)");
+    for (const model of wanted.slice(0, room)) {
+      const base = slug(prefix + model, account.vendor);
+      const alias = usesTag || taken.has(base) ? freeName(base, `@${accountTag(account.id)}`, taken) : base;
+      taken.add(alias);
+      insert.run(randomUUID(), alias, id, model, this.now());
+    }
+    const served = new Map<string, boolean>();
+    for (const row of this.db.prepare("SELECT m.upstream_model, p.enabled FROM provider_accounts l JOIN providers p ON p.id = l.provider_id JOIN provider_models m ON m.provider_id = p.id WHERE l.account_id = ?").all(account.id)) {
+      const model = String(row.upstream_model);
+      served.set(model, served.get(model) === true || row.enabled === 1);
+    }
+    return { added: Math.min(room, wanted.length), omitted: Math.max(0, wanted.length - room), unserved: upstreamModels.filter((model) => served.get(model) === false).length };
+  }
+
   /** Omitted fields stay as they are; a null API key removes it. */
   update(id: string, input: Record<string, unknown>): Provider {
     return transaction(this.db, () => {
@@ -159,17 +224,33 @@ export class Providers {
     if (this.db.prepare("DELETE FROM providers WHERE id = ?").run(id).changes === 0) throw notFound();
   }
 
+  /** Replaces the selection, whatever it is now. */
+  setModels(id: string, input: unknown): Provider {
+    return this.replaceModels(id, input).provider;
+  }
+
   /**
    * Replaces the selection. An entry without an alias keeps its current one, or
    * gets a derived one. A model that stays keeps its ID, whatever its alias.
+   *
+   * "base" is the selection that the new one was made from, with the ID of each
+   * mapping. If it is not the current one any more, for example after a refresh,
+   * nothing is changed: otherwise everything that was added since would be
+   * removed again. A model that was removed and added again has another ID, even
+   * if its names are the same, and Combos can already use it. Clients of earlier
+   * releases send no base, and mean a complete replacement.
    */
-  setModels(id: string, input: unknown): Provider {
+  replaceModels(id: string, input: unknown, base?: unknown): ReplacedModels {
     const wanted = parseModels(input);
+    const expected = base === undefined ? null : parseBase(base);
     return transaction(this.db, () => {
       const row = this.row(id);
       const current = new Map(
         this.db.prepare("SELECT id, upstream_model, alias FROM provider_models WHERE provider_id = ?").all(id).map((model) => [String(model.upstream_model), model]),
       );
+      if (expected !== null && (expected.size !== current.size || [...current].some(([model, { id: modelId, alias }]) => expected.get(model)?.id !== modelId || expected.get(model)?.alias !== alias))) {
+        throw new AppError(409, "models_changed", "The models of this provider have changed since this list was loaded, for example by Refresh Models. Nothing was saved. Load the current list, then make your changes again.");
+      }
       const taken = new Set(this.db.prepare("SELECT alias FROM provider_models WHERE provider_id <> ? UNION ALL SELECT alias FROM combos").all(id).map((model) => String(model.alias)));
       const chosen = new Map<string, string>();
       const claim = (model: string, alias: string) => {
@@ -186,7 +267,8 @@ export class Providers {
       }
       if (!this.isAvailable(id) && [...chosen].some(([model, alias]) => current.get(model)?.alias !== alias)) throw accountUnavailable();
       const remove = this.db.prepare("DELETE FROM provider_models WHERE id = ?");
-      for (const [model, row] of current) if (!chosen.has(model)) remove.run(row.id!);
+      const removed = [...current.keys()].filter((model) => !chosen.has(model)).sort();
+      for (const model of removed) remove.run(current.get(model)!.id!);
       const rename = this.db.prepare("UPDATE provider_models SET alias = ? WHERE id = ?");
       const renamed = [...chosen].flatMap(([model, alias]) => (current.has(model) && current.get(model)!.alias !== alias ? [{ alias, id: String(current.get(model)!.id) }] : []));
       // Two steps, because names can be swapped. No public name starts with "~".
@@ -194,7 +276,7 @@ export class Providers {
       for (const { alias, id: modelId } of renamed) rename.run(alias, modelId);
       const insert = this.db.prepare("INSERT INTO provider_models (id, alias, provider_id, upstream_model, created_at) VALUES (?, ?, ?, ?, ?)");
       for (const [model, alias] of chosen) if (!current.has(model)) insert.run(randomUUID(), alias, id, model, this.now());
-      return this.get(id);
+      return { provider: this.get(id), removed };
     });
   }
 
@@ -251,7 +333,7 @@ export class Providers {
       headers: owner.headers.map(({ name, mode }) => ({ name, mode })),
       effectiveHeaders: describeHeaders(owner),
       models: this.db
-        .prepare("SELECT alias, upstream_model AS upstreamModel FROM provider_models WHERE provider_id = ? ORDER BY alias")
+        .prepare("SELECT id, alias, upstream_model AS upstreamModel FROM provider_models WHERE provider_id = ? ORDER BY alias")
         .all(row.id!) as unknown as ModelMapping[],
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
@@ -264,7 +346,7 @@ export class Providers {
 
   private accountOf(id: string): ProviderAccount | null {
     const row = this.db.prepare("SELECT a.id, a.label, a.vendor FROM provider_accounts p JOIN accounts a ON a.id = p.account_id WHERE p.provider_id = ?").get(id);
-    return row ? { id: String(row.id), label: String(row.label), available: this.accountVendors.has(String(row.vendor)) } : null;
+    return row ? { id: String(row.id), label: String(row.label), vendor: String(row.vendor), available: this.accountVendors.has(String(row.vendor)) } : null;
   }
 
   private parseUrl(input: unknown): UpstreamUrl {
@@ -325,8 +407,30 @@ function parseModels(input: unknown): Map<string, string | null> {
   return wanted;
 }
 
+/** The mappings that a client has loaded before. They come from this server, so nothing is filled in or cleaned. */
+function parseBase(input: unknown): Map<string, { id: string; alias: string }> {
+  const invalid = () => new AppError(422, "invalid_models", '"base" must be the list of models as it was loaded, with their IDs and public names.');
+  if (!Array.isArray(input) || input.length > PROVIDER_LIMITS.models) throw invalid();
+  return new Map(
+    (input as unknown[]).map((entry) => {
+      const { id, upstreamModel, alias } = (typeof entry === "object" && entry !== null ? entry : {}) as Record<string, unknown>;
+      if (typeof id !== "string" || typeof upstreamModel !== "string" || typeof alias !== "string") throw invalid();
+      return [upstreamModel, { id, alias }];
+    }),
+  );
+}
+
 function slug(text: string, fallback: string): string {
   return text.replace(/[^A-Za-z0-9._:/@+-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").slice(0, 128) || fallback;
+}
+
+/** The name with the tag at its end, and with a number after that if even this is taken. */
+function freeName(base: string, tag: string, taken: ReadonlySet<string>): string {
+  for (let number = 1; ; number++) {
+    const tail = number === 1 ? tag : `${tag}-${number}`;
+    const name = base.slice(0, 128 - tail.length) + tail;
+    if (!taken.has(name)) return name;
+  }
 }
 
 function parseName(value: unknown): string {

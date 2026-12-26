@@ -3,8 +3,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import OpenAI from "openai";
 import { chromium, type Page } from "playwright-core";
+import { Accounts } from "../../../../server/accounts/accounts.ts";
+import { OAuthClient } from "../../../../server/accounts/oauth-client.ts";
+import { openaiCodex, PRODUCTION_VENDORS } from "../../../../server/accounts/providers.ts";
 import { ApiKeys } from "../../../../server/api-keys.ts";
 import { Combos } from "../../../../server/combos.ts";
+import { Egress } from "../../../../server/egress.ts";
 import { Modifiers } from "../../../../server/modifiers.ts";
 import { createNextRenderer } from "../../../../server/next-renderer.ts";
 import { Pricing } from "../../../../server/pricing.ts";
@@ -173,6 +177,28 @@ async function auditDom(page: Page, vp: ViewportSpec, path: string, isShellPage:
   );
 }
 
+/** Views without a page of their own. The dialogs are opened, but nothing in them is sent. */
+const STATES: readonly { name: string; page: string; path: string; open?: string }[] = [
+  { name: "provider-detail", page: "/providers", path: "/providers?id=" },
+  { name: "vendor-accounts", page: "/providers", path: "/providers?vendor=codex" },
+  { name: "vendor-ultra", page: "/providers", path: "/providers?vendor=google-ai-ultra" },
+  { name: "dialog-anthropic", page: "/providers", path: "/providers", open: "Add Anthropic Compatible" },
+  { name: "dialog-openai", page: "/providers", path: "/providers", open: "Add OpenAI Compatible" },
+  { name: "dialog-sign-in", page: "/providers", path: "/providers?vendor=codex", open: "Sign in with Codex CLI" },
+  { name: "combo-detail", page: "/combos", path: "/combos?id=" },
+];
+
+/** Two accounts of one vendor, as if they had signed in and their models had been refreshed. No vendor is contacted. */
+function seedAccounts(ting: Awaited<ReturnType<typeof startTing>>, secrets: SecretStore, providers: Providers): void {
+  const vendor = openaiCodex();
+  const accounts = new Accounts(ting.db, secrets, providers, new OAuthClient(new Egress(ting.db, secrets, new Set())), new Map([[vendor.info.id, vendor]]));
+  for (const [label, subject] of [["Work", "synthetic-user-1"], ["Private", "synthetic-user-2"]] as const) {
+    const tokens = { accessToken: `synthetic-access-${subject}`, refreshToken: `synthetic-refresh-${subject}`, expiresAt: Date.now() + 30 * 24 * 3_600_000, scopes: vendor.scope.split(" "), subject, identity: `${label.toLowerCase()}@example.com` };
+    const { account } = accounts.store(vendor, { accountId: null, label, clientId: "synthetic-client", redirect: null }, tokens, () => undefined);
+    accounts.addModels(account.id, 1, null, ["gpt5-6", "gpt5-6-mini"], () => undefined);
+  }
+}
+
 async function seedInstance(ting: Awaited<ReturnType<typeof startTing>>, upstream: Awaited<ReturnType<typeof startUpstream>>): Promise<void> {
   const keys = new ApiKeys(ting.db);
   const { secret } = keys.create("demo-client");
@@ -180,7 +206,8 @@ async function seedInstance(ting: Awaited<ReturnType<typeof startTing>>, upstrea
   keys.update(oldKey.id, { enabled: false });
 
   const secrets = new SecretStore(ting.db, join(ting.dataDir, "provider.key"));
-  const providers = new Providers(ting.db, secrets, new Set([upstream.origin]));
+  const providers = new Providers(ting.db, secrets, new Set([upstream.origin]), new Set(PRODUCTION_VENDORS.map(({ info }) => info.id)));
+  seedAccounts(ting, secrets, providers);
   const primary = providers.create({
     name: "primary-openai",
     format: "openai-chat",
@@ -302,6 +329,22 @@ async function main(): Promise<void> {
 
         for (const entry of targetPages) {
           await capture(entry.path, `${seeded.origin}${entry.path}`, true);
+        }
+
+        for (const { name, path, open } of STATES.filter(({ page: owner }) => shouldVisit(owner))) {
+          const id = path.endsWith("?id=") ? String(seeded.db.prepare(`SELECT id FROM ${name === "combo-detail" ? "combos" : "providers"} ORDER BY created_at DESC, id LIMIT 1`).get()!.id) : "";
+          await capture(path, `${seeded.origin}${path}${id}`, true, name);
+          if (!open) continue;
+          await page.getByRole("button", { name: open }).click();
+          await page.getByRole("dialog").waitFor();
+          const issues = await page.evaluate(() => {
+            const box = document.querySelector("dialog")!.getBoundingClientRect();
+            const isInside = box.left >= 0 && box.right <= window.innerWidth && box.top >= 0 && box.bottom <= window.innerHeight;
+            return [...(isInside ? [] : [`dialog exceeds the viewport: ${JSON.stringify(box)}`]), ...(document.documentElement.scrollWidth > window.innerWidth + 1 ? ["horizontal overflow with a dialog open"] : [])];
+          });
+          const last = results.at(-1)!;
+          await page.screenshot({ path: last.screenshot });
+          last.issues.push(...problems.filter((problem) => !last.issues.includes(problem)), ...issues);
         }
 
         // Capture open navigation drawer on mobile.

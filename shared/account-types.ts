@@ -1,3 +1,5 @@
+import type { DiscoveryResult, Provider } from "./provider-types.ts";
+
 /**
  * How an admin can authorize an account:
  *
@@ -111,8 +113,30 @@ export interface Account {
   /** When the vendor last confirmed the account. */
   checkedAt: number | null;
   providers: { id: string; name: string }[];
+  /** The IDs of those among them that an admin has disabled. */
+  disabledProviders: string[];
   createdAt: number;
   updatedAt: number;
+}
+
+/** What a refresh of the models of one account has done. It only ever adds mappings. */
+export interface RefreshResult {
+  /** As for a discovery. "partial" also when not everything could be added. */
+  outcome: DiscoveryResult["outcome"];
+  /** The names come from this release, not from the vendor. */
+  builtIn: boolean;
+  found: number;
+  added: number;
+  /** Models among those found that are stored, but only with a disabled provider of the account. They are not served. */
+  unserved: number;
+  message: string | null;
+  /** The provider that new models are stored with, or null if nothing was found. */
+  provider: Provider | null;
+}
+
+/** Tells the accounts of one vendor apart in public names and in the console. It never changes, unlike a label, and is no secret. */
+export function accountTag(accountId: string): string {
+  return accountId.slice(0, 8);
 }
 
 export type AuthorizationState = "waiting" | "exchanging" | "completed" | "failed" | "canceled" | "expired";

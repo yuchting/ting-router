@@ -4,7 +4,7 @@
 
 A Combo is a public model name that stands for an ordered list of direct models. Clients use it like any other model, on every endpoint and in every protocol. The first model that begins a valid answer serves the request.
 
-Create Combos on the Combos page. The order there is the order in which models are tried. There is no load balancing, no random choice, and no parallel request. A Combo cannot contain another Combo.
+Create Combos on the Combo Models page, which also lists all public models of providers and accounts. Models of an OAuth account can be chosen after [Refresh Models](accounts.md#refresh-models). The order in the editor is the order in which models are tried. There is no load balancing, no random choice, and no parallel request. A Combo cannot contain another Combo.
 
 | Limit | Value |
 | --- | --- |

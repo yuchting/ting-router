@@ -125,7 +125,7 @@ test("one build serves root, /ting, /tools/ting and root again", async () => {
     assert.ok(sidebar && main && sidebar.x === 0 && main.x >= sidebar.width, "stylesheet must place the sidebar left of the work area");
 
     // Hydration: this form only works when client JavaScript is running.
-    await page.goto(`${publicUrl}/keys`);
+    await page.goto(`${publicUrl}/endpoint`);
     await page.getByLabel("Key name").fill(`round-${round}`);
     await page.getByRole("button", { name: "Create key" }).click();
     const secret = await page.getByTestId("new-key").textContent();
@@ -200,11 +200,11 @@ test("server-rendered pages receive the exact query under every mount", async ()
     const client = new Client(publicUrl);
     await client.login();
     const current = async (path: string) => /aria-current="true"[^>]*>([^<]+)</.exec((await client.send("GET", path)).text)?.[1];
-    assert.equal(await current("/keys"), "All");
-    assert.equal(await current("/keys?status=revoked"), "Revoked");
-    assert.equal(await current("/keys?other=%2Fx%26status%3Ddisabled&status=active"), "Active");
-    assert.equal(await current("/keys?status=unknown"), "All");
-    assert.equal(await current("/keys?status=active&status=revoked"), "All");
+    assert.equal(await current("/endpoint"), "All");
+    assert.equal(await current("/endpoint?status=revoked"), "Revoked");
+    assert.equal(await current("/endpoint?other=%2Fx%26status%3Ddisabled&status=active"), "Active");
+    assert.equal(await current("/endpoint?status=unknown"), "All");
+    assert.equal(await current("/endpoint?status=active&status=revoked"), "All");
     // Names Next uses internally must not change which page is rendered.
     assert.match((await client.send("GET", "/usage?nxtPsection=logs&section=logs")).text, /<h1[^>]*>Usage</);
 
@@ -214,8 +214,9 @@ test("server-rendered pages receive the exact query under every mount", async ()
     await page.getByRole("button", { name: "Sign in" }).click();
     await page.waitForURL(`${publicUrl}/management`);
     await page.goto(`${publicUrl}/keys`);
+    assert.equal(page.url(), `${publicUrl}/endpoint#api-keys`);
     await page.getByRole("link", { name: "Revoked", exact: true }).click();
-    await page.waitForURL(`${publicUrl}/keys?status=revoked`);
+    await page.waitForURL(`${publicUrl}/endpoint?status=revoked#api-keys`);
     await page.reload();
     await page.getByRole("cell", { name: "query-check", exact: true }).waitFor();
     assert.deepEqual([...new Set(await page.locator("tbody td:nth-child(3)").allTextContents())], ["revoked"]);
@@ -396,7 +397,7 @@ test("mobile viewport collapses sidebar into drawer and prevents horizontal over
     await page.getByRole("button", { name: "Close navigation menu" }).click();
     assert.equal(await page.getByRole("complementary").isVisible(), false);
 
-    for (const path of ["/management", "/keys", "/providers", "/combos", "/usage", "/pricing", "/logs", "/settings", "/accounts"]) {
+    for (const path of ["/management", "/endpoint", "/providers", "/providers?vendor=codex", "/combos", "/usage", "/pricing", "/logs", "/settings"]) {
       await page.goto(`${ting.origin}${path}`, { waitUntil: "networkidle" });
       const dims = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, inner: window.innerWidth }));
       assert.ok(dims.scroll <= dims.inner, `horizontal overflow on mobile ${path}: ${dims.scroll} > ${dims.inner}`);

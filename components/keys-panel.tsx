@@ -2,14 +2,15 @@
 
 import { useEffect, useState } from "react";
 import { KEY_LIMITS, type ApiKey } from "../shared/api-types.ts";
+import { usePanelLoading } from "./page-sections.tsx";
 import { Button, Card, DataTable, ErrorText, Field, LINK, Notice, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
 
 const FILTERS = [
-  { status: null, label: "All", href: "./keys" },
-  { status: "active", label: "Active", href: "./keys?status=active" },
-  { status: "disabled", label: "Disabled", href: "./keys?status=disabled" },
-  { status: "revoked", label: "Revoked", href: "./keys?status=revoked" },
+  { status: null, label: "All", href: "./endpoint#api-keys" },
+  { status: "active", label: "Active", href: "./endpoint?status=active#api-keys" },
+  { status: "disabled", label: "Disabled", href: "./endpoint?status=disabled#api-keys" },
+  { status: "revoked", label: "Revoked", href: "./endpoint?status=revoked#api-keys" },
 ] as const;
 
 export function KeysPanel({ filter }: { filter: ApiKey["status"] | null }) {
@@ -24,6 +25,8 @@ export function KeysPanel({ filter }: { filter: ApiKey["status"] | null }) {
       (cause: Error) => setLoadError(cause.message),
     );
   }, []);
+
+  usePanelLoading(keys !== null || loadError !== null);
 
   const visible = keys?.filter((key) => filter === null || key.status === filter) ?? null;
 

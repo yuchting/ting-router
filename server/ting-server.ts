@@ -2,7 +2,7 @@ import http, { type IncomingMessage, type Server, type ServerResponse } from "no
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { HOME_PATH, LOGIN_PATH, PAGES, type PageContext } from "../shared/pages.ts";
+import { HOME_PATH, LOGIN_PATH, movedPage, MOVED_PATHS, PAGES, type PageContext } from "../shared/pages.ts";
 import { Accounts } from "./accounts/accounts.ts";
 import { Authorizations, CALLBACK_PATH, type AuthorizationOptions } from "./accounts/authorizations.ts";
 import { sendCallbackPage } from "./accounts/callback-page.ts";
@@ -17,6 +17,7 @@ import { AdminAuth } from "./admin-auth.ts";
 import { ApiKeys } from "./api-keys.ts";
 import { Combos } from "./combos.ts";
 import type { Config } from "./config.ts";
+import { DraftTests, type DraftLimits } from "./draft-tests.ts";
 import { Egress } from "./egress.ts";
 import { HISTORY_FILE } from "./history/format.ts";
 import { History, type HistoryConfig } from "./history/history.ts";
@@ -58,9 +59,10 @@ export interface TingServerOptions {
    */
   vendorAdapters?: readonly VendorAdapter[] | undefined;
   authorizationOptions?: AuthorizationOptions | undefined;
+  draftLimits?: Partial<DraftLimits> | undefined;
 }
 
-const PAGE_PATHS = new Set(["/", LOGIN_PATH, ...PAGES.map((page) => page.path)]);
+const PAGE_PATHS = new Set(["/", LOGIN_PATH, ...MOVED_PATHS, ...PAGES.map((page) => page.path)]);
 
 export interface TingServers {
   /** For TING_HOST and TING_PORT. */
@@ -72,7 +74,7 @@ export interface TingServers {
   close(): Promise<void>;
 }
 
-export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig, vendorAdapters = PRODUCTION_VENDORS, authorizationOptions }: TingServerOptions): TingServers {
+export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig, vendorAdapters = PRODUCTION_VENDORS, authorizationOptions, draftLimits }: TingServerOptions): TingServers {
   const secrets = new SecretStore(db, config.keyFile);
   const vendors = new Map(vendorAdapters.map((vendor) => [vendor.info.id, vendor]));
   const providers = new Providers(db, secrets, config.privateUpstreams, new Set(vendorAdapters.filter(({ inference }) => inference !== null).map(({ info }) => info.id)));
@@ -89,6 +91,7 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     publicUrl: new PublicUrlSetting(db),
     secrets,
     providers,
+    drafts: new DraftTests(draftLimits),
     egress,
     combos: new Combos(db, providers),
     modifiers: new Modifiers(db, modifierRules),
@@ -136,6 +139,11 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     const signedIn = allowsAdmin(transport) && services.auth.findSession(presentedSessions(req)) !== null;
     if (path === "/" || signedIn === (path === LOGIN_PATH)) {
       res.writeHead(303, { Location: basePath + (signedIn ? HOME_PATH : LOGIN_PATH) }).end();
+      return;
+    }
+    const moved = movedPage(path, search);
+    if (moved !== null) {
+      res.writeHead(303, { Location: basePath + moved }).end();
       return;
     }
     const page = {

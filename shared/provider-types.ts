@@ -29,13 +29,23 @@ export interface EffectiveHeader {
 }
 
 export interface ModelMapping {
+  /** Belongs to this mapping for good. A model that is removed and added again gets another one. */
+  id: string;
   alias: string;
   upstreamModel: string;
+}
+
+/** The answer to a replacement of the models of a provider. */
+export interface ReplacedModels {
+  provider: Provider;
+  /** Provider models that are no longer public because of it. */
+  removed: string[];
 }
 
 export interface ProviderAccount {
   id: string;
   label: string;
+  vendor: string;
   /** False if this release cannot use accounts of this vendor. The provider's models are then neither listed nor served. */
   available: boolean;
 }
@@ -60,11 +70,40 @@ export interface Provider {
   updatedAt: number;
 }
 
+/**
+ * Why no client can use the stored models of a provider, as the end of a
+ * sentence, or null if they are served. The server routes by the same three
+ * facts. Whether an upstream request then succeeds is another matter.
+ */
+export function unservedReason({ enabled, credentialsReadable, account }: Pick<Provider, "enabled" | "credentialsReadable" | "account">): string | null {
+  if (account?.available === false) return "this release cannot use the account of this provider";
+  if (!credentialsReadable) return "the stored credentials of this provider cannot be read";
+  return enabled ? null : "this provider is disabled";
+}
+
 export interface DiscoveryResult {
   outcome: "complete" | "partial" | "unsupported" | "failed";
   models: string[];
-  /** Explains every outcome except "complete". */
+  /** Explains every outcome except "complete", and says if listed models were left out. */
   message: string | null;
+  /** Set when the names are those that this release contains, because no list of the vendor could be read. */
+  builtIn?: true;
+}
+
+/**
+ * What a test of an unsaved provider has shown. None of it says anything about inference.
+ *
+ * - authenticated: models are listed with the key, and the provider demands one without it.
+ * - reachable: models are listed, but nothing shows that the key was the reason. The message says what happened without it.
+ * - refused: the request was denied. The message says whether the provider gave the key as the reason.
+ * - unsupported: the address answers, but has no model list to test with. Nothing is confirmed.
+ * - failed: no usable answer.
+ */
+export interface DraftTestResult {
+  outcome: "authenticated" | "reachable" | "refused" | "unsupported" | "failed";
+  status: number | null;
+  durationMs: number;
+  message: string;
 }
 
 export interface ModelTestResult {

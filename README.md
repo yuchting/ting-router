@@ -7,7 +7,7 @@ It runs as a single Node.js process backed by SQLite, exposing OpenAI- and Anthr
 ## Features
 
 - **Unified OpenAI and Anthropic endpoints**: Exposes `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, and `POST /v1/messages` with same-protocol passthrough and explicit cross-protocol translation for text and function tools. Unsupported options are refused with clear errors rather than silently dropped.
-- **API providers and OAuth accounts**: Connect API-key providers with model discovery, manual model entry, live model tests, and custom header rules. Sign in to 8 OAuth vendor routes via device code or `localhost`-redirect URL paste (with a risk notice for unofficial subscription sessions) and check on-demand limits in the Quota tracker.
+- **API providers and OAuth accounts**: Connect API-key providers with model discovery, manual model entry, live model tests, and custom header rules. Sign in to 8 OAuth vendor routes via device code or `localhost`-redirect URL paste (most unofficial subscription routes show a risk notice), refresh the models of each account, and check on-demand limits in the Quota tracker.
 - **Ordered Combos and session-pinned Context Modifiers**: Alias an ordered fallback list of models under one public name; once output starts, a Combo never switches models. Context Modifier profiles, immutable revisions, and per-session pinning are active (built-in compression rules are not included in this release).
 - **Runtime public URL and path prefix**: Serve the same build at `/`, `/ting`, or another prefix, and switch at runtime from `/setup`, Settings, or the CLI. `/setup` stays reachable at the server root for recovery.
 - **Usage, pricing, and bounded logs**: Tracks requests and individual Combo attempts separately, estimates costs from versioned USD prices you enter (reporting unknown counts and prices as unknown, never zero), records a structured Console log, and stores opt-in redacted Detail logs in a separate `history.db`.
@@ -247,7 +247,7 @@ reverse_proxy @ting 127.0.0.1:9175 {
 }
 ```
 
-The `X-Forwarded-*` and `X-Ting-Original-Uri` lines are needed for the first run through the proxy. Rules without any of them work once a public URL is configured. **A rule that keeps the path must not send `X-Forwarded-Prefix` alone:** that means the prefix was removed, and every page is then answered with `404`. Passing `Host $http_host` lets the Accounts page show accurate origin info before starting a sign-in flow. If the proxy runs on another host, protect the plain-HTTP hop (for example, with a VPN).
+The `X-Forwarded-*` and `X-Ting-Original-Uri` lines are needed for the first run through the proxy. Rules without any of them work once a public URL is configured. **A rule that keeps the path must not send `X-Forwarded-Prefix` alone:** that means the prefix was removed, and every page is then answered with `404`. Passing `Host $http_host` lets the Providers page show accurate origin info before starting a sign-in flow. If the proxy runs on another host, protect the plain-HTTP hop (for example, with a VPN).
 
 #### A proxy that removes the prefix
 
@@ -329,10 +329,10 @@ Applications sharing the same domain share browser origin trust: use a dedicated
 
 ## Providers, accounts, and clients
 
-1. Add an API-key provider on the **Providers** page (format, base URL, and API key), **or** sign in to a supported OAuth vendor on the **Accounts** page.
-2. Discover models or enter names manually, choose the models to expose, and save.
-3. Create an inference key on the **API keys** page (up to 1,000 active/disabled keys; the 200 most recently revoked stay listed, and revoking a key deletes its pinned [sessions](docs/combos.md#stored-sessions)). The **Endpoint** page shows copyable base URLs.
-4. Optional: create a **Combo** to try multiple models in order when one is temporarily unavailable.
+1. On the **Providers** page, add a custom provider (Anthropic or OpenAI compatible, with its API URL and API key), **or** open an OAuth vendor and sign in to an account.
+2. For a custom provider, discover models or enter names manually, choose the models to expose, and save. For an account, use **Refresh Models**.
+3. Create an inference key in the **API Keys** section of the **Endpoint** page (up to 1,000 active/disabled keys; the 200 most recently revoked stay listed, and revoking a key deletes its pinned [sessions](docs/combos.md#stored-sessions)). The same page shows copyable base URLs.
+4. Optional: create a **Combo** on the **Combo Models** page to try multiple models in order when one is temporarily unavailable.
 
 OpenAI clients use `<public URL>/v1`; Anthropic clients use `<public URL>` (without `/v1`):
 

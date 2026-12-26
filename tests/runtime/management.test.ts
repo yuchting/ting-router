@@ -114,7 +114,7 @@ for (const { name, scheme, mount, strip, real } of TARGETS) {
         assert.equal(await page.getByRole("heading", { level: 1 }).textContent(), label);
       }
       await page.goto(`${publicUrl}/keys/?status=revoked`);
-      assert.equal(page.url(), `${publicUrl}/keys?status=revoked`);
+      assert.equal(page.url(), `${publicUrl}/endpoint?status=revoked#api-keys`);
 
       // Clients.
       const { secret } = new ApiKeys(ting.db).create("sdk");

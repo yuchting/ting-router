@@ -2,7 +2,7 @@
 
 ## Connect a provider
 
-On the Providers page, enter a name, the API format the provider speaks, its base URL, and its API key.
+In the **Custom Providers** section of the Providers page, choose **Add Anthropic Compatible** or **Add OpenAI Compatible**. Enter a name, the API URL (the base URL below), and the API key, or no key if the server needs none. For an OpenAI-compatible provider, also choose between Chat Completions and Responses. After saving, the page of the provider has the rest: its models, headers, and every setting. OAuth vendors have a [section of their own](accounts.md).
 
 | API format | Base URL | Requests go to |
 | --- | --- | --- |
@@ -12,7 +12,32 @@ On the Providers page, enter a name, the API format the provider speaks, its bas
 
 OpenAI formats authenticate with `Authorization: Bearer`, Anthropic Messages with `X-API-Key`. Anthropic-compatible servers that accept only a Bearer token are not supported yet.
 
+**Test before saving.** "Test" in the dialog uses the values as they are entered, stores none of them, and sends no request to a model. It reads the list of models through the same [network rules](#network-access) as every request, for at most 20 seconds and without following redirects.
+
+| Result | Meaning |
+| --- | --- |
+| Connection and API key accepted | Models are listed with the key, and the provider explicitly demands one when the same request comes without it |
+| Connection works, no key confirmed | Models are listed, but no key was entered, or the request without it shows nothing about the key. The text says why: the list is public, the request was denied without a demand for a key, it failed, or it got no answer. |
+| Access refused | Status 401 or 403. The text says whether the provider gave the key as the reason. |
+| Not testable | The address answers, but has no list of models. That includes a status of 200 with any other content, such as a health check. Nothing is confirmed, and the provider can still be saved. |
+| Test failed | No connection, a redirect, or another error |
+
+An explicit demand is a refusal in the way of the API format, in a form made for programs: status 401 with a `WWW-Authenticate` challenge whose scheme is `Bearer`, or for Anthropic Messages also an API key scheme, or an error object with the type or code `authentication_error`, or for OpenAI formats also `invalid_api_key`, `missing_api_key`, or `no_api_key`. A plain 401 or 403, for example of a firewall, is none. Neither are parameters of a challenge, such as its realm, or the text of an error. A provider that refuses a missing key only in words is therefore reported as "no key confirmed", even if the key is right. Texts of the provider are never part of the result.
+
+Four drafts can be tested at the same time. Each one has connections of its own, and keeps its place until its test has ended or was canceled and all of these are closed, also those that still wait for the proxy. A further one gets status 503 `draft_tests_busy` with `retry-after`, before its content is read. The content has to arrive within 10 seconds.
+
+None of them says that a model answers. Use the test of a model for that, after saving.
+
 **Models.** "Discover models" asks the provider for its list and stores nothing. Select the models you want and save. If a provider has no list, add names manually. Each selected model gets a public name, which is what clients send as `model`. An empty public name becomes the provider's own name, or `<provider>/<model>` if that is taken. It then stays the same until you edit it.
+
+**Saving a list that is out of date.** Saving replaces the whole selection. If the models of the provider have changed since the page loaded them, for example by [Refresh Models](accounts.md#refresh-models) or in another tab, nothing is saved. The page says so and offers to load the current list. Scripts can do the same with `PUT /api/providers/<id>/models`:
+
+| Field | Meaning |
+| --- | --- |
+| `models` | The new selection: `upstreamModel`, and optionally `alias` |
+| `base` | Optional. The `models` of the provider as they were loaded, each with `id`, `upstreamModel`, and `alias`, in any order. If they are not the current ones, the answer is status 409 `models_changed`, and nothing is changed. A model that was removed and added again has another `id`, so it counts as a change even if its names are the same. |
+
+Without `base`, the request replaces whatever is there, as in earlier releases. This is intended for scripts that own the complete list, and it also removes models that a refresh has added since. The answer names every model that was removed in `removed`. A model that stays keeps its ID, and so its place in Combos.
 
 Names in the list come from the provider and are treated as untrusted. Names with control, invisible, or direction-changing characters are left out, and so are names that contain the provider's API key or a header value. The page says how many. You can still add a name manually.
 

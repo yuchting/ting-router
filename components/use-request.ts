@@ -6,16 +6,27 @@ interface ErrorBody {
   error?: { code?: string; message?: string };
 }
 
+/** An answer of the server that is not a success. The code tells apart what a page can react to. */
+export class RequestError extends Error {
+  readonly code: string | null;
+
+  constructor(code: string | null, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
 /** Paths are relative to the current page, so requests stay inside the mount. */
-export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch(`./api/${path}`, {
     method,
+    ...(signal ? { signal } : {}),
     ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
   });
   const result = (await response.json().catch(() => ({}))) as T & ErrorBody;
   if (response.ok) return result;
   if (result.error?.code === "unauthenticated") window.location.assign("./login");
-  throw new Error(result.error?.message ?? `The server answered with status ${response.status}.`);
+  throw new RequestError(result.error?.code ?? null, result.error?.message ?? `The server answered with status ${response.status}.`);
 }
 
 /** Tracks one pending action and its error message. */

@@ -126,8 +126,13 @@ export async function collectResponse(response: ProviderResponse, dialect: Diale
   }
 }
 
-/** The account's model list has a form of its own. Models that are not meant to be chosen are left out. */
-export function planModels(body: unknown): unknown[] | null {
+/**
+ * The account's model list has a form of its own. Models that are not meant to
+ * be chosen are left out. OpenAI documents it for a plan, where only the mark
+ * "list" makes a model visible, so there "marked" leaves out those without any:
+ * https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference
+ */
+export function planModels(body: unknown, { marked = false } = {}): unknown[] | null {
   if (!isObject(body) || !Array.isArray(body.models)) return null;
-  return (body.models as unknown[]).filter((model) => !isObject(model) || model.visibility === undefined || model.visibility === "list").map((model) => ({ id: isObject(model) ? model.slug : null }));
+  return (body.models as unknown[]).filter((model) => !isObject(model) || (model.visibility === undefined && !marked) || model.visibility === "list").map((model) => ({ id: isObject(model) ? model.slug : null }));
 }

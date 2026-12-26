@@ -17,6 +17,16 @@ export function SectionTitle({ children }: { children: ReactNode }) {
   return <h2 className="mb-200 break-words text-heading-md font-semibold text-ink">{children}</h2>;
 }
 
+/** The heading of one section of a page, which links can name, with the actions that belong to it. */
+export function SectionHeader({ id, title, children }: { id: string; title: string; children?: ReactNode }) {
+  return (
+    <div className="mb-200 flex flex-wrap items-center justify-between gap-x-200 gap-y-100">
+      <h2 id={id} className="scroll-mt-800 break-words text-heading-md font-semibold text-ink">{title}</h2>
+      {children && <div className="flex flex-wrap gap-100">{children}</div>}
+    </div>
+  );
+}
+
 export function Card({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="mb-300 rounded-lg border border-line bg-surface p-200 shadow-raised md:p-300">

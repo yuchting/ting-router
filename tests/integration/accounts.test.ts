@@ -245,7 +245,7 @@ test("ChatGPT returns to 127.0.0.1 only, so another address of the console says 
   const remote = new Client(`${ting.tlsOrigin}/ting`, "https://example.com", { "x-forwarded-proto": "https" });
   await remote.login();
   const signIn = (await remote.send("GET", "/api/accounts")).json.vendors.find(({ id }: any) => id === "chatgpt").signIn;
-  assert.match(signIn.callbackProblem, new RegExp(`Open ${ting.origin}/ting/accounts instead`));
+  assert.match(signIn.callbackProblem, new RegExp(`Open ${ting.origin}/ting/providers\\?vendor=chatgpt instead`));
   const refused = await begin({}, remote);
   assert.deepEqual([refused.status, refused.json.error.code], [409, "callback_unreachable"]);
 

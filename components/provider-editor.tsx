@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { PROVIDER_LIMITS, type HeaderMode, type Provider } from "../shared/provider-types.ts";
-import { FormatSelect } from "./provider-fields.tsx";
+import { BaseUrlHint, FormatSelect } from "./provider-fields.tsx";
 import { ProviderModels } from "./provider-models.tsx";
 import { Button, Card, DataTable, ErrorText, Field, LINK, Notice, SectionTitle, Select, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
@@ -31,7 +31,7 @@ function AccountConnection({ provider, account, onChange }: EditorProps & { acco
     <Card title="Connection">
       {!account.available && <Notice>Unavailable: this release cannot use accounts of this vendor. The models of this provider are neither listed nor served, and nothing is sent to it. You can delete it here, then remove the account.</Notice>}
       <p className="mb-200">
-        This provider uses the account <a className={LINK} href="./accounts">{account.label}</a>. {account.available && <>Requests go to <code className="break-all">{provider.baseUrl}</code>. Anyone with an API key of this server can use its models.</>}
+        This provider uses the account <a className={LINK} href={`./providers?vendor=${account.vendor}`}>{account.label}</a>. {account.available && <>Requests go to <code className="break-all">{provider.baseUrl}</code>. Anyone with an API key of this server can use its models.</>}
       </p>
       <form
         method="post"
@@ -116,6 +116,7 @@ function Connection({ provider, onChange }: EditorProps) {
       >
         <Field label="Provider name" name="name" defaultValue={provider.name} maxLength={80} autoComplete="off" required />
         <FormatSelect value={provider.format} />
+        <BaseUrlHint />
         <Field label="Base URL" name="baseUrl" type="url" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} autoComplete="off" required />
         {/* Remounted after saving and for every other host, so that nothing entered for one host is sent to another. */}
         {moved ? (

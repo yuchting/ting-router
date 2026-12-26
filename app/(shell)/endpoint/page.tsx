@@ -1,7 +1,13 @@
-import { Card, PageSection, PageTitle } from "../../../components/ui.tsx";
+import { KeysPanel } from "../../../components/keys-panel.tsx";
+import { PageSections } from "../../../components/page-sections.tsx";
+import { Card, PageSection, PageTitle, SectionHeader } from "../../../components/ui.tsx";
+import type { ApiKey } from "../../../shared/api-types.ts";
 import { pageContext } from "../../page-context.ts";
 
-export default async function EndpointPage() {
+const STATUSES: readonly ApiKey["status"][] = ["active", "disabled", "revoked"];
+
+export default async function EndpointPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
+  const { status } = await searchParams;
   const { publicUrl } = await pageContext();
   return (
     <PageSection width="narrow">
@@ -22,6 +28,10 @@ export default async function EndpointPage() {
         </p>
         {!publicUrl.configured && <p className="mt-200 text-body-sm text-ink-subtle">No public URL is configured, so the loopback default is shown. For access from other machines, set the public URL in the settings.</p>}
       </Card>
+      <SectionHeader id="api-keys" title="API Keys" />
+      <PageSections>
+        <KeysPanel filter={STATUSES.find((candidate) => candidate === status) ?? null} />
+      </PageSections>
     </PageSection>
   );
 }

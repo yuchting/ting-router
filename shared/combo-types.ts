@@ -36,6 +36,8 @@ export interface SelectableModel {
   id: string;
   alias: string;
   provider: string;
+  /** Name of the account that the provider uses, or null if it has an API key or none. */
+  account: string | null;
   enabled: boolean;
 }
 

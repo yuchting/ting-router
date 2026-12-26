@@ -47,10 +47,13 @@ export class Combos {
 
   selectable(): SelectableModel[] {
     return this.db
-      .prepare("SELECT m.id, m.alias, m.provider_id, p.name AS provider, p.enabled FROM provider_models m JOIN providers p ON p.id = m.provider_id ORDER BY m.alias")
+      .prepare(
+        `SELECT m.id, m.alias, m.provider_id, p.name AS provider, p.enabled, a.label AS account FROM provider_models m JOIN providers p ON p.id = m.provider_id
+          LEFT JOIN provider_accounts l ON l.provider_id = p.id LEFT JOIN accounts a ON a.id = l.account_id ORDER BY m.alias`,
+      )
       .all()
       .filter((row) => this.providers.isAvailable(String(row.provider_id)))
-      .map((row) => ({ id: String(row.id), alias: String(row.alias), provider: String(row.provider), enabled: row.enabled === 1 }));
+      .map((row) => ({ id: String(row.id), alias: String(row.alias), provider: String(row.provider), account: row.account as string | null, enabled: row.enabled === 1 }));
   }
 
   create(input: Record<string, unknown>): Combo {

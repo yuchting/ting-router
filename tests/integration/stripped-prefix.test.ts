@@ -59,7 +59,7 @@ test("with a session, the app root leads to the console without a loop, on every
       assert.equal((await browser.send("GET", "/")).location, `${mount}/management`);
       assert.equal((await browser.send("GET", "/login")).location, `${mount}/management`);
       assert.equal((await browser.send("GET", "/management")).text, "page /management sign-in=true");
-      assert.equal((await browser.send("GET", "/keys")).text, "page /keys sign-in=true");
+      assert.equal((await browser.send("GET", "/endpoint")).text, "page /endpoint sign-in=true");
       if (mount) assert.equal((await browser.send("GET", "?a=1")).location, `${mount}/?a=1`);
       await proxy.close();
     }

@@ -122,7 +122,7 @@ test("models are discovered and tested with the account; its connection cannot b
   const result = (await admin.send("POST", `/api/providers/${provider.id}/test`, { upstreamModel: "real-model", acceptCost: true })).json;
   assert.deepEqual([result.outcome, result.status], ["passed", 200]);
   const { json: list, text } = await admin.send("GET", "/api/providers");
-  assert.deepEqual([list.providers[0].account, list.providers[0].hasApiKey], [{ id: account.id, label: "Mine", available: true }, false]);
+  assert.deepEqual([list.providers[0].account, list.providers[0].hasApiKey], [{ id: account.id, label: "Mine", vendor: "chatgpt", available: true }, false]);
   assert.doesNotMatch(text, /synthetic-(?:access|refresh)/);
   assert.equal((await admin.send("PATCH", `/api/providers/${provider.id}`, { baseUrl: upstream.origin })).json.error.code, "provider_uses_account");
   assert.equal((await admin.send("DELETE", `/api/accounts/${account.id}`)).json.error.code, "account_in_use");

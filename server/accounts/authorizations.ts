@@ -79,10 +79,10 @@ export function callbackFor(vendor: VendorAdapter, publicBase: string, port: num
   if (vendor.loopback) {
     const isLocal = new URL(origin).hostname === "127.0.0.1";
     const base = `${isLocal ? origin : `http://127.0.0.1:${port}`}${basePath}`;
-    const problem = isLocal ? null : `${vendor.info.name} returns only to 127.0.0.1. Open ${base}/accounts instead, on the server itself or through an SSH tunnel with the same port, and sign in there.`;
+    const problem = isLocal ? null : `${vendor.info.name} returns only to 127.0.0.1. Open ${base}/providers?vendor=${vendor.info.id} instead, on the server itself or through an SSH tunnel with the same port, and sign in there.`;
     return { address: base + CALLBACK_PATH, problem };
   }
-  const problem = origin + basePath === publicBase ? null : `The vendor sends the browser to the public address. Open ${publicBase}/accounts and sign in there.`;
+  const problem = origin + basePath === publicBase ? null : `The vendor sends the browser to the public address. Open ${publicBase}/providers?vendor=${vendor.info.id} and sign in there.`;
   return { address: publicBase + CALLBACK_PATH, problem };
 }
 

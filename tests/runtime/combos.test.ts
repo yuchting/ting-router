@@ -119,7 +119,7 @@ test("in the browser: a profile and a Combo are created, ordered, edited, disabl
     await page.getByRole("heading", { name: "Renamed" }).waitFor();
     await shot(page, `modifier${mount.replaceAll("/", "-") || "-root"}`);
 
-    await page.getByRole("navigation").getByRole("link", { name: "Combos" }).click();
+    await page.getByRole("navigation").getByRole("link", { name: "Combo Models" }).click();
     await page.getByText("No Combos yet.").waitFor();
     assert.equal(await page.getByRole("button", { name: "Create Combo" }).isDisabled(), true);
     await page.getByLabel("Public name").fill("model-one");

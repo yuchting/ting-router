@@ -77,7 +77,7 @@ test("the TLS ingress needs the proxy's https statement and the exact public ori
   const client = new Client(ting.tlsOrigin, PUBLIC_ORIGIN, HTTPS);
   assert.match((await client.login()).setCookies[0]!, /; Secure$/);
   assert.equal((await client.send("GET", "/api/keys")).status, 200);
-  assert.equal((await client.send("GET", "/keys")).text, "page /keys sign-in=true");
+  assert.equal((await client.send("GET", "/endpoint")).text, "page /endpoint sign-in=true");
   const plain = new Client(ting.tlsOrigin, PUBLIC_ORIGIN);
   plain.cookie = client.cookie;
   assert.equal((await plain.send("GET", "/api/keys")).json.error.code, "insecure_transport");

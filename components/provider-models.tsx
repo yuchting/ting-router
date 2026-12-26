@@ -1,10 +1,10 @@
 "use client";
 
 import { useState } from "react";
-import type { DiscoveryResult, ModelTestResult, Provider } from "../shared/provider-types.ts";
+import { unservedReason, type DiscoveryResult, type ModelTestResult, type Provider, type ReplacedModels } from "../shared/provider-types.ts";
 import type { EditorProps } from "./provider-editor.tsx";
 import { Button, Card, ErrorText, Field, Notice } from "./ui.tsx";
-import { formValue, request, useAction } from "./use-request.ts";
+import { formValue, request, RequestError, useAction } from "./use-request.ts";
 
 interface Row {
   selected: boolean;
@@ -26,6 +26,9 @@ const fromProvider = (provider: Provider) => new Map<string, Row>(provider.model
 export function ProviderModels({ provider, onChange }: EditorProps) {
   const { busy, error, run } = useAction();
   const [rows, setRows] = useState(() => fromProvider(provider));
+  /** What the rows were made from. The provider itself can be newer, for example after it was renamed. */
+  const [base, setBase] = useState(provider.models);
+  const [isStale, setStale] = useState(false);
   const [filter, setFilter] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [test, setTest] = useState<(ModelTestResult & { model: string }) | null>(null);
@@ -41,21 +44,41 @@ export function ProviderModels({ provider, onChange }: EditorProps) {
       return next;
     });
 
+  const show = (next: Provider) => {
+    setRows((current) => new Map([...[...current].map(([model]) => [model, { selected: false, alias: "" }] as const), ...fromProvider(next)]));
+    setBase(next.models);
+    setStale(false);
+    onChange(next);
+  };
+
   const discover = () =>
     run(async () => {
       setMessage(null);
       const result = await request<DiscoveryResult>("POST", `providers/${provider.id}/discover`, {});
       edit(result.models, {});
-      setMessage([OUTCOMES[result.outcome], `${result.models.length} models found.`, result.message].filter(Boolean).join(" "));
+      setMessage([OUTCOMES[result.outcome], `${result.models.length} models found.`, result.builtIn && "They are the built-in names of this release, not a list of the vendor.", result.message].filter(Boolean).join(" "));
     });
   const save = () =>
     run(async () => {
       setMessage(null);
       const models = [...rows].filter(([, row]) => row.selected).map(([upstreamModel, { alias }]) => ({ upstreamModel, ...(alias.trim() ? { alias: alias.trim() } : {}) }));
-      const result = await request<{ provider: Provider }>("PUT", `providers/${provider.id}/models`, { models });
-      setRows((current) => new Map([...[...current].map(([model]) => [model, { selected: false, alias: "" }] as const), ...fromProvider(result.provider)]));
-      onChange(result.provider);
-      setMessage(`Saved. ${models.length} models are public.`);
+      try {
+        const result = await request<ReplacedModels>("PUT", `providers/${provider.id}/models`, { models, base });
+        show(result.provider);
+        const reason = unservedReason(result.provider);
+        setMessage(`Saved. ${models.length} models are ${reason === null ? "public" : `stored, but not served, because ${reason}`}.`);
+      } catch (cause) {
+        setStale(cause instanceof RequestError && cause.code === "models_changed");
+        throw cause;
+      }
+    });
+  const reload = () =>
+    run(async () => {
+      const { providers } = await request<{ providers: Provider[] }>("GET", "providers");
+      const current = providers.find(({ id }) => id === provider.id);
+      if (!current) throw new Error("This provider does not exist any more.");
+      show(current);
+      setMessage("This is the current list. Make your changes again, then save.");
     });
   const runTest = (model: string) => {
     if (!window.confirm(`Send a real request to "${model}"? The provider can bill it.`)) return;
@@ -142,7 +165,10 @@ export function ProviderModels({ provider, onChange }: EditorProps) {
           </div>
         </>
       )}
-      <div className="mt-200"><Button disabled={busy} onClick={() => void save()}>Save models</Button></div>
+      <div className="mt-200 flex flex-wrap gap-100">
+        <Button disabled={busy || isStale} onClick={() => void save()}>Save models</Button>
+        {isStale && <Button quiet disabled={busy} onClick={() => void reload()}>Load current models</Button>}
+      </div>
     </Card>
   );
 }

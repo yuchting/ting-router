@@ -20,7 +20,7 @@
 - **OAuth authorization flow priority**:
   1. Prefer **Device Code / copy-code** flows whenever a vendor supports them (for example, `codex`, `github-copilot`, `xai`).
   2. Otherwise use the vendor's official `localhost` / `127.0.0.1` redirect URI and let the admin paste the full callback URL into the authorization dialog; parse it locally without fetching it, then exchange and encrypt tokens server-side (optional local loopback listeners bind `127.0.0.1` on demand only when explicitly chosen).
-  3. **Avoid `<public URL>/oauth-callback` (`BasePath` callbacks)** for vendor sign-in so runtime `PublicUrl` / `BasePath` changes and remote HTTPS reverse proxies never break OAuth (keep `CALLBACK_PATH` only for legacy/test adapters). Preserve the unlicensed subscription risk notice on unofficial routes.
+  3. **Avoid `<public URL>/oauth-callback` (`BasePath` callbacks)** for vendor sign-in so runtime `PublicUrl` / `BasePath` changes and remote HTTPS reverse proxies never break OAuth (keep `CALLBACK_PATH` only for legacy/test adapters). Preserve the unlicensed subscription risk notice on unofficial routes; Google AI Ultra is the only one that does not show it.
 - **Storage, accounting & truthfulness**: Use indexed `STRICT` columns for core queries and validated JSON for extensible fields; never edit released migrations; preserve backup/restore compatibility. For local deployment, read `.env` at the repo root and keep mutable state under `./data` (outside release directories). Detail logging is opt-in (off by default). Report missing usage, costs, quotas, and unverified capabilities as unknown or unavailable, never as zero or supported.
 
 ## Verification

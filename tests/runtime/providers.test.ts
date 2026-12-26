@@ -145,11 +145,12 @@ test("in the browser: add, discover, select all, rename, test, edit, disable and
   for (const nextMount of MOUNTS) {
     await use(nextMount);
     const { page, problems } = await openPage("/providers");
-    await page.getByLabel("Provider name").fill("Browser provider");
+    await page.getByRole("button", { name: "Add OpenAI Compatible" }).click();
+    await page.getByLabel("Name", { exact: true }).fill("Browser provider");
     await page.getByLabel("API format").selectOption("openai-chat");
-    await page.getByLabel("Base URL").fill(`${upstream.origin}/v1`);
-    await page.getByLabel("API key (leave empty").fill(PROVIDER_KEY);
-    await page.getByRole("button", { name: "Add provider" }).click();
+    await page.getByLabel("API URL").fill(`${upstream.origin}/v1`);
+    await page.getByLabel("API Key").fill(PROVIDER_KEY);
+    await page.getByRole("button", { name: "Save" }).click();
     await page.waitForURL(/\/providers\?id=/);
     await page.getByRole("heading", { name: "Browser provider" }).waitFor();
     assert.equal((await page.content()).includes(PROVIDER_KEY), false);
@@ -242,12 +243,12 @@ test("in the browser: add, discover, select all, rename, test, edit, disable and
     await page.getByRole("heading", { name: "Browser provider" }).waitFor();
     await page.getByRole("button", { name: "Disable provider" }).click();
     await page.getByRole("button", { name: "Enable provider" }).waitFor();
-    await page.getByRole("link", { name: "Models", exact: true }).click();
+    await page.getByRole("link", { name: "Combo Models", exact: true }).click();
     await page.getByRole("row", { name: "fast Browser provider real-model no" }).waitFor();
     await page.getByRole("link", { name: "Browser provider" }).first().click();
     await page.getByRole("button", { name: "Delete provider" }).click();
     await page.waitForURL(`${origin + mount}/providers`);
-    await page.getByText("No providers yet.").waitFor();
+    await page.getByText("No custom providers yet.").waitFor();
     // The refused key is answered with 422, which Chrome logs.
     assert.deepEqual(problems.filter((problem) => !/status of 422/.test(problem)), []);
     await page.context().close();

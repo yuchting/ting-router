@@ -1,30 +1,28 @@
 import type { Services } from "./admin-api.ts";
+import { DRAFT_RETRY_AFTER } from "./draft-tests.ts";
 import { AppError } from "./errors.ts";
 import { sendJson, type RequestContext } from "./http-boundary.ts";
-import { discoverModels, testModel } from "./provider-probe.ts";
-import { readJsonObject, requireString } from "./request-guards.ts";
+import { discoverModels, testDraft, testModel } from "./provider-probe.ts";
+import { closedSignal, readJsonObject, requireString } from "./request-guards.ts";
 import { isUpstreamModel } from "../shared/provider-types.ts";
 
 const PROVIDER_BYTES = 256 * 1024;
-const MODELS_BYTES = 2 * 1024 * 1024;
+/** Twice the longest list, because a request can contain the one that it is based on. */
+const MODELS_BYTES = 4 * 1024 * 1024;
 
 /**
  * Provider and egress administration. The caller has verified transport,
  * origin and session. recheck() repeats the session check, because the
  * session may end while a slow body is still arriving.
  */
-export async function routeProviders({ providers, egress, secrets, accounts }: Services, { req, res, path }: RequestContext, recheck: () => void): Promise<boolean> {
+export async function routeProviders({ providers, drafts, egress, secrets, accounts }: Services, { req, res, path }: RequestContext, recheck: () => void): Promise<boolean> {
   const method = req.method ?? "";
-  const body = async (limit?: number) => {
-    const value = await readJsonObject(req, limit);
+  const body = async (limit?: number, deadline?: AbortSignal) => {
+    const value = await readJsonObject(req, limit, deadline);
     recheck();
     return value;
   };
-  const canceled = () => {
-    const controller = new AbortController();
-    res.once("close", () => controller.abort());
-    return controller.signal;
-  };
+  const canceled = () => closedSignal(res);
 
   switch (`${method} ${path}`) {
     case "GET /api/providers":
@@ -32,6 +30,18 @@ export async function routeProviders({ providers, egress, secrets, accounts }: S
       return true;
     case "POST /api/providers":
       sendJson(res, 201, { provider: providers.create(await body(PROVIDER_BYTES)) });
+      return true;
+    case "POST /api/providers/test":
+      try {
+        // The place is taken before the body is read, and given back when neither side works on the test any more.
+        sendJson(res, 200, await drafts.run(async () => {
+          const left = canceled();
+          return testDraft(egress, providers.draft(await body(PROVIDER_BYTES, AbortSignal.timeout(drafts.bodyMs))), left);
+        }));
+      } catch (error) {
+        if (error instanceof AppError && error.code === "draft_tests_busy") res.setHeader("Retry-After", DRAFT_RETRY_AFTER);
+        throw error;
+      }
       return true;
     case "GET /api/egress":
       sendJson(res, 200, egress.state());
@@ -55,9 +65,11 @@ export async function routeProviders({ providers, egress, secrets, accounts }: S
       providers.remove(id);
       sendJson(res, 200, { ok: true });
       return true;
-    case "PUT models":
-      sendJson(res, 200, { provider: providers.setModels(id, (await body(MODELS_BYTES)).models) });
+    case "PUT models": {
+      const { models, base } = await body(MODELS_BYTES);
+      sendJson(res, 200, providers.replaceModels(id, models, base));
       return true;
+    }
     case "POST discover":
       await body();
       sendJson(res, 200, await discoverModels(egress, await accounts.prepare(providers.target(id)), canceled()));

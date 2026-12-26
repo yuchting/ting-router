@@ -46,7 +46,7 @@ test("without a public URL, a LAN browser sets up and signs in over plain HTTP a
     assert.equal((await browser.login({}, "wrong-password")).status, 401);
     const login = await browser.login();
     assert.match(login.cookies[0]!, /^ting_session=[\w-]{43}; Path=\/; Max-Age=\d+; HttpOnly; SameSite=Strict$/);
-    assert.equal((await browser.send("GET", "/keys")).text, "page /keys sign-in=true");
+    assert.equal((await browser.send("GET", "/endpoint")).text, "page /endpoint sign-in=true");
     assert.equal((await browser.send("POST", "/api/keys", { name: "lan" })).status, 201);
   }
 });
@@ -77,7 +77,7 @@ test("a configured HTTP URL works from the LAN with its prefix, and no other net
     assert.equal((await browser.send("GET", "/keys")).location, `${pathname}/login`);
     const login = await browser.login();
     assert.match(login.cookies[0]!, new RegExp(`^ting_session=[\\w-]{43}; Path=${pathname}; Max-Age=\\d+; HttpOnly; SameSite=Strict$`));
-    assert.equal((await browser.send("GET", "/keys")).text, "page /keys sign-in=true");
+    assert.equal((await browser.send("GET", "/endpoint")).text, "page /endpoint sign-in=true");
     assert.equal((await browser.send("GET", "/api/public-url")).json.effective, configured);
     assert.equal(code(await browser.login({ origin: "http://evil.example" })), "origin_rejected");
     const other = new Browser(ting.origin, `http://192.0.2.2:${ting.port}${pathname}`);
@@ -140,7 +140,7 @@ for (const [name, forwarded] of [["keeps Host", {}], ["replaces Host, as nginx d
     assert.equal(code(await browser.login({ "sec-fetch-site": "cross-site" })), "origin_rejected");
     const login = await browser.login();
     assert.match(login.cookies[0]!, /^__Secure-ting_session=[\w-]{43}; Path=\/tools\/ting; Max-Age=\d+; HttpOnly; SameSite=Strict; Secure$/);
-    assert.equal((await browser.send("GET", "/keys")).text, "page /keys sign-in=true");
+    assert.equal((await browser.send("GET", "/endpoint")).text, "page /endpoint sign-in=true");
     const { secret } = (await browser.send("POST", "/api/keys", { name: "proxied" })).json;
     const client = new Browser(proxy.origin, publicUrl, certificate.cert);
     assert.equal((await client.send("GET", "/v1/models", undefined, { "x-api-key": secret })).status, 200);

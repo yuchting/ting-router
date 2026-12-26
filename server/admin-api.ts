@@ -7,6 +7,7 @@ import type { AdminAuth, Admission } from "./admin-auth.ts";
 import type { ApiKeys } from "./api-keys.ts";
 import { routeCombos } from "./combo-api.ts";
 import type { Combos } from "./combos.ts";
+import type { DraftTests } from "./draft-tests.ts";
 import type { Egress } from "./egress.ts";
 import { AppError } from "./errors.ts";
 import type { History } from "./history/history.ts";
@@ -33,6 +34,7 @@ export interface Services {
   publicUrl: PublicUrlSetting;
   secrets: SecretStore;
   providers: Providers;
+  drafts: DraftTests;
   egress: Egress;
   combos: Combos;
   modifiers: Modifiers;
@@ -86,7 +88,7 @@ export function createAdminApi(services: Services) {
       if (!(error instanceof AppError)) throw error;
       // Only what passed the attempt limit or a sign-in, so that nobody else can fill the log.
       if (["invalid_credentials", "bootstrap_rejected"].includes(error.code) || (method !== "GET" && auditable(services, context, access.transport, error))) services.history.log("admin.refused", { method, area, code: error.code });
-      if (error.status === 413) context.res.setHeader("Connection", "close");
+      if (error.status === 408 || error.status === 413) context.res.setHeader("Connection", "close");
       sendError(context.res, error.status, error.code, error.message);
     }
   };

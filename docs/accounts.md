@@ -1,12 +1,16 @@
 # Accounts and quotas
 
-ting-router includes OAuth account sign-in adapters for 8 vendor routes, matching the wire protocols used by `CLIProxyAPI` and `9router`. API-key providers remain available on the Providers page.
+ting-router includes OAuth account sign-in adapters for 8 vendor routes, matching the wire protocols used by `CLIProxyAPI` and `9router`. API-key providers remain available in the **Custom Providers** section of the Providers page.
+
+The **OAuth Providers** section of the same page has one entry for each vendor that this release can sign in to. It opens the page of that vendor (`providers?vendor=<vendor ID>`) with its accounts, the sign-in, and everything to manage them. Several accounts of one vendor can be signed in side by side, up to 50 accounts in total. If accounts have the same name, the page adds the first 8 characters of their ID. Accounts of a vendor that this release does not know keep a page under the same address, where they can be disconnected and removed. Old links to `/accounts` lead to this section.
 
 ## Risk notice
 
-All unofficial subscription/OAuth routes show this notice before sign-in:
+Unofficial subscription/OAuth routes show this notice on the page of the vendor and before sign-in:
 
 > Risk Notice: This provider uses a subscription/OAuth session not officially licensed for proxy/router use. Account may be restricted or banned. Use at your own risk.
+
+The page and the sign-in of Google AI Ultra do not show it. That is a decision about the display only and says nothing about what the terms of Google allow. The confirmation before the sign-in, the authorization flow, and all protections are the same as before.
 
 ## Authorization flow priority
 
@@ -26,6 +30,51 @@ All unofficial subscription/OAuth routes show this notice before sign-in:
 | `google-antigravity` | Google Antigravity | `paste`, `callback` | `http://localhost:51121/oauth-callback` | Unified `flexible-api` -> broad refresh -> `userinfo` -> `loadCodeAssist` / `onboardUser` | `daily-cloudcode-pa.googleapis.com/v1internal` (`X-Aicode-Account-Track: consumer`) | `:retrieveUserQuotaSummary` |
 | `google-gemini-cli` | Google Gemini CLI | `paste`, `callback` | `http://localhost:8085/oauth2callback` | Authorization code (no PKCE) -> `userinfo` -> `loadCodeAssist` | `cloudcode-pa.googleapis.com/v1internal` | `:retrieveUserQuota` |
 | `xai` | xAI / Grok | `device`, `paste`, `callback` | OIDC discovery + device code or `http://127.0.0.1:56121/callback` | Form exchange/refresh against discovered `x.ai` token endpoint + `/v1/user` | `cli-chat-proxy.grok.com/v1/responses` | `cli-chat-proxy.grok.com/v1/billing?format=credits` |
+
+## Refresh Models
+
+"Refresh Models" at a signed-in account asks its vendor once for the list of models and stores new ones. Nothing is asked when a page is opened.
+
+**What follows from it.** Models that are stored with an enabled provider can be used at once with every active API key, and can be selected for [Combos](combos.md). There is no separate step to publish them. The page says next to the button what a model needs to be served: not everything that the vendor lists is stored, and not everything that is stored is served.
+
+| Term | Meaning |
+| --- | --- |
+| Stored | The provider has a mapping for the model |
+| Served | The provider is also enabled. Only these are in `/v1/models` and answer requests, directly or in a Combo. |
+| Stored, but not served | The provider is disabled. The Combo editor marks the model as disabled, and Combos skip it. |
+
+**Which provider gets them.** This is decided when the refresh begins:
+
+- An account without a provider gets one, named like the account.
+- With several providers, the oldest enabled one is used. If all are disabled, it is the oldest one. No provider is ever enabled by a refresh.
+- A model that any provider of the account already has is not added a second time. If only a disabled provider has it, it stays unserved, and the result says how many models that concerns. To use it, enable that provider or add the model to another one by hand.
+- If the chosen provider is disabled while the vendor answers, the models are stored there and not served. If it is deleted or no longer belongs to the account, nothing is stored. No other provider stands in for it.
+
+**More rules:**
+
+- **Names.** A model gets the public name `<vendor ID>/<model>`, for example `codex/gpt5-6`. The name that the vendor uses is stored and sent exactly as it was listed. Only the public name replaces characters that public names cannot have.
+- **Several accounts.** The plain names belong to one account of a vendor. Names of any other account, and names that are already taken, end with `@` and the first 8 characters of the account's ID, for example `codex/gpt5-6@1a2b3c4d`. This part stays the same when the account is renamed. The Combo editor shows the account of each model. Requests are never spread over accounts: each name uses its own account, and a Combo tries its models in the stored order.
+- **Nothing is taken away.** A refresh only adds. Models with a mapping keep their ID, name, account, and place in Combos, also when the vendor does not list them any more. A failed or empty answer changes nothing. Of a partial one, the models that were understood are added.
+- If the admin's session ended, the page was closed, or the account was signed out or renewed while the vendor was answering, nothing is stored. The session, the account, and its provider are checked again in the transaction that stores the models.
+- To take a model out, deselect it on the page of the provider. The next refresh adds it again if the vendor still lists it.
+
+| Result | Vendors |
+| --- | --- |
+| List of the vendor | `chatgpt`, `codex`, `github-copilot`, `claude`, `google-antigravity`, `xai` |
+| Built-in names of this release, because no list is read | `google-ai-ultra`, `google-gemini-cli`, and `claude` if the endpoint of its list does not exist (status 404, 405, or 501) |
+
+How the lists are read:
+
+| Vendor | Rule |
+| --- | --- |
+| `chatgpt` | The list that [OpenAI documents](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference) for a plan. Only models that it marks with `visibility: "list"` are taken. The general list of the Platform API is not accepted. |
+| `github-copilot` | Only chat models that can be chosen, that the policy of the account does not withhold (`disabled` or `unconfigured`), and that are offered at `/chat/completions`, or name no endpoint |
+| `xai` | The name that requests use (`model`), exactly as it is spelled. Hidden models are left out, and so are those that the list assigns to another API than Responses (`api_backend` or `apiBackend` with another value than `responses`, which are the [names of the CLI](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/11-custom-models.md#supported-api-backends)). A model without this field is taken. |
+| `claude` | All pages. If the vendor does not say where the list goes on, or whether it is complete, the result is partial. |
+
+The result says how many Copilot and Grok models were left out. An answer that is not a list of models changes nothing, and built-in names never stand in for it. These rules were tested with synthetic answers only, not with the real services.
+
+Built-in names are marked as such. Whether an account can use each of them is not confirmed. The same limits hold as for every provider: 200 providers, and 2,000 models for each.
 
 ## Security and transport guarantees
 

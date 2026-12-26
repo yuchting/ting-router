@@ -38,8 +38,8 @@ export function QuotaPanel() {
         Limits that vendors report for signed-in accounts, exactly as reported. Nothing here is estimated. Requests, tokens and estimated costs that ting-router has recorded are on the <a className={LINK} href="./usage">Usage</a> page.
       </p>
       <ErrorText>{error}</ErrorText>
-      {reports !== null && !supported && <Card title="Unavailable"><p>This release cannot read the quota of any vendor, so all quotas are unknown and no numbers are shown. The <a className={LINK} href="./accounts">Accounts</a> page says why. The console of the vendor shows the limits of an API key.</p></Card>}
-      {reports?.length === 0 && supported && <Card title="No accounts"><p>Quotas belong to accounts. Add one on the <a className={LINK} href="./accounts">Accounts</a> page. For providers with an API key, use the console of the vendor.</p></Card>}
+      {reports !== null && !supported && <Card title="Unavailable"><p>This release cannot read the quota of any vendor, so all quotas are unknown and no numbers are shown. The <a className={LINK} href="./providers#oauth-providers">Providers</a> page says why. The console of the vendor shows the limits of an API key.</p></Card>}
+      {reports?.length === 0 && supported && <Card title="No accounts"><p>Quotas belong to accounts. Add one on the <a className={LINK} href="./providers#oauth-providers">Providers</a> page. For providers with an API key, use the console of the vendor.</p></Card>}
       {reports?.map(({ account, state, message, items, readAt, nextAt, manageUrl }) => (
         <Card key={account.id} title={account.label}>
           <div data-testid="quota" aria-label={account.label} role="group">

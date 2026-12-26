@@ -51,7 +51,7 @@ test("a provider can be created, edited, disabled and deleted without ever retur
   const { id } = created.json.provider;
   assert.equal((await admin.send("PATCH", `/api/providers/${id}`, { name: "Renamed", enabled: false })).json.provider.enabled, false);
   const models = await admin.send("PUT", `/api/providers/${id}/models`, { models: [{ upstreamModel: "m-1", alias: "one" }, { upstreamModel: "m-1" }] });
-  assert.deepEqual(models.json.provider.models, [{ alias: "one", upstreamModel: "m-1" }]);
+  assert.deepEqual(models.json.provider.models, [{ id: String(ting.db.prepare("SELECT id FROM provider_models").get()!.id), alias: "one", upstreamModel: "m-1" }]);
   const list = await admin.send("GET", "/api/providers");
   assert.deepEqual([list.json.keyState, list.json.providers.length, list.json.providers[0].name], ["ready", 1, "Renamed"]);
   for (const { text } of [created, models, list]) assert.doesNotMatch(text, /synthetic-provider-key|synthetic-header-value/);

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { COMBO_LIMITS, type CandidateState, type Combo, type ModifierProfile, type SelectableModel } from "../shared/combo-types.ts";
+import { usePanelLoading } from "./page-sections.tsx";
 import { Button, Card, DataTable, ErrorText, Field, LINK, SectionTitle, Select, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
 
@@ -19,6 +20,8 @@ export function CombosPanel({ selected }: { selected: string | null }) {
   useEffect(() => {
     request<ComboData>("GET", "combos").then(setData, (cause: Error) => setLoadError(cause.message));
   }, []);
+
+  usePanelLoading(data !== null || loadError !== null);
 
   const current = data?.combos.find((combo) => combo.id === selected);
   return (
@@ -45,6 +48,12 @@ export function CombosPanel({ selected }: { selected: string | null }) {
       )}
     </>
   );
+}
+
+/** Where a model comes from. Two accounts of one vendor can offer the same models, so the account is always named. */
+function sourceOf({ provider, account }: SelectableModel): string {
+  if (account === null) return provider;
+  return account === provider ? `account ${account}` : `${provider}, account ${account}`;
 }
 
 function profileName(profiles: ModifierProfile[], id: string | null): string {
@@ -101,7 +110,7 @@ function ComboForm({ data, combo, onSaved }: { data: ComboData; combo: Combo | n
                 <li key={id} className="flex flex-wrap items-center gap-100 rounded-md border border-line bg-surface-sunken p-100">
                   <span className="w-rank text-right text-body-sm font-medium text-ink-subtle tabular-nums">{position + 1}.</span>
                   <code className="break-all">{label}</code>
-                  <span className="min-w-0 flex-1 text-body-sm text-ink-subtle">{known.has(id) && `${known.get(id)!.provider}, `}{STATES[stateOf(id)]}</span>
+                  <span className="min-w-0 flex-1 text-body-sm text-ink-subtle">{known.has(id) && `${sourceOf(known.get(id)!)}, `}{STATES[stateOf(id)]}</span>
                   <div className="flex flex-wrap gap-100">
                     <Button quiet size="sm" disabled={position === 0} aria-label={`Move ${label} up`} onClick={() => move(position, position - 1)}>Up</Button>
                     <Button quiet size="sm" disabled={position === order.length - 1} aria-label={`Move ${label} down`} onClick={() => move(position, position + 1)}>Down</Button>
@@ -113,13 +122,13 @@ function ComboForm({ data, combo, onSaved }: { data: ComboData; combo: Combo | n
           </ol>
           {hasRemoved && <p className="text-body-sm text-ink-subtle">Models that no longer exist, or whose account is unavailable, are skipped. {reordered ? "Remove them to save the changed list." : "You can keep them while you change other settings."}</p>}
           {models.length === 0 ? (
-            <p>There are no direct models yet. <a className={LINK} href="./providers">Select some of a provider first.</a></p>
+            <p>There are no direct models yet. <a className={LINK} href="./providers">Select some of a provider, or refresh those of an account, first.</a></p>
           ) : (
             <div className="flex flex-wrap items-end gap-100">
               <div className="min-w-0 flex-1">
                 <Select label="Add a model" value={next} onChange={(event) => setNext(event.target.value)}>
                   <option value="">Choose a model</option>
-                  {free.map((model) => <option key={model.id} value={model.id}>{`${model.alias} (${model.provider}${model.enabled ? "" : ", disabled"})`}</option>)}
+                  {free.map((model) => <option key={model.id} value={model.id}>{`${model.alias} (${sourceOf(model)}${model.enabled ? "" : ", disabled"})`}</option>)}
                 </Select>
               </div>
               <Button

@@ -1,9 +1,11 @@
 "use client";
 
+import { GitBranch, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { COMBO_LIMITS, type CandidateState, type Combo, type ModifierProfile, type SelectableModel } from "../shared/combo-types.ts";
+import { Dialog } from "./dialog.tsx";
 import { usePanelLoading } from "./page-sections.tsx";
-import { Button, Card, DataTable, ErrorText, Field, LINK, SectionTitle, Select, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
+import { Badge, Button, Card, DataTable, EmptyState, ErrorText, Field, LINK, SectionHeader, SectionTitle, Select, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
 
 interface ComboData {
@@ -17,6 +19,8 @@ const STATES: Record<CandidateState, string> = { available: "available", provide
 export function CombosPanel({ selected }: { selected: string | null }) {
   const [data, setData] = useState<ComboData | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+
   useEffect(() => {
     request<ComboData>("GET", "combos").then(setData, (cause: Error) => setLoadError(cause.message));
   }, []);
@@ -27,10 +31,29 @@ export function CombosPanel({ selected }: { selected: string | null }) {
   return (
     <>
       <ErrorText>{loadError}</ErrorText>
-      {data !== null && selected === null && (
+      {selected === null && (
         <>
-          <ComboForm data={data} combo={null} onSaved={(combo) => window.location.assign(`./combos?id=${combo.id}`)} />
-          <ComboList combos={data.combos} profiles={data.profiles} />
+          <SectionHeader id="combos" title="Combos">
+            <Button disabled={data === null} onClick={() => setCreating(true)}>
+              <Plus aria-hidden="true" className="size-200 shrink-0" />
+              Create Combo
+            </Button>
+          </SectionHeader>
+          {data !== null && (
+            <>
+              <ComboList combos={data.combos} profiles={data.profiles} onCreate={() => setCreating(true)} />
+              {creating && (
+                <Dialog title="Create a Combo" onCancel={() => setCreating(false)}>
+                  <ComboForm
+                    data={data}
+                    combo={null}
+                    onCancel={() => setCreating(false)}
+                    onSaved={(combo) => window.location.assign(`./combos?id=${combo.id}`)}
+                  />
+                </Dialog>
+              )}
+            </>
+          )}
         </>
       )}
       {selected !== null && <p className="mb-200"><a className={LINK} href="./combos">All Combos</a></p>}
@@ -38,12 +61,14 @@ export function CombosPanel({ selected }: { selected: string | null }) {
       {data !== null && current && (
         <>
           <SectionTitle>{current.alias}</SectionTitle>
-          <ComboForm
-            key={current.updatedAt}
-            data={data}
-            combo={current}
-            onSaved={(combo) => setData({ ...data, combos: data.combos.map((item) => (item.id === combo.id ? combo : item)) })}
-          />
+          <Card title="Settings">
+            <ComboForm
+              key={current.updatedAt}
+              data={data}
+              combo={current}
+              onSaved={(combo) => setData({ ...data, combos: data.combos.map((item) => (item.id === combo.id ? combo : item)) })}
+            />
+          </Card>
         </>
       )}
     </>
@@ -62,7 +87,17 @@ function profileName(profiles: ModifierProfile[], id: string | null): string {
   return profile.status === "active" ? profile.name : `${profile.name} (${profile.status}, no effect on new sessions)`;
 }
 
-function ComboForm({ data, combo, onSaved }: { data: ComboData; combo: Combo | null; onSaved(combo: Combo): void }) {
+function ComboForm({
+  data,
+  combo,
+  onCancel,
+  onSaved,
+}: {
+  data: ComboData;
+  combo: Combo | null;
+  onCancel?: () => void;
+  onSaved(combo: Combo): void;
+}) {
   const { busy, error, run } = useAction();
   const [order, setOrder] = useState<string[]>(() => combo?.candidates.map(({ modelId }) => modelId) ?? []);
   const [next, setNext] = useState("");
@@ -83,8 +118,8 @@ function ComboForm({ data, combo, onSaved }: { data: ComboData; combo: Combo | n
   const patch = (input: object) => run(async () => onSaved((await request<{ combo: Combo }>("PATCH", `combos/${combo!.id}`, input)).combo));
 
   return (
-    <Card title={combo ? "Settings" : "Create a Combo"}>
-      <p className="mb-200">
+    <>
+      <p className="mb-200 text-body-sm text-ink-subtle">
         Clients use a Combo like a model. Its models are tried from top to bottom. The next one is used only for a temporary failure, or if a model is unavailable or cannot express the request, and only before the client has received anything.
       </p>
       <form
@@ -99,7 +134,7 @@ function ComboForm({ data, combo, onSaved }: { data: ComboData; combo: Combo | n
           else void run(async () => onSaved((await request<{ combo: Combo }>("POST", "combos", { ...input, candidates: order })).combo));
         }}
       >
-        <Field label="Public name" name="alias" defaultValue={combo?.alias} maxLength={128} autoComplete="off" required />
+        <Field label="Public name" name="alias" defaultValue={combo?.alias} maxLength={128} autoComplete="off" autoFocus={combo === null} required />
         <fieldset className="space-y-100">
           <legend className="mb-050 font-medium text-ink">Models, in the order in which they are tried</legend>
           {order.length === 0 && <p className="text-body-sm text-ink-subtle">No models chosen yet.</p>}
@@ -152,11 +187,12 @@ function ComboForm({ data, combo, onSaved }: { data: ComboData; combo: Combo | n
         <ErrorText>{error}</ErrorText>
         <div className="flex flex-wrap gap-100">
           <Button type="submit" disabled={busy || order.length === 0 || (reordered && hasRemoved)}>{combo ? "Save Combo" : "Create Combo"}</Button>
+          {onCancel && <Button quiet disabled={busy} onClick={onCancel}>Cancel</Button>}
           {combo && (
             <>
               <Button quiet disabled={busy} onClick={() => void patch({ enabled: !combo.enabled })}>{combo.enabled ? "Disable Combo" : "Enable Combo"}</Button>
               <Button
-                quiet
+                variant="danger"
                 disabled={busy}
                 onClick={() => {
                   if (!window.confirm(`Delete "${combo.alias}" and its ${combo.sessions} pinned sessions? This cannot be undone. A new Combo of the same name starts without them.`)) return;
@@ -172,22 +208,29 @@ function ComboForm({ data, combo, onSaved }: { data: ComboData; combo: Combo | n
           )}
         </div>
       </form>
-    </Card>
+    </>
   );
 }
 
-function ComboList({ combos, profiles }: { combos: Combo[]; profiles: ModifierProfile[] }) {
+function ComboList({ combos, profiles, onCreate }: { combos: Combo[]; profiles: ModifierProfile[]; onCreate(): void }) {
   return (
     <Card title="Configured Combos">
-      {combos.length === 0 && <p>No Combos yet.</p>}
+      {combos.length === 0 && (
+        <EmptyState
+          icon={<GitBranch aria-hidden="true" className="size-250" />}
+          title="No Combos yet."
+          description="Combine multiple models into an ordered fallback list under one public alias."
+          action={<Button onClick={onCreate}><Plus aria-hidden="true" className="size-200 shrink-0" />Create Combo</Button>}
+        />
+      )}
       {combos.length > 0 && (
         <DataTable headings={["Public name", "Models in order", "Context modifier", "Status"]}>
           {combos.map((combo) => (
             <tr key={combo.id} className={TABLE_ROW}>
-              <td className={`${TABLE_CELL} whitespace-nowrap`}><a className={LINK} href={`./combos?id=${combo.id}`}>{combo.alias}</a></td>
+              <td className={`${TABLE_CELL} font-medium whitespace-nowrap`}><a className={LINK} href={`./combos?id=${combo.id}`}>{combo.alias}</a></td>
               <td className={TABLE_CELL}>{combo.candidates.map(({ alias, state }) => (state === "available" ? alias : `${alias ?? "removed model"} (skipped)`)).join(", ")}</td>
-              <td className={TABLE_CELL}>{profileName(profiles, combo.profileId)}</td>
-              <td className={TABLE_CELL}>{combo.enabled ? "enabled" : "disabled"}</td>
+              <td className={`${TABLE_CELL} text-ink-subtle`}>{profileName(profiles, combo.profileId)}</td>
+              <td className={TABLE_CELL}><Badge tone={combo.enabled ? "success" : "neutral"}>{combo.enabled ? "enabled" : "disabled"}</Badge></td>
             </tr>
           ))}
         </DataTable>

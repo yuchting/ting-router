@@ -20,7 +20,10 @@
     "check": "npm run lint && npm run typecheck && npm test && npm run test:tools && npm run build && npm run test:runtime"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "^6.0.1",
+    "@fontsource-variable/jetbrains-mono": "^6.0.1",
     "eventsource-parser": "4.1.3",
+    "lucide-react": "^1.96.0",
     "next": "16.5.3",
     "oauth4webapi": "3.8.9",
     "react": "19.3.1",

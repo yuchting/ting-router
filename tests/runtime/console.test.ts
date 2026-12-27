@@ -122,7 +122,7 @@ test("one build: merged pages, their order, relative links and the old addresses
     await nav.getByRole("link", { name: "Endpoint" }).click();
     await page.waitForURL(`${base}/endpoint`);
     await page.getByRole("cell", { name: "desk", exact: true }).waitFor();
-    assert.ok(inOrder(await headings(page), ["Endpoint", "Client base URLs", "API Keys", "Create a key", "Existing keys"]));
+    assert.ok(inOrder(await headings(page), ["Endpoint", "Client base URLs", "API Keys", "Existing keys"]));
     assert.equal(await page.getByTestId("openai-base").textContent(), `${base}/v1`);
     await page.getByRole("link", { name: "Revoked", exact: true }).click();
     await page.waitForURL(`${base}/endpoint?status=revoked#api-keys`);
@@ -265,13 +265,15 @@ test("two accounts of one vendor: refresh each, choose both in the editor, and s
   const id = String(ting.db.prepare("SELECT id FROM accounts WHERE label = 'Private'").get()!.id).slice(0, 8);
 
   await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Combo Models" }).click();
-  await page.getByLabel("Public name").fill("both");
+  await page.getByRole("button", { name: "Create Combo" }).first().click();
+  const comboDialog = dialogOf(page);
+  await comboDialog.getByLabel("Public name").fill("both");
   for (const label of [`codex/gpt5-6@${id} (account Private)`, "codex/gpt5-6 (account Work)"]) {
-    await page.getByLabel("Add a model").selectOption({ label });
-    await page.getByRole("button", { name: "Add to the end" }).click();
+    await comboDialog.getByLabel("Add a model").selectOption({ label });
+    await comboDialog.getByRole("button", { name: "Add to the end" }).click();
   }
   await shot(page, "combo-two-accounts");
-  await page.getByRole("button", { name: "Create Combo" }).click();
+  await comboDialog.getByRole("button", { name: "Create Combo" }).click();
   await page.waitForURL(/\/combos\?id=/);
   await page.reload();
   await page.getByRole("heading", { name: "both" }).waitFor();
@@ -448,6 +450,7 @@ test("an old address leads to its section even if what stands above it arrives l
     const { held, release } = await hold(page, "GET", above);
     await page.goto(base + from);
     await own().waitFor();
+    for (let i = 0; i < 200 && held() === 0; i++) await page.waitForTimeout(10);
     assert.ok(held() > 0);
     release();
     await late().waitFor();
@@ -528,7 +531,8 @@ test("a saved model list is called public only if the list of Direct Models says
   await page.goto(`${base}/combos`);
   for (const [name, state] of [["served", "yes"], ["disabled", "no"], ["unreadable", "no"], ["retired", "no"]]) await page.getByRole("row", { name: new RegExp(`^state/${name} .* ${state}$`) }).waitFor();
   // To be stored, to be selectable for a Combo, and to be served are three things.
-  const options = (await page.getByLabel("Add a model").locator("option").allTextContents()).filter((option) => option.startsWith("state/"));
+  await page.getByRole("button", { name: "Create Combo" }).first().click();
+  const options = (await dialogOf(page).getByLabel("Add a model").locator("option").allTextContents()).filter((option) => option.startsWith("state/"));
   assert.deepEqual(options, ["state/disabled (disabled, disabled)", "state/served (served)", "state/unreadable (unreadable)"]);
   ting.db.exec("DELETE FROM providers WHERE id IN (SELECT provider_id FROM provider_models WHERE alias GLOB 'state/*'); DELETE FROM accounts WHERE vendor = 'retired'");
   assert.deepEqual(problems, []);

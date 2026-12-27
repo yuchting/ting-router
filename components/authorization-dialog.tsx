@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ACCOUNT_LIMITS, type Account, type Authorization, type FlowKind, type Vendor } from "../shared/account-types.ts";
+import { CopyButton } from "./copy-button.tsx";
 import { Dialog } from "./dialog.tsx";
 import { REVOCATIONS } from "./revocations.ts";
 import { Button, ErrorText, Field, Notice, Select } from "./ui.tsx";
@@ -142,7 +143,13 @@ function Steps({ authorization: { url, flow, userCode, paste, pasteAcceptsCode, 
           ? `Open the vendor's page and sign in there. The final browser redirect (${redirectHint ?? "to localhost"}) does not need to load — copy its complete URL from the address bar and paste it below.${pasteAcceptsCode ? " You can also paste the one-time code or code#state." : ""}`
           : "Open the vendor's page and sign in there. Copy the one-time code that it shows at the end.")}
       </p>
-      {userCode && <p>Code: <code data-testid="user-code" className="rounded-sm bg-surface-sunken px-150 py-100 text-metric-sm font-bold tracking-widest text-ink">{userCode}</code></p>}
+      {userCode && (
+        <div className="flex flex-wrap items-center gap-150">
+          <span>Code:</span>
+          <code data-testid="user-code" className="rounded-md border border-line bg-surface-sunken px-150 py-100 text-metric-sm font-bold tracking-widest text-ink">{userCode}</code>
+          <CopyButton value={userCode} label="Copy code" ariaLabel="Copy device code" />
+        </div>
+      )}
       <p><a data-testid="authorization-url" className={LINK} href={url} target="_blank" rel="noopener noreferrer">Open the sign-in page at {new URL(url).host}</a></p>
     </>
   );

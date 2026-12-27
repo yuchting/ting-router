@@ -44,8 +44,10 @@ const ACCOUNT = (
 /** Decoration only: the name of the vendor always stands next to it. */
 export function VendorIcon({ vendor }: { vendor: string }) {
   return (
-    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className="size-300 shrink-0 text-brand">
-      {Object.hasOwn(SHAPES, vendor) ? SHAPES[vendor] : ACCOUNT}
-    </svg>
+    <span className="inline-flex size-400 shrink-0 items-center justify-center rounded-md border border-line bg-surface-sunken text-nav-accent">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className="size-250">
+        {Object.hasOwn(SHAPES, vendor) ? SHAPES[vendor] : ACCOUNT}
+      </svg>
+    </span>
   );
 }

@@ -109,8 +109,10 @@ test("in the browser: a profile and a Combo are created, ordered, edited, disabl
     await cli("set-public-url", base);
     const { page, problems } = await openPage(base, "/modifiers");
     await page.getByText("No rules are available in this release.").waitFor();
-    await page.getByLabel("Profile name").fill("Plain");
-    await page.getByRole("button", { name: "Create profile" }).click();
+    await page.getByRole("button", { name: "Create profile" }).first().click();
+    const profileDialog = page.getByRole("dialog");
+    await profileDialog.getByLabel("Profile name").fill("Plain");
+    await profileDialog.getByRole("button", { name: "Create profile" }).click();
     await page.waitForURL(/\/modifiers\?id=/);
     await page.getByTestId("revisions").getByText(/Revision 1, .*: no rules/).waitFor();
     assert.equal(await page.locator("textarea").count(), 0, "there is nothing to configure without rules");
@@ -121,21 +123,23 @@ test("in the browser: a profile and a Combo are created, ordered, edited, disabl
 
     await page.getByRole("navigation").getByRole("link", { name: "Combo Models" }).click();
     await page.getByText("No Combos yet.").waitFor();
-    assert.equal(await page.getByRole("button", { name: "Create Combo" }).isDisabled(), true);
-    await page.getByLabel("Public name").fill("model-one");
+    await page.getByRole("button", { name: "Create Combo" }).first().click();
+    const comboDialog = page.getByRole("dialog");
+    assert.equal(await comboDialog.getByRole("button", { name: "Create Combo" }).isDisabled(), true);
+    await comboDialog.getByLabel("Public name").fill("model-one");
     for (const label of ["model-one (one)", "model-two (two)"]) {
-      await page.getByLabel("Add a model").selectOption({ label });
-      await page.getByRole("button", { name: "Add to the end" }).click();
+      await comboDialog.getByLabel("Add a model").selectOption({ label });
+      await comboDialog.getByRole("button", { name: "Add to the end" }).click();
     }
     const order = () => page.getByTestId("candidates").locator("code").allTextContents();
     assert.deepEqual(await order(), ["model-one", "model-two"]);
-    await page.getByRole("button", { name: "Move model-two up" }).click();
+    await comboDialog.getByRole("button", { name: "Move model-two up" }).click();
     assert.deepEqual(await order(), ["model-two", "model-one"]);
-    await page.getByLabel("Context modifier profile").selectOption({ label: "Renamed" });
-    await page.getByRole("button", { name: "Create Combo" }).click();
-    await page.getByText('The public name "model-one" is already in use.').waitFor();
-    await page.getByLabel("Public name").fill("best");
-    await page.getByRole("button", { name: "Create Combo" }).click();
+    await comboDialog.getByLabel("Context modifier profile").selectOption({ label: "Renamed" });
+    await comboDialog.getByRole("button", { name: "Create Combo" }).click();
+    await comboDialog.getByText('The public name "model-one" is already in use.').waitFor();
+    await comboDialog.getByLabel("Public name").fill("best");
+    await comboDialog.getByRole("button", { name: "Create Combo" }).click();
     await page.waitForURL(/\/combos\?id=/);
     await page.getByRole("heading", { name: "best" }).waitFor();
     assert.deepEqual(await order(), ["model-two", "model-one"]);
@@ -268,8 +272,10 @@ test("where a release has rules, the page edits them as revisions", async () => 
     const { page, problems } = await openPage(ting.origin, "/modifiers");
     await page.getByText("Adds a text to the messages. Only for tests.").waitFor();
     assert.equal(await page.getByText("No rules are available").count(), 0);
-    await page.getByLabel("Profile name").fill("Marked");
-    await page.getByRole("button", { name: "Create profile" }).click();
+    await page.getByRole("button", { name: "Create profile" }).first().click();
+    const profileDialog = page.getByRole("dialog");
+    await profileDialog.getByLabel("Profile name").fill("Marked");
+    await profileDialog.getByRole("button", { name: "Create profile" }).click();
     const rules = page.getByLabel("Rules, as a JSON list");
     await rules.fill("[");
     await page.getByRole("button", { name: "Save profile" }).click();

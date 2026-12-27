@@ -1,10 +1,11 @@
 "use client";
 
+import { Activity } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import type { ApiKey } from "../shared/api-types.ts";
 import type { Provider } from "../shared/provider-types.ts";
 import { REQUEST_OUTCOMES, USAGE_GROUPS, type CostState, type UsageBucket, type UsageGroup, type UsageReport, type UsageRequestRow, type UsageScope, type UsageTotals } from "../shared/usage-types.ts";
-import { Button, Card, DataTable, ErrorText, Field, Select, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
+import { Badge, Button, Card, DataTable, EmptyState, ErrorText, Field, Select, TABLE_CELL, TABLE_CELL_COMPACT, TABLE_ROW } from "./ui.tsx";
 import { cost, duration, LINK, time, tokens } from "./usage-format.ts";
 import { request, useAction } from "./use-request.ts";
 
@@ -16,6 +17,13 @@ const FILTERS = ["key", "alias", "provider", "model", "outcome"] as const;
 const GROUP_LABELS: Record<UsageGroup, string> = { model: "By model at the provider", provider: "By provider", key: "By API key" };
 
 type Query = Record<string, string>;
+
+const OUTCOME_TONE = (outcome: string): "success" | "warning" | "danger" | "neutral" => {
+  if (outcome === "completed") return "success";
+  if (outcome === "denied" || outcome === "failed") return "danger";
+  if (outcome === "canceled" || outcome === "incomplete") return "warning";
+  return "neutral";
+};
 
 export function UsagePanel({ query }: { query: Query }) {
   const range = query.range && Object.hasOwn(RANGES, query.range) ? query.range : "24h";
@@ -50,18 +58,18 @@ export function UsagePanel({ query }: { query: Query }) {
     <>
       <UsageFilters query={query} range={range} />
       <ErrorText>{error}</ErrorText>
-      {!report && busy && <p role="status">Loading</p>}
+      {!report && busy && <p role="status" className="text-ink-subtle">Loading</p>}
       {report && (
         <>
           <Overview report={report} />
           {USAGE_GROUPS.map((group) => (
             <Card key={group} title={GROUP_LABELS[group]}>
-              {report.groups[group].rows.length === 0 && <p>Nothing in this period.</p>}
+              {report.groups[group].rows.length === 0 && <p className="text-ink-subtle">Nothing in this period.</p>}
               {report.groups[group].rows.length > 0 && (
                 <DataTable headings={["Name", "Requests", "Attempts", "Input tokens", "Output tokens", "Known cost"]}>
                   {report.groups[group].rows.map((row) => (
                     <tr key={row.id ?? ""} className={TABLE_ROW}>
-                      <td className={`${TABLE_CELL} whitespace-nowrap`}>{row.id === null ? "none" : <a className={LINK} href={filtered(group, row.id)}>{row.label ?? row.id}</a>}</td>
+                      <td className={`${TABLE_CELL} font-medium whitespace-nowrap`}>{row.id === null ? "none" : <a className={LINK} href={filtered(group, row.id)}>{row.label ?? row.id}</a>}</td>
                       <td className={`${TABLE_CELL} tabular-nums`}>{row.requests}</td>
                       <td className={`${TABLE_CELL} tabular-nums`}>{row.attempts}</td>
                       <td className={`${TABLE_CELL} tabular-nums`}><Sum total={row} name="input" /></td>
@@ -77,21 +85,27 @@ export function UsagePanel({ query }: { query: Query }) {
         </>
       )}
       <Card title="Requests">
-        {report && rows.length === 0 && <p>No requests in this period.</p>}
+        {report && rows.length === 0 && (
+          <EmptyState
+            icon={<Activity aria-hidden="true" className="size-250" />}
+            title="No requests in this period."
+            description="Send a request through OpenAI- or Anthropic-compatible endpoints to populate usage metrics."
+          />
+        )}
         {isPart && rows.length > 0 && <p className="mb-150 text-body-sm text-ink-subtle">Tokens and costs cover only the attempts that match the filter, as in the overview. Open a request to see all of its attempts.</p>}
         {rows.length > 0 && (
-          <DataTable headings={["Time", "Name", "Last provider", "Outcome", ...(isPart ? ["Matching attempts", "Matching input", "Matching output", "Matching cost"] : ["Attempts", "Input", "Output", "Cost"]), "Duration"]}>
+          <DataTable dense headings={["Time", "Name", "Last provider", "Outcome", ...(isPart ? ["Matching attempts", "Matching input", "Matching output", "Matching cost"] : ["Attempts", "Input", "Output", "Cost"]), "Duration"]}>
             {rows.map((row) => (
               <tr key={row.traceId} className={TABLE_ROW}>
-                <td className={`${TABLE_CELL} whitespace-nowrap tabular-nums`}><a className={LINK} href={`./usage?request=${row.traceId}`}>{time(row.at)}</a></td>
-                <td className={`${TABLE_CELL} whitespace-nowrap`}>{row.route?.alias ?? "none"}</td>
-                <td className={TABLE_CELL}>{row.provider === null ? "none" : `${row.model ?? "unknown model"} (${row.provider})`}</td>
-                <td className={TABLE_CELL}>{row.outcome}{row.code && ` (${row.code})`}</td>
-                <td className={`${TABLE_CELL} tabular-nums`}>{isPart ? `${row.matching} of ${row.attempts}` : row.attempts}</td>
-                <td className={`${TABLE_CELL} tabular-nums`}><Counted row={row} name="input" /></td>
-                <td className={`${TABLE_CELL} tabular-nums`}><Counted row={row} name="output" /></td>
-                <td className={`${TABLE_CELL} tabular-nums`}>{cost(row.cost)}</td>
-                <td className={`${TABLE_CELL} whitespace-nowrap tabular-nums`}>{duration(row.durationMs)}</td>
+                <td className={`${TABLE_CELL_COMPACT} whitespace-nowrap tabular-nums`}><a className={LINK} href={`./usage?request=${row.traceId}`}>{time(row.at)}</a></td>
+                <td className={`${TABLE_CELL_COMPACT} font-medium whitespace-nowrap`}>{row.route?.alias ?? "none"}</td>
+                <td className={TABLE_CELL_COMPACT}>{row.provider === null ? "none" : `${row.model ?? "unknown model"} (${row.provider})`}</td>
+                <td className={TABLE_CELL_COMPACT}><Badge tone={OUTCOME_TONE(row.outcome)}>{row.outcome}{row.code && ` (${row.code})`}</Badge></td>
+                <td className={`${TABLE_CELL_COMPACT} tabular-nums`}>{isPart ? `${row.matching} of ${row.attempts}` : row.attempts}</td>
+                <td className={`${TABLE_CELL_COMPACT} tabular-nums`}><Counted row={row} name="input" /></td>
+                <td className={`${TABLE_CELL_COMPACT} tabular-nums`}><Counted row={row} name="output" /></td>
+                <td className={`${TABLE_CELL_COMPACT} tabular-nums`}>{cost(row.cost)}</td>
+                <td className={`${TABLE_CELL_COMPACT} whitespace-nowrap text-ink-subtle tabular-nums`}>{duration(row.durationMs)}</td>
               </tr>
             ))}
           </DataTable>
@@ -147,13 +161,13 @@ function Overview({ report: { totals, outcomes, buckets, bucketMs, from, to, sco
       {scope === "matching" && <p className="mb-200 text-body-sm text-ink-subtle">Requests are counted if at least one of their attempts matches the filter. Attempts, tokens and costs are those of the matching attempts only. The outcomes are those of the whole requests.</p>}
       <dl data-testid="totals" className="grid grid-cols-1 gap-150 xs:grid-cols-2 md:grid-cols-3">
         {figures.map(([label, value]) => (
-          <div key={label} className="rounded-md border border-line-subtle bg-surface-sunken p-150">
+          <div key={label} className="rounded-md border border-line bg-surface-sunken p-150">
             <dt className="mb-050 text-body-sm text-ink-subtle">{label}</dt>
             <dd className="break-all text-metric-sm font-bold text-ink tabular-nums">{value}</dd>
           </div>
         ))}
       </dl>
-      <p className="mt-200">
+      <p className="mt-200 text-body-sm text-ink-subtle">
         {REQUEST_OUTCOMES.filter((outcome) => outcomes[outcome]).map((outcome) => `${outcome}: ${outcomes[outcome]}`).join(", ")}
       </p>
       {states.partial + states.unknown + states.assumed > 0 && (
@@ -169,25 +183,52 @@ function Overview({ report: { totals, outcomes, buckets, bucketMs, from, to, sco
 
 function Series({ buckets, bucketMs, from, to }: Pick<UsageReport, "buckets" | "bucketMs" | "from" | "to">) {
   const first = Math.floor(from / bucketMs);
-  const count = Math.floor((to - 1) / bucketMs) - first + 1;
+  const last = Math.floor((to - 1) / bucketMs);
+  const count = Math.max(1, last - first + 1);
   const highest = Math.max(1, ...buckets.map(({ requests }) => requests));
+  const mid = Math.ceil(highest / 2);
   const label = ({ from: at }: UsageBucket) => (bucketMs === HOUR ? time(at) : `${new Date(at).toISOString().slice(0, 10)} UTC`);
+  const edgeLabel = (bucketIndex: number) => {
+    const at = bucketIndex * bucketMs;
+    return bucketMs === HOUR ? new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : new Date(at).toISOString().slice(0, 10);
+  };
   return (
-    <figure className="mt-300">
-      <figcaption className="mb-100 font-medium text-ink">{`Requests per ${bucketMs === HOUR ? "hour" : "day"}, at most ${highest}. The dark part did not complete.`}</figcaption>
-      {/* Attributes instead of styles, which the content security policy refuses. */}
-      <svg viewBox={`0 0 ${count * 10} 100`} preserveAspectRatio="none" className="h-chart w-full border-b border-line-input" role="img" aria-label="Requests over time. The table below has the same data.">
-        {buckets.map((bucket) => {
-          const x = (Math.round(bucket.from / bucketMs) - first) * 10 + 1;
-          const [all, problems] = [(bucket.requests / highest) * 96, (bucket.problems / highest) * 96];
-          return (
-            <g key={bucket.from}>
-              <rect x={x} y={100 - all} width={8} height={all} className="fill-chart-primary" />
-              <rect x={x} y={100 - problems} width={8} height={problems} className="fill-chart-problem" />
-            </g>
-          );
-        })}
-      </svg>
+    <figure className="mt-300 rounded-md border border-line bg-surface-sunken p-200">
+      <div className="mb-150 flex flex-wrap items-center justify-between gap-100">
+        <figcaption className="text-body-md font-medium text-ink">{`Requests per ${bucketMs === HOUR ? "hour" : "day"}, at most ${highest}.`}</figcaption>
+        <div className="flex flex-wrap items-center gap-150 text-body-sm text-ink-subtle">
+          <span className="inline-flex items-center gap-075"><span aria-hidden="true" className="size-100 rounded-xs bg-chart-primary" />All requests</span>
+          <span className="inline-flex items-center gap-075"><span aria-hidden="true" className="size-100 rounded-xs bg-chart-problem" />Not completed</span>
+        </div>
+      </div>
+      <div className="flex items-stretch gap-150">
+        <div aria-hidden="true" className="flex h-chart shrink-0 flex-col justify-between text-right text-body-sm text-ink-subtle tabular-nums">
+          <span>{highest}</span>
+          <span>{mid}</span>
+          <span>0</span>
+        </div>
+        <div className="min-w-0 flex-1">
+          {/* Attributes instead of styles, which the content security policy refuses. */}
+          <svg viewBox={`0 0 ${count * 12} 100`} preserveAspectRatio="none" className="h-chart w-full border-b border-line-input" role="img" aria-label="Requests over time. The table below has the same data.">
+            <line x1={0} y1={2} x2={count * 12} y2={2} strokeDasharray="3 3" className="stroke-chart-grid" strokeWidth={0.75} />
+            <line x1={0} y1={50} x2={count * 12} y2={50} strokeDasharray="3 3" className="stroke-chart-grid" strokeWidth={0.75} />
+            {buckets.map((bucket) => {
+              const x = (Math.round(bucket.from / bucketMs) - first) * 12 + 2;
+              const [all, problems] = [(bucket.requests / highest) * 96, (bucket.problems / highest) * 96];
+              return (
+                <g key={bucket.from}>
+                  <rect x={x} y={100 - all} width={8} height={all} rx={2} className="fill-chart-primary" />
+                  <rect x={x} y={100 - problems} width={8} height={problems} rx={2} className="fill-chart-problem" />
+                </g>
+              );
+            })}
+          </svg>
+          <div aria-hidden="true" className="mt-075 flex justify-between text-body-sm text-ink-subtle tabular-nums">
+            <span>{edgeLabel(first)}</span>
+            <span>{edgeLabel(last)}</span>
+          </div>
+        </div>
+      </div>
       <details className="mt-150">
         <summary className="cursor-pointer font-medium text-ink">Values</summary>
         <div className="mt-100">

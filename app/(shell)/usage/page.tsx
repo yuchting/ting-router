@@ -1,4 +1,4 @@
-import { PageTitle } from "../../../components/ui.tsx";
+import { PageHeader } from "../../../components/ui.tsx";
 import { UsagePanel } from "../../../components/usage-panel.tsx";
 import { UsageRequestPanel } from "../../../components/usage-request.tsx";
 
@@ -7,7 +7,10 @@ export default async function UsagePage({ searchParams }: { searchParams: Promis
   const single = Object.fromEntries(Object.entries(query).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
   return (
     <>
-      <PageTitle>Usage</PageTitle>
+      <PageHeader
+        title="Usage"
+        description="Track requests, Combo attempts, token counts, and estimated USD costs."
+      />
       {single.request ? <UsageRequestPanel traceId={single.request} /> : <UsagePanel query={single} />}
     </>
   );

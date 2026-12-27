@@ -4,43 +4,64 @@
 @source not "../.next";
 
 /*
- * Locked Atlassian Design System (ADS) tokens for ting-router.
+ * Locked dual-theme design tokens for ting-router:
+ * - ADS 8px spacing scale, grid, breakpoints, radius, and typography rhythm.
+ * - Style A (Linear/Vercel Crisp Light) defaults in @theme.
+ * - Style C (Supabase/Linear Developer Dark) overrides in :root[data-theme="dark"] and prefers-color-scheme: dark.
  * Keep strictly synchronized with shared/design-tokens.ts (checked by tests/unit/design-tokens.test.ts).
  */
 @theme {
+  --font-sans: "Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
   --color-*: initial;
   --color-transparent: transparent;
   --color-current: currentColor;
-  --color-canvas: #f1f5f9;
+  --color-canvas: #ffffff;
   --color-surface: #ffffff;
-  --color-surface-sunken: #f8fafc;
-  --color-surface-subtle: #e2e8f0;
-  --color-surface-subtle-hover: #cbd5e1;
-  --color-nav: #0f172a;
-  --color-nav-hover: #334155;
-  --color-nav-active: #0f766e;
-  --color-console: #0f172a;
-  --color-brand: #0f766e;
-  --color-brand-hover: #115e59;
-  --color-warning-subtle: #fef3c7;
-  --color-ink: #0f172a;
-  --color-ink-subtle: #475569;
-  --color-ink-inverse: #f8fafc;
+  --color-surface-sunken: #f9fafb;
+  --color-surface-subtle: #f3f4f6;
+  --color-surface-subtle-hover: #e5e7eb;
+  --color-nav: #fafafa;
+  --color-nav-hover: #f3f4f6;
+  --color-nav-active: #eceef2;
+  --color-nav-ink: #4b5563;
+  --color-nav-ink-active: #111827;
+  --color-nav-accent: #111827;
+  --color-console: #0b0d11;
+  --color-console-surface: #161b22;
+  --color-console-hover: #262c36;
+  --color-console-line: #1f242d;
+  --color-console-ink-subtle: #9ca3af;
+  --color-brand: #111827;
+  --color-brand-hover: #1f2937;
+  --color-success-subtle: #ecfdf5;
+  --color-success-ink: #047857;
+  --color-success-line: #a7f3d0;
+  --color-warning-subtle: #fffbeb;
+  --color-warning-ink: #92400e;
+  --color-danger-subtle: #fef2f2;
+  --color-danger-line: #fecaca;
+  --color-ink: #111827;
+  --color-ink-subtle: #4b5563;
+  --color-ink-inverse: #f3f4f6;
   --color-ink-on-brand: #ffffff;
-  --color-link: #115e59;
-  --color-link-hover: #0f766e;
-  --color-link-inverse: #7dd3fc;
-  --color-danger: #991b1b;
-  --color-danger-inverse: #fecaca;
+  --color-link: #0f766e;
+  --color-link-hover: #115e59;
+  --color-link-inverse: #34d399;
+  --color-danger: #b91c1c;
+  --color-danger-inverse: #fca5a5;
   --color-warning-inverse: #fcd34d;
-  --color-info-inverse: #5eead4;
-  --color-line: #cbd5e1;
-  --color-line-subtle: #e2e8f0;
-  --color-line-input: #64748b;
-  --color-line-warning: #d97706;
-  --color-focus: #0284c7;
-  --color-chart-primary: #14b8a6;
-  --color-chart-problem: #1e293b;
+  --color-info-inverse: #34d399;
+  --color-line: #e5e7eb;
+  --color-line-subtle: #f3f4f6;
+  --color-line-input: #d1d5db;
+  --color-line-warning: #f59e0b;
+  --color-focus: #2563eb;
+  --color-backdrop: rgb(15 23 42 / 0.45);
+  --color-chart-primary: #111827;
+  --color-chart-problem: #ef4444;
+  --color-chart-grid: #e5e7eb;
 
   --spacing: initial;
   --spacing-0: 0rem;
@@ -110,7 +131,7 @@
   --height-control-sm: 2rem;
   --height-control-md: 2.5rem;
   --height-touch: 3rem;
-  --height-chart: 8rem;
+  --height-chart: 11rem;
   --height-scroll-table: 24rem;
   --height-console: 60vh;
 
@@ -122,8 +143,116 @@
   --breakpoint-xl: 110.5rem;
 
   --shadow-*: initial;
-  --shadow-raised: 0 1px 1px rgb(15 23 42 / 0.12), 0 0 1px rgb(15 23 42 / 0.18);
-  --shadow-overlay: 0 8px 16px -4px rgb(15 23 42 / 0.16), 0 0 1px rgb(15 23 42 / 0.24);
+  --shadow-raised: 0 1px 2px rgb(15 23 42 / 0.04);
+  --shadow-overlay: 0 12px 28px -4px rgb(15 23 42 / 0.14), 0 0 1px rgb(15 23 42 / 0.16);
+}
+
+:root {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-canvas: #090b0e;
+  --color-surface: #11141a;
+  --color-surface-sunken: #161b22;
+  --color-surface-subtle: #1c2129;
+  --color-surface-subtle-hover: #262c36;
+  --color-nav: #0b0d11;
+  --color-nav-hover: #161b22;
+  --color-nav-active: #161f21;
+  --color-nav-ink: #9ca3af;
+  --color-nav-ink-active: #f9fafb;
+  --color-nav-accent: #10b981;
+  --color-console: #0b0d11;
+  --color-console-surface: #161b22;
+  --color-console-hover: #262c36;
+  --color-console-line: #1f242d;
+  --color-console-ink-subtle: #9ca3af;
+  --color-brand: #10b981;
+  --color-brand-hover: #059669;
+  --color-success-subtle: #0d2820;
+  --color-success-ink: #34d399;
+  --color-success-line: #065f46;
+  --color-warning-subtle: #2b210b;
+  --color-warning-ink: #fbbf24;
+  --color-danger-subtle: #2d1216;
+  --color-danger-line: #7f1d1d;
+  --color-ink: #f3f4f6;
+  --color-ink-subtle: #9ca3af;
+  --color-ink-inverse: #f3f4f6;
+  --color-ink-on-brand: #052e1c;
+  --color-link: #34d399;
+  --color-link-hover: #6ee7b7;
+  --color-link-inverse: #34d399;
+  --color-danger: #f87171;
+  --color-danger-inverse: #fca5a5;
+  --color-warning-inverse: #fcd34d;
+  --color-info-inverse: #34d399;
+  --color-line: #1f242d;
+  --color-line-subtle: #181d25;
+  --color-line-input: #2d333f;
+  --color-line-warning: #78490a;
+  --color-focus: #10b981;
+  --color-backdrop: rgb(0 0 0 / 0.72);
+  --color-chart-primary: #10b981;
+  --color-chart-problem: #f87171;
+  --color-chart-grid: #1f242d;
+  --shadow-raised: 0 1px 2px rgb(0 0 0 / 0.35);
+  --shadow-overlay: 0 16px 32px -4px rgb(0 0 0 / 0.6), 0 0 1px rgb(255 255 255 / 0.08);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --color-canvas: #090b0e;
+    --color-surface: #11141a;
+    --color-surface-sunken: #161b22;
+    --color-surface-subtle: #1c2129;
+    --color-surface-subtle-hover: #262c36;
+    --color-nav: #0b0d11;
+    --color-nav-hover: #161b22;
+    --color-nav-active: #161f21;
+    --color-nav-ink: #9ca3af;
+    --color-nav-ink-active: #f9fafb;
+    --color-nav-accent: #10b981;
+    --color-console: #0b0d11;
+    --color-console-surface: #161b22;
+    --color-console-hover: #262c36;
+    --color-console-line: #1f242d;
+    --color-console-ink-subtle: #9ca3af;
+    --color-brand: #10b981;
+    --color-brand-hover: #059669;
+    --color-success-subtle: #0d2820;
+    --color-success-ink: #34d399;
+    --color-success-line: #065f46;
+    --color-warning-subtle: #2b210b;
+    --color-warning-ink: #fbbf24;
+    --color-danger-subtle: #2d1216;
+    --color-danger-line: #7f1d1d;
+    --color-ink: #f3f4f6;
+    --color-ink-subtle: #9ca3af;
+    --color-ink-inverse: #f3f4f6;
+    --color-ink-on-brand: #052e1c;
+    --color-link: #34d399;
+    --color-link-hover: #6ee7b7;
+    --color-link-inverse: #34d399;
+    --color-danger: #f87171;
+    --color-danger-inverse: #fca5a5;
+    --color-warning-inverse: #fcd34d;
+    --color-info-inverse: #34d399;
+    --color-line: #1f242d;
+    --color-line-subtle: #181d25;
+    --color-line-input: #2d333f;
+    --color-line-warning: #78490a;
+    --color-focus: #10b981;
+    --color-backdrop: rgb(0 0 0 / 0.72);
+    --color-chart-primary: #10b981;
+    --color-chart-problem: #f87171;
+    --color-chart-grid: #1f242d;
+    --shadow-raised: 0 1px 2px rgb(0 0 0 / 0.35);
+    --shadow-overlay: 0 16px 32px -4px rgb(0 0 0 / 0.6), 0 0 1px rgb(255 255 255 / 0.08);
+  }
 }
 
 @utility grid-cols-facts {
@@ -158,6 +287,8 @@
   body {
     background-color: var(--color-canvas);
     color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     font-size: var(--text-body-md);
     line-height: var(--text-body-md--line-height);
   }

@@ -124,10 +124,12 @@ test("one build serves root, /ting, /tools/ting and root again", async () => {
     const main = await page.getByRole("main").boundingBox();
     assert.ok(sidebar && main && sidebar.x === 0 && main.x >= sidebar.width, "stylesheet must place the sidebar left of the work area");
 
-    // Hydration: this form only works when client JavaScript is running.
+    // Hydration: this modal form only works when client JavaScript is running.
     await page.goto(`${publicUrl}/endpoint`);
-    await page.getByLabel("Key name").fill(`round-${round}`);
-    await page.getByRole("button", { name: "Create key" }).click();
+    await page.getByRole("button", { name: "Create key" }).first().click();
+    const keyDialog = page.getByRole("dialog");
+    await keyDialog.getByLabel("Key name").fill(`round-${round}`);
+    await keyDialog.getByRole("button", { name: "Create key" }).click();
     const secret = await page.getByTestId("new-key").textContent();
     assert.match(secret ?? "", /^tr_/);
     await page.reload();
@@ -253,8 +255,10 @@ test("a LAN browser sets up, signs in and creates a key over plain HTTP", async 
     const cookies = (await page.context().cookies(publicUrl)).map(({ name, path, secure }) => ({ name, path, secure }));
     assert.deepEqual(cookies, [{ name: "ting_session", path: "/tools/ting", secure: false }]);
     await page.goto(`${publicUrl}/keys`);
-    await page.getByLabel("Key name").fill("lan");
-    await page.getByRole("button", { name: "Create key" }).click();
+    await page.getByRole("button", { name: "Create key" }).first().click();
+    const keyDialog = page.getByRole("dialog");
+    await keyDialog.getByLabel("Key name").fill("lan");
+    await keyDialog.getByRole("button", { name: "Create key" }).click();
     assert.match((await page.getByTestId("new-key").textContent()) ?? "", /^tr_/);
     assert.deepEqual(problems, []);
   } finally {
@@ -366,6 +370,38 @@ test("the login page bootstraps and the key table disables, enables and revokes"
   } finally {
     await page.context().close();
     await fresh.stop();
+  }
+});
+
+test("theme toggle switches between system, light, and dark without passive storage writes", async () => {
+  mount = "";
+  new PublicUrlSetting(ting.db).set(null);
+  const { page, problems } = await openPage();
+  try {
+    await page.goto(`${ting.origin}/login`);
+    assert.equal(await page.evaluate(() => localStorage.length), 0, "passive load must not write localStorage");
+    await page.getByLabel("Password").fill("synthetic-password-2");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.waitForURL(`${ting.origin}/management`);
+    assert.equal(await page.evaluate(() => localStorage.length), 0, "console load must not write localStorage");
+
+    await page.getByRole("button", { name: "Dark theme" }).click();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(9, 11, 14)");
+    await page.reload({ waitUntil: "networkidle" });
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(9, 11, 14)");
+
+    await page.getByRole("button", { name: "Light theme" }).click();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(255, 255, 255)");
+
+    await page.getByRole("button", { name: "System theme" }).click();
+    assert.equal(await page.evaluate(() => localStorage.length), 0);
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), undefined);
+    assert.deepEqual(problems, []);
+  } finally {
+    await page.context().close();
   }
 });
 

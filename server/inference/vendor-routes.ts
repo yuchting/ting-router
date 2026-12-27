@@ -96,15 +96,6 @@ export function vendorRequestProfile(vendor: VendorAdapter, grant: Grant): Vendo
           ...(meta?.googleOauthClient === "unified" ? { "x-aicode-account-track": "consumer" } : {}),
         },
       };
-    case "google-gemini-cli":
-      return {
-        baseUrl: defaultBase,
-        bearerAuth: true,
-        vendorHeaders: {
-          "user-agent": "GeminiCLI/0.34.0 (linux; x64; terminal)",
-          "x-goog-api-client": "google-genai-sdk/1.41.0 gl-node/v22.19.0",
-        },
-      };
     case "xai-grok":
       return {
         baseUrl: defaultBase,

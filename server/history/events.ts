@@ -14,7 +14,7 @@ type Fields = Record<string, string | number | null>;
 
 interface EventKind {
   level: EventLevel;
-  source: "server" | "inference" | "admin" | "history";
+  source: "server" | "inference" | "admin" | "history" | "oauth";
   /** Placeholders name a field and its form: {status:number}. */
   text: string;
 }
@@ -30,6 +30,14 @@ const EVENTS = {
   "admin.signed_in": { level: "info", source: "admin", text: "An admin signed in." },
   "admin.refused": { level: "warn", source: "admin", text: "{method:method} {area:area} was refused: {code:code}." },
   "admin.changed": { level: "info", source: "admin", text: "{method:method} {area:area} succeeded." },
+  "oauth.started": { level: "info", source: "oauth", text: "OAuth sign-in started for {vendor:area} ({flow:outcome})." },
+  "oauth.completed": { level: "info", source: "oauth", text: "OAuth sign-in completed for {vendor:area} ({flow:outcome})." },
+  "oauth.failed": { level: "warn", source: "oauth", text: "OAuth sign-in failed for {vendor:area} ({flow:outcome}): {code:code}." },
+  "oauth.ended": { level: "info", source: "oauth", text: "OAuth sign-in {outcome:outcome} for {vendor:area} ({flow:outcome})." },
+  "oauth.refreshed": { level: "info", source: "oauth", text: "OAuth token refreshed for {vendor:area}." },
+  "oauth.refresh_failed": { level: "warn", source: "oauth", text: "OAuth token refresh failed for {vendor:area}: {code:code}." },
+  "oauth.disconnected": { level: "info", source: "oauth", text: "OAuth account disconnected for {vendor:area} (revocation: {revocation:outcome})." },
+  "oauth.quota_failed": { level: "warn", source: "oauth", text: "OAuth quota check failed for {vendor:area}: {code:code}, status {status:number}." },
   "history.purged": { level: "info", source: "history", text: "Deleted because of age or limits: {requests:number} requests, {details:number} details, {events:number} log entries." },
   "history.lost": { level: "error", source: "history", text: "Not recorded: {requests:number} requests, {details:number} details, {events:number} log entries." },
 } as const satisfies Record<string, EventKind>;

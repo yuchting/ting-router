@@ -133,7 +133,7 @@ Details are also not recorded while the state of the storage is not "ok": before
 
 ## Console log
 
-The Console log page shows the newest 200 entries and loads older ones when you scroll up or use the button. It lists starts and stops, ended and refused requests, failed attempts, sign-ins, changes by admins, and events of the storage. Entries are made from fixed texts with codes, numbers, and trace IDs. They never contain error messages, names, addresses, or content. The output of the process itself is not stored.
+The Console log page shows the newest 200 entries and loads older ones when you scroll up or use the button. It lists starts and stops, ended and refused requests, failed attempts, sign-ins, OAuth account lifecycle events (sign-in start, completion, failure, and cancellation, token refresh and refresh failures, disconnections, and quota fetch failures, recorded under source `oauth`), changes by admins, and events of the storage. Entries are made from fixed texts with codes, numbers, and trace IDs. They never contain error messages, names, addresses, or content. The output of the process itself is not stored.
 
 ## Storage and retention
 

@@ -11,6 +11,7 @@ import { parseUpstreamUrl } from "../upstream-url.ts";
 import { ACCOUNT_LIMITS, type Account, type AccountProblem, type Revocation } from "../../shared/account-types.ts";
 import type { Provider } from "../../shared/provider-types.ts";
 import { combine, toVendorError, type AppCredentials, type Grant, type IssuedTokens, type OAuthClient, type VendorError } from "./oauth-client.ts";
+import { createOAuthLogger, maskClientId, type OAuthLogger } from "./oauth-log.ts";
 import { isCallback, isClientId, appContext } from "./stored.ts";
 import type { VendorAdapter } from "./vendor.ts";
 
@@ -74,6 +75,7 @@ export interface SignInResult {
 export interface AccountOptions {
   now?: () => number;
   disconnectWaitMs?: number;
+  logger?: OAuthLogger | undefined;
 }
 
 /**
@@ -95,6 +97,7 @@ export class Accounts {
   private readonly vendors: ReadonlyMap<string, VendorAdapter>;
   private readonly now: () => number;
   private readonly disconnectWaitMs: number;
+  private readonly logger: OAuthLogger;
   /** By account and version, so that nobody waits for the renewal of a replaced sign-in. */
   private readonly renewals = new Map<string, Promise<Access>>();
   /** Renewals that the vendor is answering, with the same keys. */
@@ -103,7 +106,7 @@ export class Accounts {
   private readonly cleanups = new Map<string, Promise<Revocation>>();
   private readonly failures = new Map<string, { count: number; retryAt: number }>();
 
-  constructor(db: DatabaseSync, secrets: SecretStore, providers: Providers, oauth: OAuthClient, vendors: ReadonlyMap<string, VendorAdapter>, { now = Date.now, disconnectWaitMs = DISCONNECT_WAIT_MS }: AccountOptions = {}) {
+  constructor(db: DatabaseSync, secrets: SecretStore, providers: Providers, oauth: OAuthClient, vendors: ReadonlyMap<string, VendorAdapter>, { now = Date.now, disconnectWaitMs = DISCONNECT_WAIT_MS, logger }: AccountOptions = {}) {
     this.db = db;
     this.secrets = secrets;
     this.providers = providers;
@@ -111,6 +114,7 @@ export class Accounts {
     this.vendors = vendors;
     this.now = now;
     this.disconnectWaitMs = disconnectWaitMs;
+    this.logger = logger ?? createOAuthLogger();
   }
 
   list(): Account[] {
@@ -146,9 +150,11 @@ export class Accounts {
       const known = accountId !== null ? this.row(accountId)
         : tokens.subject === null ? undefined : this.db.prepare("SELECT * FROM accounts WHERE vendor = ? AND client_id = ? AND subject = ?").get(vendor.info.id, clientId, tokens.subject);
       if (known && known.subject !== null && known.subject !== tokens.subject) {
+        this.logger.warn("account.store_rejected", { vendor: vendor.info.id, accountId: String(known.id), reason: "account_mismatch" });
         throw new AppError(409, "account_mismatch", "This is another account than the one that was to be signed in again. Nothing was changed. Add it as a new account instead.");
       }
       if (!known && Number(this.db.prepare("SELECT count(*) AS total FROM accounts").get()?.total) >= ACCOUNT_LIMITS.accounts) {
+        this.logger.warn("account.store_rejected", { vendor: vendor.info.id, reason: "too_many_accounts" });
         throw new AppError(409, "too_many_accounts", `At most ${ACCOUNT_LIMITS.accounts} accounts can exist.`);
       }
       const id = known ? String(known.id) : randomUUID();
@@ -167,6 +173,15 @@ export class Accounts {
       return { account, usable };
     });
     this.failures.delete(result.account.id);
+    this.logger.info("account.stored", {
+      vendor: vendor.info.id,
+      accountId: result.account.id,
+      clientId: maskClientId(clientId),
+      usable: result.usable,
+      renewable: result.account.renewable,
+      reauth: accountId !== null,
+      scopeCount: tokens.scopes.length,
+    });
     return result;
   }
 
@@ -198,7 +213,8 @@ export class Accounts {
   rejected({ account }: ProviderTarget): void {
     if (account?.version === undefined) return;
     const now = this.now();
-    this.db.prepare("UPDATE accounts SET expires_at = ? WHERE id = ? AND version = ? AND status = 'active' AND (checked_at IS NULL OR checked_at < ?)").run(now, account.id, account.version, now - REJECTED_MS);
+    const { changes } = this.db.prepare("UPDATE accounts SET expires_at = ? WHERE id = ? AND version = ? AND status = 'active' AND (checked_at IS NULL OR checked_at < ?)").run(now, account.id, account.version, now - REJECTED_MS);
+    if (changes > 0) this.logger.warn("account.token_rejected", { accountId: account.id, version: account.version });
   }
 
   /** A valid token, renewed before if necessary. */
@@ -252,7 +268,11 @@ export class Accounts {
     });
     let cleanup = this.cleanups.get(id);
     if (ended) {
-      if (!ended.known) return ended.result;
+      if (!ended.known) {
+        this.logger.info("account.disconnected", { vendor: String(ended.row.vendor), accountId: id, result: ended.result });
+        this.logger.history("oauth.disconnected", { vendor: String(ended.row.vendor), revocation: ended.result });
+        return ended.result;
+      }
       const own = this.giveBack(ended.row, ended.known).finally(() => {
         if (this.cleanups.get(id) === own) this.cleanups.delete(id);
       });
@@ -269,6 +289,9 @@ export class Accounts {
     const isUncertain = row.problem === "renewal_failed" || row.problem === "application_refused" || (!exchange && row.renewing_until !== 0);
     const [known, left] = await Promise.all([this.oauth.revoke(vendor, app, grant), exchange ?? ("none" as const)]);
     const result = isUncertain || left === "unknown" ? "unconfirmed" : left === "none" ? known : combine([known, left]);
+    if (result === "confirmed") this.logger.info("account.revocation_finished", { vendor: vendor.info.id, accountId: String(row.id), result });
+    else this.logger.warn("account.revocation_finished", { vendor: vendor.info.id, accountId: String(row.id), result, uncertain: isUncertain });
+    this.logger.history("oauth.disconnected", { vendor: vendor.info.id, revocation: result });
     try {
       this.db.prepare("UPDATE accounts SET problem = ?, updated_at = ? WHERE id = ? AND version = ? AND problem = 'revocation_pending'").run(result === "confirmed" ? "revocation_confirmed" : "revocation_unconfirmed", this.now(), row.id!, Number(row.version) + 1);
     } catch {
@@ -377,6 +400,7 @@ export class Accounts {
       const secret = clientSecret === undefined ? kept : this.secrets.seal(clientSecret, appContext(vendor.info.id, clientId, vendor.server.issuer));
       this.db.prepare("INSERT OR REPLACE INTO vendor_apps (vendor, client_id, secret, callback, updated_at) VALUES (?, ?, ?, ?, ?)").run(vendor.info.id, clientId, secret, callback, this.now());
     });
+    this.logger.info("app.saved", { vendor: vendor.info.id, clientId: maskClientId(clientId), hasSecret: clientSecret !== undefined });
   }
 
   removeApp(vendor: string): void {
@@ -384,6 +408,7 @@ export class Accounts {
       throw new AppError(409, "app_in_use", "Accounts are signed in with this application. Disconnect them first.");
     }
     this.db.prepare("DELETE FROM vendor_apps WHERE vendor = ?").run(vendor);
+    this.logger.info("app.removed", { vendor });
   }
 
   /** What a request to the vendor's token endpoint needs for an account. */
@@ -450,11 +475,11 @@ export class Accounts {
         this.fail(step.row, "access_ended");
         throw authenticationRequired();
       }
-      return this.exchange(step.row);
+      return this.exchange(step.row, seen !== null);
     }
   }
 
-  private async exchange(row: Row): Promise<Access> {
+  private async exchange(row: Row, forced: boolean): Promise<Access> {
     const id = String(row.id);
     let vendor: VendorAdapter;
     let app: AppCredentials;
@@ -469,11 +494,13 @@ export class Accounts {
       throw error;
     }
     if (before.meta?.earliestRefreshAt !== undefined && before.meta.earliestRefreshAt > this.now()) {
+      const waitSeconds = Math.ceil((before.meta.earliestRefreshAt - this.now()) / 1000);
+      this.logger.info("refresh.deferred", { vendor: vendor.info.id, accountId: id, waitSec: waitSeconds });
       this.db.prepare("UPDATE accounts SET renewing_until = 0 WHERE id = ? AND version = ?").run(id, row.version!);
       if (this.isValid(row)) return this.open(row);
-      const waitSeconds = Math.ceil((before.meta.earliestRefreshAt - this.now()) / 1000);
       throw new AppError(503, "account_retry_later", `The vendor asks not to refresh this access yet. Try again in ${waitSeconds} seconds.`);
     }
+    this.logger.info("refresh.start", { vendor: vendor.info.id, accountId: id, version: Number(row.version), clientId: maskClientId(app.clientId), forced });
     const key = grantKey(row);
     const { promise, resolve } = Promise.withResolvers<Leftover>();
     this.exchanges.set(key, promise);
@@ -487,15 +514,19 @@ export class Accounts {
         if (failure.revocation !== null) {
           // The vendor has issued new tokens, so the old refresh token can be used up.
           left = failure.revocation;
+          this.logger.warn("refresh.failed", { vendor: vendor.info.id, accountId: id, version: Number(row.version), code: failure.code, kind: failure.kind, revocation: failure.revocation, ended: true });
+          this.logger.history("oauth.refresh_failed", { vendor: vendor.info.id, code: "renewal_invalid" });
           this.fail(row, "renewal_invalid");
           throw authenticationRequired();
         }
         if (failure.kind === "refused" && failure.code !== "vendor_answer_invalid") left = "none";
         if (failure.kind === "refused" && (failure.code === "invalid_grant" || vendor.endedCodes.includes(failure.code))) {
+          this.logger.warn("refresh.failed", { vendor: vendor.info.id, accountId: id, version: Number(row.version), code: failure.code, kind: failure.kind, revocation: failure.revocation, ended: true });
+          this.logger.history("oauth.refresh_failed", { vendor: vendor.info.id, code: failure.code });
           this.fail(row, "sign_in_ended");
           throw authenticationRequired();
         }
-        return this.postpone(row, failure);
+        return this.postpone(row, vendor.info.id, failure);
       }
       const merged: IssuedTokens = before.meta || next.meta ? { ...next, meta: { ...before.meta, ...next.meta } } : next;
       const problem = merged.subject !== null && row.subject !== null && merged.subject !== row.subject ? "identity_changed" : hasScopes(vendor, merged) ? null : "permission_missing";
@@ -507,9 +538,22 @@ export class Accounts {
         // Nobody will know these tokens: the account was changed or disconnected meanwhile, or they could not be stored.
         if (!stored) left = await this.oauth.revoke(vendor, app, merged);
       }
+      if (problem !== null) {
+        this.logger.warn("refresh.rejected", { vendor: vendor.info.id, accountId: id, problem, revocation: left });
+        this.logger.history("oauth.refresh_failed", { vendor: vendor.info.id, code: problem });
+      }
       if (!stored) throw this.superseded(id);
       left = "none";
       this.failures.delete(id);
+      this.logger.info("refresh.succeeded", {
+        vendor: vendor.info.id,
+        accountId: id,
+        newVersion: Number(row.version) + 1,
+        expiresInSec: Math.round((merged.expiresAt - this.now()) / 1000),
+        rotatedRefreshToken: merged.refreshToken !== before.refreshToken,
+        hasEarliestRefreshAt: merged.meta?.earliestRefreshAt !== undefined,
+      });
+      this.logger.history("oauth.refreshed", { vendor: vendor.info.id });
       return { token: merged.accessToken, version: Number(row.version) + 1, vendor, grant: merged };
     } finally {
       resolve(left);
@@ -532,18 +576,27 @@ export class Accounts {
    * attempts are spaced out. The old token is used only if it is still the one
    * of this account: an admin can have disconnected it while the vendor answered.
    */
-  private postpone(row: Row, failure: VendorError): Access {
+  private postpone(row: Row, vendorId: string, failure: VendorError): Access {
     const id = String(row.id);
+    let loggedCount = 0;
+    let loggedRetryInSec = 0;
+    let loggedProblem: ProblemCode = "renewal_failed";
     const current = transaction(this.db, () => {
       const current = this.current(id, Number(row.version));
       if (!current) return null;
       const count = (this.failures.get(id)?.count ?? 0) + 1;
-      this.failures.set(id, { count, retryAt: this.now() + Math.min(BACKOFF_MS.first * 2 ** (count - 1), BACKOFF_MS.longest) });
+      const retryMs = Math.min(BACKOFF_MS.first * 2 ** (count - 1), BACKOFF_MS.longest);
+      this.failures.set(id, { count, retryAt: this.now() + retryMs });
       const problem: ProblemCode = failure.code === "invalid_client" || failure.code === "unauthorized_client" ? "application_refused" : "renewal_failed";
+      loggedCount = count;
+      loggedRetryInSec = Math.round(retryMs / 1000);
+      loggedProblem = problem;
       this.db.prepare("UPDATE accounts SET problem = ?, renewing_until = 0, updated_at = ? WHERE id = ?").run(problem, this.now(), id);
       return current;
     });
     if (!current) throw this.superseded(id);
+    this.logger.warn("refresh.postponed", { vendor: vendorId, accountId: id, problem: loggedProblem, code: failure.code, kind: failure.kind, failureCount: loggedCount, retryInSec: loggedRetryInSec });
+    this.logger.history("oauth.refresh_failed", { vendor: vendorId, code: failure.code });
     if (this.isValid(current)) return this.open(current);
     // A transport failure keeps its meaning, so that a Combo treats it like any other.
     if (failure.kind === "temporary" && failure.code !== "vendor_unavailable" && failure.code !== "vendor_rate_limited") throw new EgressError(failure.code, failure.message);

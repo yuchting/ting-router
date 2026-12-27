@@ -12,6 +12,8 @@ export interface ChatgptAdapterOptions {
   fixedRedirect?: FixedRedirect | null;
   tolerateOmittedRefreshScope?: boolean;
   refreshLeadMs?: number;
+  agentNameHint?: string;
+  hostParameter?: string | null;
 }
 
 /**
@@ -30,6 +32,8 @@ export function chatgpt({
   fixedRedirect = null,
   tolerateOmittedRefreshScope = false,
   refreshLeadMs,
+  agentNameHint = "ting-router",
+  hostParameter = "ext_agent_host_id",
 }: ChatgptAdapterOptions): VendorAdapter {
   return {
     info: info ?? {
@@ -54,7 +58,7 @@ export function chatgpt({
     },
     flows,
     paste,
-    client: { kind: "issued", entry: "dynamic_agent_client", parameters: { agent_name_hint: "ting-router" } },
+    client: { kind: "issued", entry: "dynamic_agent_client", parameters: { agent_name_hint: agentNameHint } },
     loopback,
     fixedRedirect,
     scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
@@ -62,7 +66,7 @@ export function chatgpt({
     strictRenewal: true,
     tolerateOmittedRefreshScope,
     parameters: { resource: "https://api.openai.com/v1" },
-    hostParameter: "ext_agent_host_id",
+    hostParameter,
     openid: true,
     sendNonce: true,
     ...(refreshLeadMs === undefined ? {} : { refreshLeadMs }),

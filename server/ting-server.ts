@@ -8,6 +8,7 @@ import { Authorizations, CALLBACK_PATH, type AuthorizationOptions } from "./acco
 import { sendCallbackPage } from "./accounts/callback-page.ts";
 import { hostId } from "./accounts/host-id.ts";
 import { OAuthClient } from "./accounts/oauth-client.ts";
+import { createOAuthLogger, type OAuthLogSink } from "./accounts/oauth-log.ts";
 import { PRODUCTION_VENDORS } from "./accounts/providers.ts";
 import { Quotas } from "./accounts/quota.ts";
 import type { VendorAdapter } from "./accounts/vendor.ts";
@@ -54,12 +55,13 @@ export interface TingServerOptions {
   sessionLimits?: { perKey: number; total: number } | undefined;
   historyConfig?: HistoryConfig | undefined;
   /**
-   * Vendors whose accounts can be used. Defaults to all 8 production OAuth
+   * Vendors whose accounts can be used. Defaults to all 7 production OAuth
    * vendors; tests may pass [] or synthetic adapters.
    */
   vendorAdapters?: readonly VendorAdapter[] | undefined;
   authorizationOptions?: AuthorizationOptions | undefined;
   draftLimits?: Partial<DraftLimits> | undefined;
+  oauthLogSink?: OAuthLogSink | undefined;
 }
 
 const PAGE_PATHS = new Set(["/", LOGIN_PATH, ...MOVED_PATHS, ...PAGES.map((page) => page.path)]);
@@ -74,16 +76,17 @@ export interface TingServers {
   close(): Promise<void>;
 }
 
-export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig, vendorAdapters = PRODUCTION_VENDORS, authorizationOptions, draftLimits }: TingServerOptions): TingServers {
+export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig, vendorAdapters = PRODUCTION_VENDORS, authorizationOptions, draftLimits, oauthLogSink }: TingServerOptions): TingServers {
   const secrets = new SecretStore(db, config.keyFile);
   const vendors = new Map(vendorAdapters.map((vendor) => [vendor.info.id, vendor]));
   const providers = new Providers(db, secrets, config.privateUpstreams, new Set(vendorAdapters.filter(({ inference }) => inference !== null).map(({ info }) => info.id)));
   const history = new History(join(config.historyDir, HISTORY_FILE), historyConfig);
   const pricing = new Pricing(db);
   const egress = new Egress(db, secrets, config.privateUpstreams);
-  const oauth = new OAuthClient(egress);
-  const accounts = new Accounts(db, secrets, providers, oauth, vendors);
-  const authorizations = new Authorizations(accounts, oauth, () => hostId(config.dataDir), authorizationOptions);
+  const oauthLog = createOAuthLogger({ ...(oauthLogSink ? { sink: oauthLogSink } : {}), history: (name, fields) => history.log(name, fields) });
+  const oauth = new OAuthClient(egress, oauthLog);
+  const accounts = new Accounts(db, secrets, providers, oauth, vendors, { logger: oauthLog });
+  const authorizations = new Authorizations(accounts, oauth, () => hostId(config.dataDir), { ...authorizationOptions, logger: oauthLog });
   const services: Services = {
     port: config.port,
     auth: new AdminAuth(db),
@@ -101,7 +104,8 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     vendors,
     accounts,
     authorizations,
-    quotas: new Quotas(egress, accounts, vendors),
+    quotas: new Quotas(egress, accounts, vendors, Date.now, oauthLog),
+    oauthLog,
   };
   const api = createAdminApi(services);
   const inference = createInference(services, { limits: inferenceLimits, rules: modifierRules, hooks: combineHooks(createRecorder(db, pricing, history), inferenceHooks ?? {}) });

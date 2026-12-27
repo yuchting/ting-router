@@ -11,7 +11,6 @@ import {
   githubCopilot,
   googleAiUltra,
   googleAntigravity,
-  googleGeminiCli,
   openaiCodex,
   xaiGrok,
 } from "../../server/accounts/providers.ts";
@@ -126,7 +125,7 @@ async function waitDone(admin: Client, id: string) {
   throw new Error("authorization timed out");
 }
 
-test("ChatGPT SIWC paste flow uses 127.0.0.1:1455/auth/callback, honors earliest_refresh_at, tolerates omitted scope on refresh, and revokes", async () => {
+test("ChatGPT SIWC paste flow uses 127.0.0.1:1456/auth/callback, honors earliest_refresh_at, tolerates omitted scope on refresh, and revokes", async () => {
   const mock = await startMock();
   cleanups.push(() => mock.close());
   let refreshCalls = 0;
@@ -163,11 +162,11 @@ test("ChatGPT SIWC paste flow uses 127.0.0.1:1455/auth/callback, honors earliest
   const { admin } = await setup([chatgptSiwc({ issuer: mock.origin, api: `${mock.origin}/v1` })], [mock.origin]);
   const started = (await admin.send("POST", "/api/accounts/authorizations", { vendor: "chatgpt", flow: "paste", label: "SIWC", confirmed: true })).json.authorization;
   const authUrl = new URL(started.url);
-  assert.equal(authUrl.searchParams.get("redirect_uri"), "http://127.0.0.1:1455/auth/callback");
-  assert.match(authUrl.searchParams.get("ext_agent_host_id")!, /^urn:uuid:/);
+  assert.equal(authUrl.searchParams.get("redirect_uri"), "http://127.0.0.1:1456/auth/callback");
+  assert.equal(authUrl.searchParams.has("ext_agent_host_id"), false);
   savedNonce = authUrl.searchParams.get("nonce")!;
 
-  const pasted = `http://127.0.0.1:1455/auth/callback?code=siwc-code-1&state=${authUrl.searchParams.get("state")}&client_id=oaiapp_test123`;
+  const pasted = `http://127.0.0.1:1456/auth/callback?code=siwc-code-1&state=${authUrl.searchParams.get("state")}&client_id=oaiapp_test123`;
   const completed = (await admin.send("POST", `/api/accounts/authorizations/${started.id}/complete`, { pasted })).json.authorization;
   assert.equal(completed.state, "completed");
 
@@ -185,7 +184,7 @@ test("ChatGPT SIWC paste flow uses 127.0.0.1:1455/auth/callback, honors earliest
   const secondUrl = new URL(second.url);
   savedNonce = secondUrl.searchParams.get("nonce")!;
   const secondDone = (await admin.send("POST", `/api/accounts/authorizations/${second.id}/complete`, {
-    pasted: `http://127.0.0.1:1455/auth/callback?code=siwc-code-2&state=${secondUrl.searchParams.get("state")}&client_id=oaiapp_test456`,
+    pasted: `http://127.0.0.1:1456/auth/callback?code=siwc-code-2&state=${secondUrl.searchParams.get("state")}&client_id=oaiapp_test456`,
   })).json.authorization;
   assert.equal(secondDone.state, "completed");
   const checked = (await admin.send("POST", `/api/accounts/${secondDone.accountId}/check`, {})).json.account;
@@ -197,6 +196,8 @@ test("OpenAI Codex device and paste flows, refresh scope, inference, discovery, 
   const mock = await startMock();
   cleanups.push(() => mock.close());
   let polls = 0;
+  let pasteVerifierLen = 0;
+  let refreshSeen = false;
   mock.setHandler((req, res) => {
     if (req.path === "/api/accounts/deviceauth/usercode") {
       assert.equal(req.json.client_id, "app_EMoamEEZ73f0CkXaXp7hrann");
@@ -216,10 +217,24 @@ test("OpenAI Codex device and paste flows, refresh scope, inference, discovery, 
         "https://api.openai.com/auth": { chatgpt_account_id: "acct_codex_1", chatgpt_plan_type: "plus" },
       });
       if (req.form.grant_type === "authorization_code") {
+        if (req.form.code === "c2") pasteVerifierLen = (req.form.code_verifier ?? "").length;
         return sendJson(res, { access_token: "codex-at-1", refresh_token: "codex-rt-1", expires_in: 3600, id_token: idToken });
       }
-      assert.equal(req.form.scope, "openid profile email");
-      return sendJson(res, { access_token: "codex-at-2", refresh_token: "codex-rt-2", expires_in: 3600, id_token: idToken });
+      refreshSeen = true;
+      assert.equal(req.headers["content-type"], "application/json");
+      assert.deepEqual(req.json, {
+        client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+        grant_type: "refresh_token",
+        refresh_token: "codex-rt-1",
+      });
+      // Omit refresh_token and id_token to verify unrotated refresh retention and access_token claim fallback.
+      const accessToken = makeUnsignedJwt({
+        sub: "codex-u1",
+        email: "codex@example.com",
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        "https://api.openai.com/auth": { chatgpt_account_id: "acct_codex_1", chatgpt_plan_type: "plus" },
+      });
+      return sendJson(res, { access_token: accessToken, expires_in: 3600 });
     }
     if (req.path === "/backend-api/codex/models") {
       assert.equal(req.search, "?client_version=0.177.1");
@@ -254,11 +269,17 @@ test("OpenAI Codex device and paste flows, refresh scope, inference, discovery, 
   assert.ok(paste.url.includes("%20"));
   const pUrl = new URL(paste.url);
   assert.equal(pUrl.searchParams.get("redirect_uri"), "http://localhost:1455/auth/callback");
+  assert.equal(pUrl.searchParams.get("id_token_add_organizations"), "true");
+  assert.equal(pUrl.searchParams.get("codex_cli_simplified_flow"), "true");
+  assert.equal(pUrl.searchParams.get("originator"), "codex_cli_rs");
+  assert.equal(pUrl.searchParams.has("prompt"), false);
   assert.equal((await admin.send("POST", `/api/accounts/authorizations/${paste.id}/complete`, { pasted: `http://localhost:1455/auth/callback?code=c2&state=${pUrl.searchParams.get("state")}` })).json.authorization.state, "completed");
+  assert.equal(pasteVerifierLen, 43);
 
   // Refresh, discovery, inference, quota
   const accountId = done.accountId as string;
   assert.equal((await admin.send("POST", `/api/accounts/${accountId}/check`, {})).json.account.status, "active");
+  assert.equal(refreshSeen, true);
   const provider = (await admin.send("POST", `/api/accounts/${accountId}/provider`, { name: "CodexP" })).json.provider;
   assert.deepEqual((await admin.send("POST", `/api/providers/${provider.id}/discover`, {})).json.models, ["gpt-5-codex"]);
   await admin.send("PUT", `/api/providers/${provider.id}/models`, { models: [{ upstreamModel: "gpt-5-codex", alias: "codex-m" }] });
@@ -291,9 +312,17 @@ test("GitHub Copilot device flow handles HTTP 200 errors, exchanges v2 token, re
       if (poll === 2) return sendJson(res, { error: "slow_down" }, 200);
       return sendJson(res, { access_token: "gho_secret_token", token_type: "bearer", scope: "read:user" }, 200);
     }
-    if (req.path === "/user") return sendJson(res, { id: 42, login: "octocat" });
+    if (req.path === "/user") {
+      assert.equal(req.headers["editor-version"], undefined);
+      assert.equal(req.headers["copilot-integration-id"], undefined);
+      assert.equal(req.headers["x-github-api-version"], undefined);
+      return sendJson(res, { id: 42, login: "octocat" });
+    }
     if (req.path === "/copilot_internal/v2/token") {
       assert.equal(req.headers.authorization, "Bearer gho_secret_token");
+      assert.equal(req.headers["editor-version"], undefined);
+      assert.equal(req.headers["copilot-integration-id"], undefined);
+      assert.equal(req.headers["x-github-api-version"], undefined);
       return sendJson(res, { token: "tid=copilot_ephemeral", expires_at: Math.floor(Date.now() / 1000) + 1800, endpoints: { api: "https://evil.example.invalid" } });
     }
     if (req.path === "/chat/completions") {
@@ -347,7 +376,7 @@ test("Claude paste URL & code#state, exact JSON key order, Axios UA, profile/rol
       if (refreshCount === 1) return void res.writeHead(429, { "retry-after-ms": "60000" }).end();
       return sendJson(res, { access_token: "sk-ant-oat-2", refresh_token: "sk-ant-ort-2", expires_in: 3600 });
     }
-    if (req.path === "/api/oauth/profile") return sendJson(res, { account: { uuid: "claude-uuid-1", email_address: "claude@example.com" }, organization: { uuid: "org-1" } });
+    if (req.path === "/api/oauth/profile") return sendJson(res, { account: { uuid: "claude-uuid-1", email: "claude-profile@example.com" }, organization: { uuid: "org-1" } });
     if (req.path === "/api/oauth/claude_cli/roles") return sendJson(res, { roles: ["user"] });
     if (req.path === "/v1/messages") {
       assert.equal(req.search, "?beta=true");
@@ -369,6 +398,7 @@ test("Claude paste URL & code#state, exact JSON key order, Axios UA, profile/rol
   assert.equal((await admin.send("POST", `/api/accounts/authorizations/${s1.id}/complete`, { pasted: `claude-raw-code#${st1}` })).json.authorization.state, "completed");
 
   const accountId = (await admin.send("GET", "/api/accounts")).json.accounts[0].id as string;
+  assert.equal((await admin.send("GET", "/api/accounts")).json.accounts[0].identity, "claude-profile@example.com");
   const provider = (await admin.send("POST", `/api/accounts/${accountId}/provider`, { name: "ClaudeP" })).json.provider;
   await admin.send("PUT", `/api/providers/${provider.id}/models`, { models: [{ upstreamModel: "claude-sonnet-4-6", alias: "claude-m" }] });
   const msg = await fetch(`${ting.origin}/v1/messages`, {
@@ -393,6 +423,7 @@ test("Google AI Ultra enforces DPoP proof, nonce/clock-skew retry, non-DPoP revo
   let savedNonce = "";
   let refreshStep = 0;
   let revokeHadDpop = false;
+  let omitRefreshOnce = true;
   mock.setHandler((req, res) => {
     if (req.path === "/token") {
       const proof = String(req.headers.dpop ?? "");
@@ -408,6 +439,10 @@ test("Google AI Ultra enforces DPoP proof, nonce/clock-skew retry, non-DPoP revo
         assert.equal(claims.nonce, undefined);
         const now = Math.floor(Date.now() / 1000);
         const idToken = makeUnsignedJwt({ iss: mock.origin, aud: req.form.client_id, exp: now + 600, nonce: savedNonce, sub: "g-ultra-1", email: "ultra@example.com" });
+        if (omitRefreshOnce) {
+          omitRefreshOnce = false;
+          return sendJson(res, { access_token: "ultra-at-0", expires_in: 3600, scope: "openid email profile https://www.googleapis.com/auth/generative-language.peruserquota", id_token: idToken });
+        }
         return sendJson(res, { access_token: "ultra-at-1", refresh_token: "ultra-rt-1", expires_in: 3600, scope: "openid email profile https://www.googleapis.com/auth/generative-language.peruserquota", id_token: idToken }, 200, { "dpop-nonce": "ignored-exchange-nonce" });
       }
       refreshStep += 1;
@@ -416,7 +451,11 @@ test("Google AI Ultra enforces DPoP proof, nonce/clock-skew retry, non-DPoP revo
         assert.equal(claims.nonce, "refresh-nonce-1");
         return sendJson(res, { error: "invalid_dpop_proof" }, 400, { date: new Date(Date.now() + 300_000).toUTCString() });
       }
-      return sendJson(res, { access_token: "ultra-at-2", refresh_token: "ultra-rt-2", expires_in: 3600 }, 200, { "dpop-nonce": "refresh-nonce-2" });
+      if (refreshStep === 3) {
+        return sendJson(res, { access_token: "ultra-at-2", refresh_token: "ultra-rt-2", expires_in: 3600 }, 200, { "dpop-nonce": "refresh-nonce-2" });
+      }
+      assert.equal(claims.nonce, "refresh-nonce-2");
+      return sendJson(res, { access_token: "ultra-at-3", refresh_token: "ultra-rt-3", expires_in: 3600 }, 200, { "dpop-nonce": "refresh-nonce-3" });
     }
     if (req.path === "/revoke") {
       revokeHadDpop = req.headers.dpop !== undefined;
@@ -442,15 +481,33 @@ test("Google AI Ultra enforces DPoP proof, nonce/clock-skew retry, non-DPoP revo
   });
 
   const { admin, secret, ting } = await setup([googleAiUltra({ authOrigin: mock.origin, tokenOrigin: mock.origin, apiOrigin: mock.origin })], [mock.origin]);
+  // First sign-in omits refresh_token -> revokes token and triggers automatic prompt=consent on retry.
+  const first = (await admin.send("POST", "/api/accounts/authorizations", { vendor: "google-ai-ultra", flow: "paste", label: "Ultra0", confirmed: true })).json.authorization;
+  const firstUrl = new URL(first.url);
+  assert.equal(firstUrl.searchParams.get("prompt"), null);
+  savedNonce = firstUrl.searchParams.get("nonce")!;
+  const firstDone = (await admin.send("POST", `/api/accounts/authorizations/${first.id}/complete`, { pasted: `http://127.0.0.1:8787/oauth2callback?code=ultra-code-0&state=${firstUrl.searchParams.get("state")}` })).json.authorization;
+  assert.equal(firstDone.state, "failed");
+  assert.equal(firstDone.revocation, "confirmed");
+  assert.equal(revokeHadDpop, false);
+
   const s = (await admin.send("POST", "/api/accounts/authorizations", { vendor: "google-ai-ultra", flow: "paste", label: "Ultra", confirmed: true })).json.authorization;
   const authUrl = new URL(s.url);
+  assert.equal(authUrl.searchParams.get("prompt"), "consent");
   savedNonce = authUrl.searchParams.get("nonce")!;
   const done = (await admin.send("POST", `/api/accounts/authorizations/${s.id}/complete`, { pasted: `http://127.0.0.1:8787/oauth2callback?code=ultra-code&state=${authUrl.searchParams.get("state")}` })).json.authorization;
   assert.equal(done.state, "completed");
+  // Immediate post-exchange DPoP refresh already exercised nonce and clock-skew retries.
+  assert.equal(refreshStep, 3);
+
+  // Success clears reconsent so the next new sign-in omits prompt=consent.
+  const fresh = (await admin.send("POST", "/api/accounts/authorizations", { vendor: "google-ai-ultra", flow: "paste", label: "UltraFresh", confirmed: true })).json.authorization;
+  assert.equal(new URL(fresh.url).searchParams.get("prompt"), null);
+  await admin.send("DELETE", `/api/accounts/authorizations/${fresh.id}`);
 
   const accountId = done.accountId as string;
   assert.equal((await admin.send("POST", `/api/accounts/${accountId}/check`, {})).json.account.status, "active");
-  assert.equal(refreshStep, 3);
+  assert.equal(refreshStep, 4);
 
   const provider = (await admin.send("POST", `/api/accounts/${accountId}/provider`, { name: "UltraP" })).json.provider;
   await admin.send("PUT", `/api/providers/${provider.id}/models`, { models: [{ upstreamModel: "gemini-4-hydrogen", alias: "ultra-m" }] });
@@ -469,26 +526,32 @@ test("Google AI Ultra enforces DPoP proof, nonce/clock-skew retry, non-DPoP revo
   assert.equal(revokeHadDpop, false);
 });
 
-test("Google Antigravity (Unified broad refresh + onboarding), Gemini CLI (no PKCE), and xAI OIDC discovery + proxy", async () => {
+test("Google Antigravity (Unified broad refresh + onboarding + eligibility) and xAI OIDC discovery + proxy", async () => {
   const mock = await startMock();
   const proxy = await startSocksProxy();
   cleanups.push(() => mock.close(), () => proxy.close());
   let onboardPolls = 0;
-  let geminiSawVerifier = false;
+  let loadSawTrack = false;
+  let rejectAntigravity = false;
+  let loadCount = 0;
   mock.setHandler((req, res) => {
     if (req.path === "/token") {
       if (req.form.grant_type === "authorization_code") {
-        if (req.form.client_id!.startsWith("884354919052")) {
-          return sendJson(res, { access_token: "ag-flex-at", refresh_token: "ag-rt", expires_in: 3600, scope: "https://www.googleapis.com/auth/flexible-api" });
-        }
-        geminiSawVerifier = "code_verifier" in req.form;
-        return sendJson(res, { access_token: "gem-at", refresh_token: "gem-rt", expires_in: 3600, scope: "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email" });
+        return sendJson(res, { access_token: "ag-flex-at", refresh_token: "ag-rt", expires_in: 3600, scope: "https://www.googleapis.com/auth/flexible-api" });
       }
       return sendJson(res, { access_token: "ag-broad-at", refresh_token: "ag-rt-2", expires_in: 3600, scope: "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email" });
     }
     if (req.path === "/oauth2/v2/userinfo") return sendJson(res, { id: "ag-u1", email: "ag@example.com", verified_email: true });
-    if (req.path === "/oauth2/v1/userinfo") return sendJson(res, { id: "gem-u1", email: "gem@example.com" });
-    if (req.path === "/v1internal:loadCodeAssist") return sendJson(res, { allowedTiers: [{ id: "free-tier", isDefault: true }] });
+    if (req.path === "/v1internal:loadCodeAssist") {
+      loadSawTrack = req.headers["x-aicode-account-track"] === "consumer";
+      loadCount += 1;
+      if (rejectAntigravity) {
+        return sendJson(res, { projectValidationError: { reason: "PROJECT_INVALID" } });
+      }
+      if (loadCount === 1) return sendJson(res, { allowedTiers: [{ id: "free-tier", isDefault: true }] });
+      if (loadCount === 2) return sendJson(res, { cloudaicompanionProject: "proj-ag-2" });
+      return sendJson(res, { cloudaicompanionProject: "proj-ag-2", paidTier: { id: "pro-tier" } });
+    }
     if (req.path === "/v1internal:onboardUser") return sendJson(res, { name: "operations/op1", done: false });
     if (req.path === "/v1internal/operations/op1") {
       onboardPolls += 1;
@@ -503,7 +566,6 @@ test("Google Antigravity (Unified broad refresh + onboarding), Gemini CLI (no PK
       return sendJson(res, { response: { candidates: [{ content: { parts: [{ text: "CloudCode ok." }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 2 } } });
     }
     if (req.path === "/v1internal:retrieveUserQuotaSummary") return sendJson(res, { groups: [{ displayName: "Gemini", buckets: [{ window: "session", remainingFraction: 0.5 }] }] });
-    if (req.path === "/v1internal:retrieveUserQuota") return sendJson(res, { buckets: [{ modelId: "gemini-2.5-pro", remainingFraction: 0.9 }] });
     if (req.path === "/.well-known/openid-configuration") {
       // Return one untrusted endpoint alongside a valid one to verify suffix validation.
       return sendJson(res, {
@@ -512,11 +574,10 @@ test("Google Antigravity (Unified broad refresh + onboarding), Gemini CLI (no PK
         token_endpoint: `${mock.origin}/oauth2/token`,
       });
     }
-    if (req.path === "/oauth2/device/code") return sendJson(res, { device_code: "xai-dev-1", user_code: "XAI-42", verification_uri: `${mock.origin}/verify`, expires_in: 600, interval: 1 });
+    if (req.path === "/oauth2/device/code") return sendJson(res, { device_code: "xai-dev-1", user_code: "XAI-42", verification_uri_complete: `${mock.origin}/verify?user_code=XAI-42`, expires_in: 600, interval: 1 });
     if (req.path === "/oauth2/token") {
       return sendJson(res, { access_token: "xai-at", refresh_token: "xai-rt", expires_in: 3600, scope: "openid profile email offline_access grok-cli:access api:access", id_token: makeUnsignedJwt({ sub: "xai-u1", email: "xai@example.com", exp: Math.floor(Date.now() / 1000) + 3600 }) });
     }
-    if (req.path === "/v1/user") return sendJson(res, { userId: "xai-u1", email: "xai@example.com" });
     if (req.path === "/v1/responses") {
       assert.equal(req.headers["x-xai-token-auth"], "xai-grok-cli");
       return sendSse(res, responsesDoneEvents("Grok ok."));
@@ -528,17 +589,17 @@ test("Google Antigravity (Unified broad refresh + onboarding), Gemini CLI (no PK
   const { admin, secret, ting } = await setup(
     [
       googleAntigravity({ authOrigin: mock.origin, tokenOrigin: mock.origin, userinfoUrl: `${mock.origin}/oauth2/v2/userinfo`, cloudcodeOrigin: mock.origin, inferenceOrigin: mock.origin, pollDelayMs: 5 }),
-      googleGeminiCli({ authOrigin: mock.origin, tokenOrigin: mock.origin, userinfoUrl: `${mock.origin}/oauth2/v1/userinfo`, cloudcodeOrigin: mock.origin }),
       xaiGrok({ issuer: mock.origin, apiOrigin: mock.origin }),
     ],
     [mock.origin],
   );
   assert.equal((await admin.send("PUT", "/api/egress", { enabled: true, proxyUrl: proxy.url, testUrl: mock.origin })).status, 200);
 
-  // Antigravity
+  // Antigravity onboarding + consumer track header
   const agStart = (await admin.send("POST", "/api/accounts/authorizations", { vendor: "google-antigravity", flow: "paste", label: "AG", confirmed: true })).json.authorization;
   const agDone = (await admin.send("POST", `/api/accounts/authorizations/${agStart.id}/complete`, { pasted: `http://localhost:51121/oauth-callback?code=ag-c&state=${new URL(agStart.url).searchParams.get("state")}` })).json.authorization;
   assert.equal(agDone.state, "completed");
+  assert.equal(loadSawTrack, true);
   assert.equal(onboardPolls, 1);
   const agProv = (await admin.send("POST", `/api/accounts/${agDone.accountId}/provider`, { name: "AGP" })).json.provider;
   assert.deepEqual((await admin.send("POST", `/api/providers/${agProv.id}/discover`, {})).json.models, ["gemini-3-flash-preview"]);
@@ -546,21 +607,23 @@ test("Google Antigravity (Unified broad refresh + onboarding), Gemini CLI (no PK
   assert.match(await (await fetch(`${ting.origin}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${secret}` }, body: JSON.stringify({ model: "ag-m", messages: [{ role: "user", content: "hi" }] }) })).text(), /CloudCode ok\./);
   assert.equal((await admin.send("POST", `/api/quota/${agDone.accountId}/refresh`, {})).json.report.items[0].remaining, "50");
 
-  // Gemini CLI (no PKCE)
-  const gemStart = (await admin.send("POST", "/api/accounts/authorizations", { vendor: "google-gemini-cli", flow: "paste", label: "Gem", confirmed: true })).json.authorization;
-  assert.equal(new URL(gemStart.url).searchParams.get("code_challenge"), null);
-  const gemDone = (await admin.send("POST", `/api/accounts/authorizations/${gemStart.id}/complete`, { pasted: `http://localhost:8085/oauth2callback?code=gem-c&state=${new URL(gemStart.url).searchParams.get("state")}` })).json.authorization;
-  assert.equal(gemDone.state, "completed");
-  assert.equal(geminiSawVerifier, false);
-  assert.equal((await admin.send("POST", `/api/quota/${gemDone.accountId}/refresh`, {})).json.report.items[0].remaining, "90");
+  // Antigravity 2-pass paidTier lookup succeeds; projectValidationError refuses login.
+  const agTwoPass = (await admin.send("POST", "/api/accounts/authorizations", { vendor: "google-antigravity", flow: "paste", label: "AG2", confirmed: true })).json.authorization;
+  assert.equal((await admin.send("POST", `/api/accounts/authorizations/${agTwoPass.id}/complete`, { pasted: `http://localhost:51121/oauth-callback?code=ag-c2&state=${new URL(agTwoPass.url).searchParams.get("state")}` })).json.authorization.state, "completed");
+  assert.equal(loadCount, 3);
+  rejectAntigravity = true;
+  const agRefused = (await admin.send("POST", "/api/accounts/authorizations", { vendor: "google-antigravity", flow: "paste", label: "AG3", confirmed: true })).json.authorization;
+  assert.equal((await admin.send("POST", `/api/accounts/authorizations/${agRefused.id}/complete`, { pasted: `http://localhost:51121/oauth-callback?code=ag-c3&state=${new URL(agRefused.url).searchParams.get("state")}` })).json.authorization.state, "failed");
 
-  // xAI discovery rejects evil.example.invalid and falls back to issuer endpoint; device flow + quota + inference
+  // xAI discovery rejects evil.example.invalid and falls back to issuer endpoint; device flow uses verification_uri_complete and skips /v1/user
   const xaiPaste = (await admin.send("POST", "/api/accounts/authorizations", { vendor: "xai", flow: "paste", label: "XaiP", confirmed: true })).json.authorization;
   assert.equal(new URL(xaiPaste.url).origin, mock.origin);
   await admin.send("DELETE", `/api/accounts/authorizations/${xaiPaste.id}`);
   const xaiDev = (await admin.send("POST", "/api/accounts/authorizations", { vendor: "xai", flow: "device", label: "Xai", confirmed: true })).json.authorization;
+  assert.equal(xaiDev.url, `${mock.origin}/verify?user_code=XAI-42`);
   const xaiDone = await waitDone(admin, xaiDev.id);
   assert.equal(xaiDone.state, "completed");
+  assert.equal(mock.to("/v1/user").length, 0);
   const xaiProv = (await admin.send("POST", `/api/accounts/${xaiDone.accountId}/provider`, { name: "XaiProv" })).json.provider;
   await admin.send("PUT", `/api/providers/${xaiProv.id}/models`, { models: [{ upstreamModel: "grok-4.5", alias: "grok-m" }] });
   assert.match(await (await fetch(`${ting.origin}/v1/responses`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${secret}` }, body: JSON.stringify({ model: "grok-m", input: "hi" }) })).text(), /Grok ok\./);

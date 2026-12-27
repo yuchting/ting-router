@@ -10,7 +10,6 @@ export type VendorRoute =
   | "claude-oauth"
   | "google-ai-ultra"
   | "google-antigravity"
-  | "google-gemini-cli"
   | "xai-grok";
 
 export interface FixedRedirect {

@@ -2,11 +2,17 @@ import http, { type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { STANDALONE_PAGE_CSS } from "../../shared/design-tokens.ts";
 import { AppError } from "../errors.ts";
+import { safeUrl, summarizeError, type OAuthLogger } from "./oauth-log.ts";
 import type { FixedRedirect } from "./vendor.ts";
 
 export interface LoopbackListener {
   redirectUri: string;
   close(): Promise<void>;
+}
+
+export interface LoopbackListenerLogger {
+  vendor: string;
+  log: OAuthLogger;
 }
 
 function sendResult(res: ServerResponse, status: number, ok: boolean, message: string): void {
@@ -50,21 +56,27 @@ function listenOn(server: http.Server, port: number): Promise<number> {
 export async function startLoopbackListener(
   redirect: FixedRedirect,
   onCallback: (params: URLSearchParams) => Promise<{ ok: boolean; status?: number; message: string }>,
+  logger?: LoopbackListenerLogger,
 ): Promise<LoopbackListener> {
   const server = http.createServer((req, res) => {
     const rawUrl = req.url ?? "/";
     const url = URL.canParse(rawUrl, "http://127.0.0.1") ? new URL(rawUrl, "http://127.0.0.1") : null;
     if (!url || url.pathname !== redirect.path) {
+      logger?.log.warn("loopback.ignored", { vendor: logger.vendor, method: req.method ?? "UNKNOWN", path: url?.pathname, status: 404 });
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Referrer-Policy": "no-referrer" }).end("Not found.");
       return;
     }
     if (req.method !== "GET") {
+      logger?.log.warn("loopback.ignored", { vendor: logger.vendor, method: req.method ?? "UNKNOWN", path: url.pathname, status: 405 });
       res.writeHead(405, { Allow: "GET", "Content-Type": "text/plain; charset=utf-8", "Referrer-Policy": "no-referrer" }).end("Method not allowed.");
       return;
     }
     void onCallback(url.searchParams).then(
       (result) => sendResult(res, result.status ?? (result.ok ? 200 : 400), result.ok, result.message),
-      () => sendResult(res, 500, false, "The sign-in could not be processed. Return to ting-router and try again."),
+      (error: unknown) => {
+        logger?.log.error("loopback.callback_error", { vendor: logger.vendor, ...summarizeError(error) });
+        sendResult(res, 500, false, "The sign-in could not be processed. Return to ting-router and try again.");
+      },
     );
   });
 
@@ -73,6 +85,7 @@ export async function startLoopbackListener(
     actualPort = await listenOn(server, redirect.port);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
+    logger?.log.warn("loopback.bind_failed", { vendor: logger.vendor, port: redirect.port, errCode: code, fallbackEphemeral: Boolean(redirect.fallbackEphemeral) });
     if (code === "EADDRINUSE" && redirect.fallbackEphemeral) {
       actualPort = await listenOn(server, 0);
     } else if (code === "EADDRINUSE") {
@@ -84,9 +97,11 @@ export async function startLoopbackListener(
     }
   }
 
+  const redirectUri = `http://${redirect.host}:${actualPort}${redirect.path}`;
+  logger?.log.info("loopback.listening", { vendor: logger.vendor, redirect: safeUrl(redirectUri) });
   let closed = false;
   return {
-    redirectUri: `http://${redirect.host}:${actualPort}${redirect.path}`,
+    redirectUri,
     close: async () => {
       if (closed) return;
       closed = true;

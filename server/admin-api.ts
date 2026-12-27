@@ -1,6 +1,7 @@
 import { routeAccounts } from "./account-api.ts";
 import type { Accounts } from "./accounts/accounts.ts";
 import type { Authorizations } from "./accounts/authorizations.ts";
+import type { OAuthLogger } from "./accounts/oauth-log.ts";
 import type { Quotas } from "./accounts/quota.ts";
 import type { VendorAdapter } from "./accounts/vendor.ts";
 import type { AdminAuth, Admission } from "./admin-auth.ts";
@@ -46,6 +47,7 @@ export interface Services {
   accounts: Accounts;
   authorizations: Authorizations;
   quotas: Quotas;
+  oauthLog?: OAuthLogger | undefined;
 }
 
 const LIMITS = { perClient: 10, overall: 60, refillMs: 30_000, maxClients: 1_000 };

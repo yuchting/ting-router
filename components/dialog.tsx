@@ -1,5 +1,6 @@
 "use client";
 
+import { X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, type ReactNode } from "react";
 
 interface DialogProps {
@@ -35,7 +36,7 @@ export function Dialog({ title, onCancel, isLocked = false, children }: DialogPr
       ref={dialog}
       aria-labelledby={titleId}
       aria-busy={isLocked}
-      className="m-auto w-dialog rounded-xl border border-line bg-surface p-200 text-ink shadow-overlay backdrop:bg-nav/50 md:p-300"
+      className="m-auto w-dialog rounded-xl border border-line bg-surface p-200 text-ink shadow-overlay backdrop:bg-backdrop md:p-300"
       onCancel={(event) => {
         event.preventDefault();
         if (!isLocked) onCancel();
@@ -45,8 +46,21 @@ export function Dialog({ title, onCancel, isLocked = false, children }: DialogPr
         if (isLocked && currentTarget.isConnected) currentTarget.showModal();
       }}
     >
-      <h2 id={titleId} className="mb-200 text-heading-sm font-semibold text-ink">{title}</h2>
-      {children}
+      <div className="relative">
+        <div className="mb-200 flex min-h-control-sm items-center border-b border-line pb-150 pr-500">
+          <h2 id={titleId} className="min-w-0 break-words text-heading-sm font-semibold text-ink">{title}</h2>
+        </div>
+        {children}
+        <button
+          type="button"
+          aria-label="Close dialog"
+          disabled={isLocked}
+          onClick={onCancel}
+          className="absolute top-0 right-0 inline-flex size-400 items-center justify-center rounded-md text-ink-subtle transition-colors hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+        >
+          <X aria-hidden="true" className="size-200" />
+        </button>
+      </div>
     </dialog>
   );
 }

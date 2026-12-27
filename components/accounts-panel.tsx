@@ -6,7 +6,7 @@ import { unservedReason, type Provider, type SecretKeyState } from "../shared/pr
 import { AuthorizationDialog } from "./authorization-dialog.tsx";
 import { usePanelLoading } from "./page-sections.tsx";
 import { REVOCATIONS } from "./revocations.ts";
-import { Button, Card, DataTable, ErrorText, Field, Notice, SectionHeader, SectionTitle, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
+import { Badge, Button, Card, DataTable, ErrorText, Field, Notice, SectionHeader, SectionTitle, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { LINK, time } from "./usage-format.ts";
 import { formValue, request, useAction } from "./use-request.ts";
 import { VendorIcon } from "./vendor-icon.tsx";
@@ -66,7 +66,7 @@ export function OAuthProviders() {
         <ul aria-labelledby="oauth-providers" className="mb-300 grid grid-cols-1 gap-150 xs:grid-cols-2 md:grid-cols-4 md:gap-200">
           {usable.map(({ id, name }) => (
             <li key={id}>
-              <a href={`./providers?vendor=${id}`} className="flex h-full min-h-touch items-center gap-150 rounded-lg border border-line bg-surface p-200 font-medium text-ink shadow-raised transition-colors hover:bg-surface-subtle">
+              <a href={`./providers?vendor=${id}`} className="flex h-full min-h-touch items-center gap-150 rounded-lg border border-line bg-surface p-200 font-medium text-ink shadow-raised transition-colors hover:border-line-input hover:bg-surface-sunken">
                 <VendorIcon vendor={id} />
                 <span className="min-w-0 break-words">{name}</span>
               </a>
@@ -241,13 +241,15 @@ function AccountItem({ account, name: label, vendor, busy, act, onSignIn }: Acti
   const facts: [string, string][] = [
     ["Vendor", account.vendorName],
     ["Account", account.identity ?? "not reported"],
-    ["Status", STATUS[status]],
     ["Last checked", account.checkedAt === null ? "never" : time(account.checkedAt)],
     ["Access until", !isActive || account.expiresAt === null ? "no access" : `${time(account.expiresAt)}${account.renewable ? ", renewed automatically when used" : ", then a new sign-in is needed"}`],
   ];
   return (
     <li data-testid="account" aria-label={label} className="border-b border-line-subtle pb-300 last:border-b-0 last:pb-0">
-      <h3 className="mb-100 text-heading-xs font-semibold text-ink">{label}</h3>
+      <div className="mb-100 flex flex-wrap items-center gap-100">
+        <h3 className="text-heading-xs font-semibold text-ink">{label}</h3>
+        <Badge tone={isActive ? "success" : status === "unsupported" ? "neutral" : "warning"}>{STATUS[status]}</Badge>
+      </div>
       <dl className="mb-150 grid grid-cols-1 gap-x-200 gap-y-050 sm:grid-cols-facts">
         {facts.map(([name, value]) => (
           <div key={name} className="contents">

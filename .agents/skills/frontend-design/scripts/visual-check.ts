@@ -31,17 +31,28 @@ const ALL_VIEWPORTS: readonly ViewportSpec[] = [
   { name: "mobile", width: 375, height: 812 },
 ];
 
+type ThemeMode = "light" | "dark";
+
+const ALL_THEMES: readonly ThemeMode[] = ["light", "dark"];
+
 interface CheckResult {
+  theme: ThemeMode;
   page: string;
   viewport: string;
   screenshot: string;
   issues: string[];
 }
 
-function parseArgs(argv: readonly string[]): { outDir: string; pageFilter: Set<string> | null; viewports: ViewportSpec[] } {
+function parseArgs(argv: readonly string[]): {
+  outDir: string;
+  pageFilter: Set<string> | null;
+  viewportFilter: ViewportSpec[] | null;
+  themes: ThemeMode[];
+} {
   let outDir = join(tmpdir(), `ting-visual-check-${Date.now()}`);
   let pageFilter: Set<string> | null = null;
   let viewportNames: Set<string> | null = null;
+  let themeNames: Set<string> | null = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -55,14 +66,21 @@ function parseArgs(argv: readonly string[]): { outDir: string; pageFilter: Set<s
     } else if (arg === "--viewports" && next) {
       viewportNames = new Set(next.split(",").map((v) => v.trim()).filter(Boolean));
       i += 1;
+    } else if (arg === "--themes" && next) {
+      themeNames = new Set(next.split(",").map((t) => t.trim()).filter(Boolean));
+      i += 1;
     } else {
       throw new Error(`Unknown or incomplete argument: ${arg}`);
     }
   }
 
-  const viewports = viewportNames ? ALL_VIEWPORTS.filter((vp) => viewportNames.has(vp.name)) : [...ALL_VIEWPORTS];
-  if (viewports.length === 0) throw new Error("No valid viewports selected. Use desktop, tablet, mobile.");
-  return { outDir, pageFilter, viewports };
+  const viewportFilter = viewportNames ? ALL_VIEWPORTS.filter((vp) => viewportNames.has(vp.name)) : null;
+  if (viewportNames && (!viewportFilter || viewportFilter.length === 0)) {
+    throw new Error("No valid viewports selected. Use desktop, tablet, mobile.");
+  }
+  const themes = themeNames ? ALL_THEMES.filter((t) => themeNames.has(t)) : [...ALL_THEMES];
+  if (themes.length === 0) throw new Error("No valid themes selected. Use light, dark.");
+  return { outDir, pageFilter, viewportFilter, themes };
 }
 
 function slug(path: string): string {
@@ -76,13 +94,23 @@ async function waitForPageReady(page: Page): Promise<void> {
   await page.waitForTimeout(350);
 }
 
-async function auditDom(page: Page, vp: ViewportSpec, path: string, isShellPage: boolean): Promise<string[]> {
+async function auditDom(page: Page, vp: ViewportSpec, theme: ThemeMode, path: string, isShellPage: boolean): Promise<string[]> {
   return page.evaluate(
-    ({ width, pagePath, shell }) => {
+    ({ width, activeTheme, pagePath, shell }) => {
       const issues: string[] = [];
       const doc = document.documentElement;
       if (doc.scrollWidth > window.innerWidth + 1) {
         issues.push(`horizontal overflow: scrollWidth=${doc.scrollWidth} > innerWidth=${window.innerWidth}`);
+      }
+
+      const bodyBg = getComputedStyle(document.body).backgroundColor;
+      const expectedBg = activeTheme === "dark" ? "rgb(9, 11, 14)" : "rgb(255, 255, 255)";
+      if (bodyBg !== expectedBg) {
+        issues.push(`unexpected ${activeTheme} body background on ${pagePath}: ${bodyBg} !== ${expectedBg}`);
+      }
+
+      if (shell && (localStorage.length > 0 || sessionStorage.length > 0)) {
+        issues.push(`passive page load wrote web storage: local=${localStorage.length}, session=${sessionStorage.length}`);
       }
 
       const h1s = [...document.querySelectorAll("h1")].filter((el) => el.getBoundingClientRect().height > 0);
@@ -137,8 +165,8 @@ async function auditDom(page: Page, vp: ViewportSpec, path: string, isShellPage:
             if (!header || getComputedStyle(header).display === "none") issues.push("mobile topbar should be visible below 1024px");
           }
 
-          // Shared left-edge axis across h1 and Card sections inside main.
-          const container = main.querySelector("h1")?.parentElement ?? main;
+          // Shared left-edge axis across h1 (inside PageHeader/PageTitle) and top-level Card sections inside main.
+          const container = main.firstElementChild ?? main;
           const alignedBlocks = [container.querySelector("h1"), ...container.querySelectorAll(":scope > section")].filter(
             (el): el is Element => el !== null && el.getBoundingClientRect().width > 0,
           );
@@ -173,7 +201,7 @@ async function auditDom(page: Page, vp: ViewportSpec, path: string, isShellPage:
 
       return issues;
     },
-    { width: vp.width, pagePath: path, shell: isShellPage },
+    { width: vp.width, activeTheme: theme, pagePath: path, shell: isShellPage },
   );
 }
 
@@ -185,6 +213,10 @@ const STATES: readonly { name: string; page: string; path: string; open?: string
   { name: "dialog-anthropic", page: "/providers", path: "/providers", open: "Add Anthropic Compatible" },
   { name: "dialog-openai", page: "/providers", path: "/providers", open: "Add OpenAI Compatible" },
   { name: "dialog-sign-in", page: "/providers", path: "/providers?vendor=codex", open: "Sign in with Codex CLI" },
+  { name: "dialog-create-key", page: "/endpoint", path: "/endpoint", open: "Create key" },
+  { name: "dialog-create-combo", page: "/combos", path: "/combos", open: "Create Combo" },
+  { name: "dialog-create-profile", page: "/modifiers", path: "/modifiers", open: "Create profile" },
+  { name: "dialog-add-price", page: "/pricing", path: "/pricing", open: "Add price" },
   { name: "combo-detail", page: "/combos", path: "/combos?id=" },
 ];
 
@@ -264,7 +296,7 @@ async function main(): Promise<void> {
     throw new Error("Missing .next/BUILD_ID. Run `npm run build` before visual-check.ts.");
   }
 
-  const { outDir, pageFilter, viewports } = parseArgs(process.argv.slice(2));
+  const { outDir, pageFilter, viewportFilter, themes } = parseArgs(process.argv.slice(2));
   mkdirSync(outDir, { recursive: true });
 
   const renderer = await createNextRenderer();
@@ -279,90 +311,95 @@ async function main(): Promise<void> {
 
     const shouldVisit = (path: string) => pageFilter === null || pageFilter.has(path);
 
-    for (const vp of viewports) {
-      const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
-      const page = await context.newPage();
-      const problems: string[] = [];
-      let allowedOrigin = "";
+    for (const theme of themes) {
+      const viewports = viewportFilter ?? (theme === "dark" ? ALL_VIEWPORTS.filter((vp) => vp.name !== "tablet") : ALL_VIEWPORTS);
+      for (const vp of viewports) {
+        const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, colorScheme: theme });
+        const page = await context.newPage();
+        const problems: string[] = [];
+        let allowedOrigin = "";
 
-      page.on("pageerror", (error) => problems.push(`pageerror: ${error.message}`));
-      page.on("console", (message) => {
-        if (message.type() === "error" || message.type() === "warning") problems.push(`console.${message.type()}: ${message.text()}`);
-      });
-      page.on("response", (response) => {
-        if (response.status() >= 400) problems.push(`http ${response.status()} ${response.url()}`);
-      });
-      page.on("request", (request) => {
-        const url = request.url();
-        if (allowedOrigin && !url.startsWith(`${allowedOrigin}/`) && !url.startsWith("data:")) {
-          problems.push(`external request: ${url}`);
-        }
-        if (request.headers().rsc !== undefined) {
-          problems.push(`unexpected RSC request: ${url}`);
-        }
-      });
+        page.on("pageerror", (error) => problems.push(`pageerror: ${error.message}`));
+        page.on("console", (message) => {
+          if (message.type() === "error" || message.type() === "warning") problems.push(`console.${message.type()}: ${message.text()}`);
+        });
+        page.on("response", (response) => {
+          if (response.status() >= 400) problems.push(`http ${response.status()} ${response.url()}`);
+        });
+        page.on("request", (request) => {
+          const url = request.url();
+          if (allowedOrigin && !url.startsWith(`${allowedOrigin}/`) && !url.startsWith("data:")) {
+            problems.push(`external request: ${url}`);
+          }
+          if (request.headers().rsc !== undefined) {
+            problems.push(`unexpected RSC request: ${url}`);
+          }
+        });
 
-      const capture = async (path: string, url: string, shell: boolean, nameOverride?: string) => {
-        problems.length = 0;
-        await page.goto(url, { waitUntil: "networkidle" });
-        await waitForPageReady(page);
-        const domIssues = await auditDom(page, vp, path, shell);
-        const filename = `${vp.name}-${nameOverride ?? slug(path)}.png`;
-        const screenshot = join(outDir, filename);
-        await page.screenshot({ path: screenshot, fullPage: true });
-        results.push({ page: path, viewport: vp.name, screenshot, issues: [...problems, ...domIssues] });
-      };
-
-      // Unauthenticated standalone pages.
-      allowedOrigin = unbootstrapped.origin;
-      if (shouldVisit("/setup")) await capture("/setup", `${unbootstrapped.origin}/setup`, false);
-      if (shouldVisit("/login")) await capture("/login", `${unbootstrapped.origin}/login`, false);
-
-      // Authenticated console pages.
-      allowedOrigin = seeded.origin;
-      const targetPages = PAGES.filter((entry) => shouldVisit(entry.path));
-      if (targetPages.length > 0) {
-        await page.goto(`${seeded.origin}/login`, { waitUntil: "networkidle" });
-        await page.getByLabel("Password").fill(PASSWORD);
-        await page.getByRole("button", { name: "Sign in" }).click();
-        await page.waitForURL(`${seeded.origin}/management`);
-
-        for (const entry of targetPages) {
-          await capture(entry.path, `${seeded.origin}${entry.path}`, true);
-        }
-
-        for (const { name, path, open } of STATES.filter(({ page: owner }) => shouldVisit(owner))) {
-          const id = path.endsWith("?id=") ? String(seeded.db.prepare(`SELECT id FROM ${name === "combo-detail" ? "combos" : "providers"} ORDER BY created_at DESC, id LIMIT 1`).get()!.id) : "";
-          await capture(path, `${seeded.origin}${path}${id}`, true, name);
-          if (!open) continue;
-          await page.getByRole("button", { name: open }).click();
-          await page.getByRole("dialog").waitFor();
-          const issues = await page.evaluate(() => {
-            const box = document.querySelector("dialog")!.getBoundingClientRect();
-            const isInside = box.left >= 0 && box.right <= window.innerWidth && box.top >= 0 && box.bottom <= window.innerHeight;
-            return [...(isInside ? [] : [`dialog exceeds the viewport: ${JSON.stringify(box)}`]), ...(document.documentElement.scrollWidth > window.innerWidth + 1 ? ["horizontal overflow with a dialog open"] : [])];
-          });
-          const last = results.at(-1)!;
-          await page.screenshot({ path: last.screenshot });
-          last.issues.push(...problems.filter((problem) => !last.issues.includes(problem)), ...issues);
-        }
-
-        // Capture open navigation drawer on mobile.
-        if (vp.name === "mobile" && shouldVisit("/management")) {
+        const capture = async (path: string, url: string, shell: boolean, nameOverride?: string) => {
           problems.length = 0;
-          await page.goto(`${seeded.origin}/management`, { waitUntil: "networkidle" });
+          await page.goto(url, { waitUntil: "networkidle" });
           await waitForPageReady(page);
-          await page.getByRole("button", { name: "Open navigation menu" }).click();
-          await page.waitForSelector("#shell-sidebar a[aria-current=page]");
-          const drawerFile = join(outDir, "mobile-drawer.png");
-          await page.screenshot({ path: drawerFile, fullPage: false });
-          const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
-          const issues = [...problems, ...(overflow ? ["horizontal overflow with drawer open"] : [])];
-          results.push({ page: "/management#drawer", viewport: vp.name, screenshot: drawerFile, issues });
-        }
-      }
+          const domIssues = await auditDom(page, vp, theme, path, shell);
+          const filename = `${theme}-${vp.name}-${nameOverride ?? slug(path)}.png`;
+          const screenshot = join(outDir, filename);
+          await page.screenshot({ path: screenshot, fullPage: true });
+          results.push({ theme, page: path, viewport: vp.name, screenshot, issues: [...problems, ...domIssues] });
+        };
 
-      await context.close();
+        // Unauthenticated standalone pages.
+        allowedOrigin = unbootstrapped.origin;
+        if (shouldVisit("/setup")) await capture("/setup", `${unbootstrapped.origin}/setup`, false);
+        if (shouldVisit("/login")) await capture("/login", `${unbootstrapped.origin}/login`, false);
+
+        // Authenticated console pages.
+        allowedOrigin = seeded.origin;
+        const targetPages = PAGES.filter((entry) => shouldVisit(entry.path));
+        if (targetPages.length > 0) {
+          await page.goto(`${seeded.origin}/login`, { waitUntil: "networkidle" });
+          await page.getByLabel("Password").fill(PASSWORD);
+          await page.getByRole("button", { name: "Sign in" }).click();
+          await page.waitForURL(`${seeded.origin}/management`);
+
+          for (const entry of targetPages) {
+            await capture(entry.path, `${seeded.origin}${entry.path}`, true);
+          }
+
+          if (theme === "light" || vp.name === "desktop") {
+            for (const { name, path, open } of STATES.filter(({ page: owner }) => shouldVisit(owner))) {
+              const id = path.endsWith("?id=") ? String(seeded.db.prepare(`SELECT id FROM ${name === "combo-detail" ? "combos" : "providers"} ORDER BY created_at DESC, id LIMIT 1`).get()!.id) : "";
+              await capture(path, `${seeded.origin}${path}${id}`, true, name);
+              if (!open) continue;
+              await page.getByRole("button", { name: open }).click();
+              await page.getByRole("dialog").waitFor();
+              const issues = await page.evaluate(() => {
+                const box = document.querySelector("dialog")!.getBoundingClientRect();
+                const isInside = box.left >= 0 && box.right <= window.innerWidth && box.top >= 0 && box.bottom <= window.innerHeight;
+                return [...(isInside ? [] : [`dialog exceeds the viewport: ${JSON.stringify(box)}`]), ...(document.documentElement.scrollWidth > window.innerWidth + 1 ? ["horizontal overflow with a dialog open"] : [])];
+              });
+              const last = results.at(-1)!;
+              await page.screenshot({ path: last.screenshot });
+              last.issues.push(...problems.filter((problem) => !last.issues.includes(problem)), ...issues);
+            }
+          }
+
+          // Capture open navigation drawer on mobile.
+          if (vp.name === "mobile" && shouldVisit("/management")) {
+            problems.length = 0;
+            await page.goto(`${seeded.origin}/management`, { waitUntil: "networkidle" });
+            await waitForPageReady(page);
+            await page.getByRole("button", { name: "Open navigation menu" }).click();
+            await page.waitForSelector("#shell-sidebar a[aria-current=page]");
+            const drawerFile = join(outDir, `${theme}-mobile-drawer.png`);
+            await page.screenshot({ path: drawerFile, fullPage: false });
+            const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+            const issues = [...problems, ...(overflow ? ["horizontal overflow with drawer open"] : [])];
+            results.push({ theme, page: "/management#drawer", viewport: vp.name, screenshot: drawerFile, issues });
+          }
+        }
+
+        await context.close();
+      }
     }
   } finally {
     await browser.close();
@@ -378,7 +415,7 @@ async function main(): Promise<void> {
   if (failed.length > 0) {
     console.error(`Visual audit failed on ${failed.length} capture(s):`);
     for (const item of failed) {
-      console.error(`  [${item.viewport}] ${item.page}: ${item.issues.join("; ")}`);
+      console.error(`  [${item.theme}/${item.viewport}] ${item.page}: ${item.issues.join("; ")}`);
     }
     process.exitCode = 1;
   } else {

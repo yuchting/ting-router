@@ -1,14 +1,24 @@
 "use client";
 
+import { Plus, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ModifierProfile, ModifierRevision, RuleInfo } from "../shared/combo-types.ts";
-import { Button, Card, DataTable, ErrorText, Field, LINK, Notice, SectionTitle, TABLE_CELL, TABLE_ROW, TextArea } from "./ui.tsx";
+import { Dialog } from "./dialog.tsx";
+import { Badge, Button, Card, DataTable, EmptyState, ErrorText, Field, LINK, Notice, SectionHeader, SectionTitle, TABLE_CELL, TABLE_ROW, TextArea } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
+
+const STATUS_TONE: Record<ModifierProfile["status"], "success" | "neutral" | "warning"> = {
+  active: "success",
+  disabled: "neutral",
+  archived: "warning",
+};
 
 export function ModifiersPanel({ selected }: { selected: string | null }) {
   const [profiles, setProfiles] = useState<ModifierProfile[] | null>(null);
   const [rules, setRules] = useState<RuleInfo[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+
   useEffect(() => {
     request<{ profiles: ModifierProfile[]; availableRules: RuleInfo[] }>("GET", "modifiers").then(
       (result) => {
@@ -24,10 +34,20 @@ export function ModifiersPanel({ selected }: { selected: string | null }) {
     <>
       <ErrorText>{loadError}</ErrorText>
       {profiles !== null && <RulesNotice rules={rules} />}
-      {profiles !== null && selected === null && (
+      {selected === null && (
         <>
-          <CreateProfile />
-          <ProfileList profiles={profiles} />
+          <SectionHeader id="profiles" title="Profiles">
+            <Button disabled={profiles === null} onClick={() => setCreating(true)}>
+              <Plus aria-hidden="true" className="size-200 shrink-0" />
+              Create profile
+            </Button>
+          </SectionHeader>
+          {profiles !== null && (
+            <>
+              <ProfileList profiles={profiles} onCreate={() => setCreating(true)} />
+              {creating && <CreateProfileDialog onCancel={() => setCreating(false)} />}
+            </>
+          )}
         </>
       )}
       {selected !== null && <p className="mb-200"><a className={LINK} href="./modifiers">All profiles</a></p>}
@@ -47,7 +67,7 @@ export function ModifiersPanel({ selected }: { selected: string | null }) {
 function RulesNotice({ rules }: { rules: RuleInfo[] }) {
   if (rules.length === 0) {
     return (
-      <Notice>
+      <Notice tone="info">
         <strong>No rules are available in this release.</strong> Profiles, revisions and session pinning work, but a profile cannot change a request yet. Requests pass through unchanged, and no tokens are saved.
       </Notice>
     );
@@ -61,14 +81,14 @@ function RulesNotice({ rules }: { rules: RuleInfo[] }) {
   );
 }
 
-function CreateProfile() {
+function CreateProfileDialog({ onCancel }: { onCancel(): void }) {
   const { busy, error, run } = useAction();
   return (
-    <Card title="Create a profile">
-      <p className="mb-200">Choose a profile in the settings of a Combo. Each client session keeps the revision that was current at its first request.</p>
+    <Dialog title="Create a profile" onCancel={onCancel} isLocked={busy}>
+      <p className="mb-200 text-body-sm text-ink-subtle">Choose a profile in the settings of a Combo. Each client session keeps the revision that was current at its first request.</p>
       <form
         method="post"
-        className="max-w-form-sm space-y-200"
+        className="space-y-200"
         onSubmit={(event) => {
           event.preventDefault();
           const name = formValue(event.currentTarget, "name");
@@ -78,26 +98,36 @@ function CreateProfile() {
           });
         }}
       >
-        <Field label="Profile name" name="name" maxLength={80} autoComplete="off" required />
+        <Field label="Profile name" name="name" maxLength={80} autoComplete="off" autoFocus required />
         <ErrorText>{error}</ErrorText>
-        <Button type="submit" disabled={busy}>Create profile</Button>
+        <div className="flex flex-wrap gap-100">
+          <Button type="submit" disabled={busy}>Create profile</Button>
+          <Button quiet disabled={busy} onClick={onCancel}>Cancel</Button>
+        </div>
       </form>
-    </Card>
+    </Dialog>
   );
 }
 
-function ProfileList({ profiles }: { profiles: ModifierProfile[] }) {
+function ProfileList({ profiles, onCreate }: { profiles: ModifierProfile[]; onCreate(): void }) {
   return (
-    <Card title="Profiles">
-      {profiles.length === 0 && <p>No profiles yet.</p>}
+    <Card title="Configured profiles">
+      {profiles.length === 0 && (
+        <EmptyState
+          icon={<SlidersHorizontal aria-hidden="true" className="size-250" />}
+          title="No profiles yet."
+          description="Create a context modifier profile to attach immutable revisions to Combos."
+          action={<Button onClick={onCreate}><Plus aria-hidden="true" className="size-200 shrink-0" />Create profile</Button>}
+        />
+      )}
       {profiles.length > 0 && (
         <DataTable headings={["Name", "Status", "Current revision", "Rules"]}>
           {profiles.map((profile) => (
             <tr key={profile.id} className={TABLE_ROW}>
-              <td className={TABLE_CELL}><a className={LINK} href={`./modifiers?id=${profile.id}`}>{profile.name}</a></td>
-              <td className={TABLE_CELL}>{profile.status}</td>
+              <td className={`${TABLE_CELL} font-medium`}><a className={LINK} href={`./modifiers?id=${profile.id}`}>{profile.name}</a></td>
+              <td className={TABLE_CELL}><Badge tone={STATUS_TONE[profile.status]}>{profile.status}</Badge></td>
               <td className={`${TABLE_CELL} tabular-nums`}>{profile.current.revision}</td>
-              <td className={TABLE_CELL}>{profile.current.rules.length === 0 ? "none" : profile.current.rules.map(({ type }) => type).join(", ")}</td>
+              <td className={`${TABLE_CELL} text-ink-subtle`}>{profile.current.rules.length === 0 ? "none" : profile.current.rules.map(({ type }) => type).join(", ")}</td>
             </tr>
           ))}
         </DataTable>
@@ -114,7 +144,10 @@ function ProfileEditor({ profile, rules, onChange }: { profile: ModifierProfile;
     <>
       <SectionTitle>{profile.name}</SectionTitle>
       <Card title="Settings">
-        <p className="mb-200">ID: <code className="break-all">{profile.id}</code>. Status: {profile.status}.</p>
+        <p className="mb-200 flex flex-wrap items-center gap-100">
+          <span>ID: <code className="break-all">{profile.id}</code></span>
+          <Badge tone={STATUS_TONE[profile.status]}>{profile.status}</Badge>
+        </p>
         {archived ? (
           <p>An archived profile cannot be changed. Sessions that started with it keep their revision.</p>
         ) : (
@@ -137,7 +170,7 @@ function ProfileEditor({ profile, rules, onChange }: { profile: ModifierProfile;
               <Button type="submit" disabled={busy}>Save profile</Button>
               <Button quiet disabled={busy} onClick={() => void patch(() => ({ enabled: profile.status !== "active" }))}>{profile.status === "active" ? "Disable profile" : "Enable profile"}</Button>
               <Button
-                quiet
+                variant="danger"
                 disabled={busy}
                 onClick={() => {
                   if (!window.confirm(`Archive "${profile.name}"? This cannot be undone. Existing sessions keep their revision.`)) return;
@@ -174,12 +207,12 @@ function Revisions({ id }: { id: string }) {
   }, [id]);
   return (
     <Card title="Revisions">
-      <p className="mb-200">Revisions never change. The newest one applies to new sessions.</p>
+      <p className="mb-200 text-body-sm text-ink-subtle">Revisions never change. The newest one applies to new sessions.</p>
       <ErrorText>{error}</ErrorText>
-      <ul className="space-y-100" data-testid="revisions">
+      <ul className="divide-y divide-line-subtle" data-testid="revisions">
         {revisions.map(({ revision, rules, createdAt }) => (
-          <li key={revision}>
-            Revision {revision}, {new Date(createdAt).toLocaleString()}: {rules.length === 0 ? "no rules" : <code className="break-all">{JSON.stringify(rules)}</code>}
+          <li key={revision} className="py-100">
+            Revision {revision}, <span className="text-ink-subtle tabular-nums">{new Date(createdAt).toLocaleString()}</span>: {rules.length === 0 ? "no rules" : <code className="break-all">{JSON.stringify(rules)}</code>}
           </li>
         ))}
       </ul>

@@ -1,10 +1,13 @@
 import { QuotaPanel } from "../../../components/quota-panel.tsx";
-import { PageTitle } from "../../../components/ui.tsx";
+import { PageHeader } from "../../../components/ui.tsx";
 
 export default function QuotaPage() {
   return (
     <>
-      <PageTitle>Quota tracker</PageTitle>
+      <PageHeader
+        title="Quota tracker"
+        description="Vendor-reported limits for signed-in OAuth accounts, shown without estimation."
+      />
       <QuotaPanel />
     </>
   );

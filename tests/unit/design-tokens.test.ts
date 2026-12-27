@@ -19,13 +19,13 @@ function read(relPath: string): string {
   return readFileSync(join(ROOT, relPath), "utf8");
 }
 
-function extractCssThemeTokens(css: string): Map<string, string> {
+function extractCssVarBlock(css: string, headerPattern: RegExp, label: string): Map<string, string> {
   const tokens = new Map<string, string>();
-  const themeMatch = css.match(/@theme\s*\{([\s\S]*?)\n\}/);
-  assert.ok(themeMatch, "app/globals.css must declare an @theme { ... } block");
-  const body = themeMatch[1]!;
-  for (const match of body.matchAll(/^\s*(--[a-z0-9-]+)\s*:\s*([^;]+);/gm)) {
-    const [, name, rawValue] = match;
+  const match = css.match(headerPattern);
+  assert.ok(match, `app/globals.css must declare ${label}`);
+  const body = match[1]!;
+  for (const entry of body.matchAll(/^\s*(--[a-z0-9-]+)\s*:\s*([^;]+);/gm)) {
+    const [, name, rawValue] = entry;
     if (!name || !rawValue || name.endsWith("-*")) continue;
     const value = rawValue.trim();
     if (value === "initial") continue;
@@ -34,10 +34,25 @@ function extractCssThemeTokens(css: string): Map<string, string> {
   return tokens;
 }
 
-test("DESIGN.md and frontend-design skill document ADS choice and visual inspection", () => {
+function extractCssThemeTokens(css: string): Map<string, string> {
+  return extractCssVarBlock(css, /@theme\s*\{([\s\S]*?)\n\}/, "an @theme { ... } block");
+}
+
+test("DESIGN.md and frontend-design skill document ADS, dual theme, IA patterns, and visual inspection", () => {
   assert.equal(existsSync(join(ROOT, "DESIGN.md")), true, "DESIGN.md must exist at repo root");
   const design = read("DESIGN.md");
   assert.match(design, /Atlassian Design System/i);
+  assert.match(design, /Style A/i);
+  assert.match(design, /Style C/i);
+  assert.match(design, /Inter Variable/);
+  assert.match(design, /JetBrains Mono Variable/);
+  assert.match(design, /lucide-react/);
+  assert.match(design, /data-theme/);
+  assert.match(design, /console-surface/);
+  assert.match(design, /PageHeader/);
+  assert.match(design, /SegmentedNav/);
+  assert.match(design, /EmptyState/);
+  assert.match(design, /CopyButton/);
   assert.match(design, /space\.0/);
   assert.match(design, /space\.1000/);
   assert.match(design, /1296px/);
@@ -50,6 +65,7 @@ test("DESIGN.md and frontend-design skill document ADS choice and visual inspect
   const skill = read(skillPath);
   assert.match(skill, /^---\n[\s\S]*?name:\s*frontend-design[\s\S]*?\n---/);
   assert.match(skill, /DESIGN\.md/);
+  assert.match(skill, /Light and Dark/i);
   assert.match(skill, /visual-check\.ts/);
   assert.match(skill, /visual-checklist\.md/);
 });
@@ -73,6 +89,7 @@ test("app/globals.css locks Tailwind v4 theme defaults and mirrors shared/design
   const mod = (await import(tokensModuleUrl)) as {
     DESIGN_TOKENS?: {
       colors: Record<string, string>;
+      darkColors: Record<string, string>;
       spacing: Record<string, string>;
       radius: Record<string, string>;
       typography: Record<string, { size: string; lineHeight: string }>;
@@ -81,6 +98,7 @@ test("app/globals.css locks Tailwind v4 theme defaults and mirrors shared/design
       heights: Record<string, string>;
       breakpoints: Record<string, string>;
       shadows: Record<string, string>;
+      darkShadows: Record<string, string>;
       zIndex: Record<string, string>;
     };
     STANDALONE_PAGE_CSS?: string;
@@ -90,22 +108,35 @@ test("app/globals.css locks Tailwind v4 theme defaults and mirrors shared/design
 
   const t = mod.DESIGN_TOKENS;
   const cssTokens = extractCssThemeTokens(css);
+  const darkAttrTokens = extractCssVarBlock(css, /:root\[data-theme="dark"\]\s*\{([\s\S]*?)\n\}/, ':root[data-theme="dark"]');
+  const darkMediaTokens = extractCssVarBlock(
+    css,
+    /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme="light"\]\)\s*\{([\s\S]*?)\n\s*\}\s*\n\}/,
+    '@media (prefers-color-scheme: dark) :root:not([data-theme="light"])',
+  );
 
-  const checkGroup = (prefix: string, map: Record<string, string>) => {
+  const checkGroup = (tokens: Map<string, string>, label: string, prefix: string, map: Record<string, string>) => {
     for (const [key, value] of Object.entries(map)) {
       const varName = `--${prefix}-${key}`;
-      assert.equal(cssTokens.get(varName), value, `CSS token ${varName} must match DESIGN_TOKENS.${prefix}.${key}`);
+      assert.equal(tokens.get(varName), value, `${label} token ${varName} must match DESIGN_TOKENS.${prefix}.${key}`);
     }
   };
 
-  checkGroup("color", t.colors);
-  checkGroup("spacing", t.spacing);
-  checkGroup("radius", t.radius);
-  checkGroup("container", t.containers);
-  checkGroup("width", t.widths);
-  checkGroup("height", t.heights);
-  checkGroup("breakpoint", t.breakpoints);
-  checkGroup("shadow", t.shadows);
+  checkGroup(cssTokens, "@theme", "color", t.colors);
+  checkGroup(cssTokens, "@theme", "spacing", t.spacing);
+  checkGroup(cssTokens, "@theme", "radius", t.radius);
+  checkGroup(cssTokens, "@theme", "container", t.containers);
+  checkGroup(cssTokens, "@theme", "width", t.widths);
+  checkGroup(cssTokens, "@theme", "height", t.heights);
+  checkGroup(cssTokens, "@theme", "breakpoint", t.breakpoints);
+  checkGroup(cssTokens, "@theme", "shadow", t.shadows);
+
+  checkGroup(darkAttrTokens, ':root[data-theme="dark"]', "color", t.darkColors);
+  checkGroup(darkAttrTokens, ':root[data-theme="dark"]', "shadow", t.darkShadows);
+  checkGroup(darkMediaTokens, "prefers-color-scheme dark", "color", t.darkColors);
+  checkGroup(darkMediaTokens, "prefers-color-scheme dark", "shadow", t.darkShadows);
+
+  assert.match(mod.STANDALONE_PAGE_CSS, /prefers-color-scheme:\s*dark/, "STANDALONE_PAGE_CSS must include dark-mode overrides");
 
   for (const [key, spec] of Object.entries(t.typography)) {
     assert.equal(cssTokens.get(`--text-${key}`), spec.size, `CSS token --text-${key} must match size`);
@@ -137,7 +168,7 @@ test("app/ and components/ contain no inline styles, arbitrary brackets, off-sca
     for (const match of source.matchAll(/className\s*=\s*(?:"([^"]*)"|'([^']*)'|\{(`[\s\S]*?`|"[^"]*"|'[^']*')\})/g)) {
       chunks.push(match[1] ?? match[2] ?? match[3] ?? "");
     }
-    for (const match of source.matchAll(/export const (?:LINK|TABLE_ROW|TABLE_CELL)\s*=\s*"([^"]*)"/g)) {
+    for (const match of source.matchAll(/export const (?:LINK|TABLE_ROW|TABLE_CELL(?:_COMPACT)?)\s*=\s*"([^"]*)"/g)) {
       chunks.push(match[1] ?? "");
     }
     for (const match of source.matchAll(/const (?:color|tone|sizeClass)\s*=\s*[^;]+;/g)) {
@@ -180,6 +211,14 @@ test("app/ and components/ contain no inline styles, arbitrary brackets, off-sca
   }
 
   assert.deepEqual(violations, [], `Design token violations found:\n${violations.slice(0, 40).join("\n")}`);
+});
+
+test("always-dark console blocks use console* tokens instead of light-mode nav-hover", () => {
+  for (const file of ["components/console-panel.tsx", "components/endpoint-urls.tsx"]) {
+    const source = read(file);
+    assert.match(source, /console-line/, `${file} must use console-line inside bg-console`);
+    assert.doesNotMatch(source, /\bnav-hover\b/, `${file} must not mix nav-hover into always-dark console containers`);
+  }
 });
 
 test("standalone server HTML pages reuse STANDALONE_PAGE_CSS without legacy magic numbers", () => {

@@ -1,8 +1,9 @@
 "use client";
 
+import { History, Terminal } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { EVENT_LEVELS, type ConsoleEvent, type EventLevel } from "../shared/usage-types.ts";
-import { Button, ErrorText, LINK } from "./ui.tsx";
+import { Button, ErrorText, LINK, SegmentedNav } from "./ui.tsx";
 import { time } from "./usage-format.ts";
 import { request } from "./use-request.ts";
 
@@ -123,48 +124,59 @@ export function ConsolePanel({ level }: { level: EventLevel | null }) {
 
   return (
     <section className="rounded-lg border border-line bg-surface p-200 shadow-raised md:p-300">
-      <p className="mb-200">What this server did, without contents of requests. New entries appear at the end. Retention and storage are on the <a className={LINK} href="./settings">Settings</a> page.</p>
-      <nav aria-label="Filter entries">
-        <ul className="mb-200 flex flex-wrap gap-200">
-          {[null, ...EVENT_LEVELS].map((choice) => (
-            <li key={choice ?? "all"}>
-              <a href={choice === null ? "./logs" : `./logs?level=${choice}`} aria-current={choice === level ? "true" : undefined} className={`${LINK} aria-[current=true]:font-semibold`}>{choice ?? "all"}</a>
-            </li>
-          ))}
-        </ul>
-      </nav>
-      <ErrorText>{error}</ErrorText>
-      <div className="mb-150 flex flex-wrap items-center gap-150">
-        <Button quiet disabled={before === null || loading || isFull} onClick={() => void loadOlder()}>Load older entries</Button>
-        <span role="status" className="text-body-sm text-ink-subtle">
-          {events === null ? "Loading" : isFull ? `${MAX_LOADED} entries are loaded. Use the filter to go further back.` : before === null ? `All ${events.length} entries are loaded.` : `${events.length} entries are loaded.`}
-        </span>
+      <div className="mb-200 flex flex-wrap items-center justify-between gap-150">
+        <SegmentedNav
+          label="Filter entries"
+          items={[null, ...EVENT_LEVELS].map((choice) => ({
+            label: choice ?? "all",
+            href: choice === null ? "./logs" : `./logs?level=${choice}`,
+            active: choice === level,
+          }))}
+        />
+        <p className="text-body-sm text-ink-subtle">
+          Retention and storage are on the <a className={LINK} href="./settings">Settings</a> page.
+        </p>
       </div>
-      <div
-        ref={box}
-        data-testid="console"
-        role="log"
-        aria-live="off"
-        aria-label="Console log"
-        tabIndex={0}
-        className="h-console overflow-auto rounded-lg border border-line bg-console p-200 font-mono text-code text-ink-inverse overflow-anchor-none"
-        onScroll={({ currentTarget: list }) => {
-          position.current.atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < NEAR;
-          if (list.scrollTop < NEAR) void loadOlder();
-        }}
-      >
-        <ol className="divide-y divide-nav-hover/50 sm:divide-y-0 sm:space-y-025">
-          {events?.map((event) => (
-            <li key={event.id} data-id={event.id} className="flex flex-col gap-y-025 py-100 sm:flex-row sm:items-baseline sm:gap-x-150 sm:py-025">
-              <div className="flex flex-wrap items-baseline gap-x-150 sm:contents">
-                <time dateTime={new Date(event.at).toISOString()} className="shrink-0 tabular-nums">{time(event.at)}</time>
-                <span className={`shrink-0 sm:w-log-level ${event.level === "error" ? "text-danger-inverse" : event.level === "warn" ? "text-warning-inverse" : "text-info-inverse"}`}>{event.level}</span>
-                <span className="shrink-0 sm:w-log-source">{event.source}</span>
-              </div>
-              <span className="min-w-0 break-words">{event.summary}{event.traceId && <> <a className="text-link-inverse underline underline-offset-2" href={`./usage?request=${event.traceId}`}>request</a></>}</span>
-            </li>
-          ))}
-        </ol>
+      <ErrorText>{error}</ErrorText>
+      <div className="overflow-hidden rounded-lg border border-console-line bg-console">
+        <div className="flex flex-wrap items-center justify-between gap-150 border-b border-console-line bg-console px-200 py-150">
+          <div className="flex items-center gap-100 text-body-sm text-ink-inverse">
+            <Terminal aria-hidden="true" className="size-200 text-info-inverse" />
+            <span role="status">
+              {events === null ? "Loading" : isFull ? `${MAX_LOADED} entries are loaded. Use the filter to go further back.` : before === null ? `All ${events.length} entries are loaded.` : `${events.length} entries are loaded.`}
+            </span>
+          </div>
+          <Button variant="console" size="sm" disabled={before === null || loading || isFull} onClick={() => void loadOlder()}>
+            <History aria-hidden="true" className="size-150 shrink-0" />
+            Load older entries
+          </Button>
+        </div>
+        <div
+          ref={box}
+          data-testid="console"
+          role="log"
+          aria-live="off"
+          aria-label="Console log"
+          tabIndex={0}
+          className="h-console overflow-auto bg-console p-200 font-mono text-code text-ink-inverse overflow-anchor-none"
+          onScroll={({ currentTarget: list }) => {
+            position.current.atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < NEAR;
+            if (list.scrollTop < NEAR) void loadOlder();
+          }}
+        >
+          <ol className="divide-y divide-console-line sm:divide-y-0 sm:space-y-025">
+            {events?.map((event) => (
+              <li key={event.id} data-id={event.id} className="flex flex-col gap-y-025 py-100 sm:flex-row sm:items-baseline sm:gap-x-150 sm:py-025">
+                <div className="flex flex-wrap items-baseline gap-x-150 sm:contents">
+                  <time dateTime={new Date(event.at).toISOString()} className="shrink-0 tabular-nums">{time(event.at)}</time>
+                  <span className={`shrink-0 sm:w-log-level ${event.level === "error" ? "text-danger-inverse" : event.level === "warn" ? "text-warning-inverse" : "text-info-inverse"}`}>{event.level}</span>
+                  <span className="shrink-0 sm:w-log-source">{event.source}</span>
+                </div>
+                <span className="min-w-0 break-words">{event.summary}{event.traceId && <> <a className="text-link-inverse underline underline-offset-2" href={`./usage?request=${event.traceId}`}>request</a></>}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
       </div>
     </section>
   );

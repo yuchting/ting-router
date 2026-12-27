@@ -1,11 +1,12 @@
 "use client";
 
+import { Plus, Server } from "lucide-react";
 import { useEffect, useState } from "react";
 import { FORMAT_LABELS, type Provider, type SecretKeyState } from "../shared/provider-types.ts";
 import { usePanelLoading } from "./page-sections.tsx";
 import { DRAFT_KINDS, ProviderDraftDialog, type DraftKind } from "./provider-draft-dialog.tsx";
 import { ProviderEditor } from "./provider-editor.tsx";
-import { Button, Card, DataTable, ErrorText, LINK, Notice, SectionHeader, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
+import { Badge, Button, Card, DataTable, EmptyState, ErrorText, LINK, Notice, SectionHeader, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { request } from "./use-request.ts";
 
 const KEY_PROBLEMS: Partial<Record<SecretKeyState, string>> = {
@@ -46,7 +47,12 @@ export function ProvidersPanel({ selected }: { selected: string | null }) {
       {selected === null ? (
         <>
           <SectionHeader id="custom-providers" title="Custom Providers">
-            {DRAFT_KINDS.map((kind) => <Button key={kind.action} onClick={() => setDraft(kind)}>{kind.action}</Button>)}
+            {DRAFT_KINDS.map((kind) => (
+              <Button key={kind.action} onClick={() => setDraft(kind)}>
+                <Plus aria-hidden="true" className="size-200 shrink-0" />
+                {kind.action}
+              </Button>
+            ))}
           </SectionHeader>
           {/* Those that use an account are listed with it, on the page of its vendor. */}
           <ProviderList providers={providers?.filter(({ account }) => account === null) ?? null} />
@@ -66,18 +72,28 @@ export function ProvidersPanel({ selected }: { selected: string | null }) {
 function ProviderList({ providers }: { providers: Provider[] | null }) {
   return (
     <Card title="Configured providers">
-      {providers?.length === 0 && <p>No custom providers yet.</p>}
+      {providers?.length === 0 && (
+        <EmptyState
+          icon={<Server aria-hidden="true" className="size-250" />}
+          title="No custom providers yet."
+          description="Use one of the buttons above to connect an OpenAI- or Anthropic-compatible endpoint."
+        />
+      )}
       {providers !== null && providers.length > 0 && (
         <DataTable headings={["Name", "API format", "Base URL", "Models", "Status"]}>
-          {providers.map((provider) => (
-            <tr key={provider.id} className={TABLE_ROW}>
-              <td className={`${TABLE_CELL} whitespace-nowrap`}><a className={LINK} href={`./providers?id=${provider.id}`}>{provider.name}</a></td>
-              <td className={`${TABLE_CELL} whitespace-nowrap`}>{FORMAT_LABELS[provider.format]}</td>
-              <td className={`${TABLE_CELL} whitespace-nowrap`}><code>{provider.baseUrl}</code></td>
-              <td className={`${TABLE_CELL} tabular-nums`}>{provider.models.length}</td>
-              <td className={`${TABLE_CELL} whitespace-nowrap`}>{!provider.credentialsReadable ? "credential unreadable" : provider.enabled ? "enabled" : "disabled"}</td>
-            </tr>
-          ))}
+          {providers.map((provider) => {
+            const label = !provider.credentialsReadable ? "credential unreadable" : provider.enabled ? "enabled" : "disabled";
+            const tone = !provider.credentialsReadable ? "warning" : provider.enabled ? "success" : "neutral";
+            return (
+              <tr key={provider.id} className={TABLE_ROW}>
+                <td className={`${TABLE_CELL} font-medium whitespace-nowrap`}><a className={LINK} href={`./providers?id=${provider.id}`}>{provider.name}</a></td>
+                <td className={`${TABLE_CELL} whitespace-nowrap text-ink-subtle`}>{FORMAT_LABELS[provider.format]}</td>
+                <td className={`${TABLE_CELL} whitespace-nowrap`}><code>{provider.baseUrl}</code></td>
+                <td className={`${TABLE_CELL} tabular-nums`}>{provider.models.length}</td>
+                <td className={TABLE_CELL}><Badge tone={tone}>{label}</Badge></td>
+              </tr>
+            );
+          })}
         </DataTable>
       )}
     </Card>

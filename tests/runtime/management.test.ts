@@ -79,7 +79,7 @@ for (const { name, scheme, mount, strip, real } of TARGETS) {
         await page.goto(publicUrl);
         assert.equal(page.url(), `${publicUrl}/login`);
         await page.getByText("First login password: 123456", { exact: true }).waitFor({ timeout: 5_000 });
-        await page.waitForFunction("document.querySelector('[name=publicUrl]')?.value", undefined, { timeout: 5_000 });
+        await page.waitForFunction(() => Boolean((document.querySelector("[name=publicUrl]") as HTMLInputElement | null)?.value), undefined, { timeout: 5_000 });
         assert.equal(await page.getByLabel("Public base URL").inputValue(), publicUrl);
         assert.equal(await page.getByLabel(/token/i).count(), 0);
         await page.getByLabel("First login password").fill(INITIAL_PASSWORD);
@@ -94,6 +94,7 @@ for (const { name, scheme, mount, strip, real } of TARGETS) {
         await page.getByLabel("Password").fill(password);
         await page.getByRole("button", { name: "Sign in" }).click();
         await page.waitForURL(`${publicUrl}/management`);
+        await page.waitForLoadState("networkidle");
       };
       await setUp(PASSWORD);
       assert.equal(ting.publicUrl.get()?.href, publicUrl);

@@ -72,7 +72,7 @@ async function vendorPage(context: BrowserContext, page: Page): Promise<Page> {
 }
 
 const dialogOf = (page: Page) => page.getByRole("dialog");
-const settle = (page: Page) => dialogOf(page).getByRole("button", { name: "Close" }).click();
+const settle = (page: Page) => dialogOf(page).getByRole("button", { name: "Close", exact: true }).click();
 
 test("without vendors: no sign-in and no quota is offered, and what is left can be deleted", async () => {
   const injected = ting;

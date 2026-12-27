@@ -1,36 +1,32 @@
-import { Card, LINK, PageSection, PageTitle } from "../../../components/ui.tsx";
+import { Plus } from "lucide-react";
+import { OverviewPanel } from "../../../components/overview-panel.tsx";
+import { PageHeader, PageSection } from "../../../components/ui.tsx";
 import { relativeHref } from "../../../shared/pages.ts";
 import { pageContext } from "../../page-context.ts";
 
 export default async function OverviewPage() {
   const { publicUrl } = await pageContext();
   return (
-    <PageSection width="narrow">
-      <PageTitle>Overview</PageTitle>
-      <Card title="Getting started">
-        <p>Add a provider and select its models, or sign in to an account and refresh its models. Then connect a client with an API key. A Combo tries several models in order under one name.</p>
-        <ul className="mt-200 list-disc space-y-100 pl-300">
-          <li>
-            Public base URL: <code className="break-all">{publicUrl.effective}</code>
-            {!publicUrl.configured && " (default)"}
-          </li>
-          <li>
-            <a className={LINK} href={relativeHref("/settings")}>Change the public URL or password</a>
-          </li>
-          <li>
-            <a className={LINK} href={relativeHref("/providers")}>Add a provider</a>
-          </li>
-          <li>
-            <a className={LINK} href={relativeHref("/combos")}>Create a Combo</a>
-          </li>
-          <li>
-            <a className={LINK} href={relativeHref("/endpoint#api-keys")}>Create an API key</a>
-          </li>
-          <li>
-            <a className={LINK} href={relativeHref("/pricing")}>Enter prices</a>, then see the <a className={LINK} href={relativeHref("/usage")}>usage</a>
-          </li>
-        </ul>
-      </Card>
+    <PageSection width="wide">
+      <PageHeader
+        title="Overview"
+        description="Operational summary of providers, inference keys, routing, and recent usage."
+      >
+        <a
+          href={relativeHref("/endpoint#api-keys")}
+          className="inline-flex min-h-control-md items-center justify-center rounded-md border border-line bg-surface px-200 py-100 text-body-md font-medium whitespace-nowrap text-ink transition-colors hover:bg-surface-subtle"
+        >
+          API keys
+        </a>
+        <a
+          href={relativeHref("/providers")}
+          className="inline-flex min-h-control-md items-center justify-center gap-075 rounded-md bg-brand px-200 py-100 text-body-md font-medium whitespace-nowrap text-ink-on-brand transition-colors hover:bg-brand-hover"
+        >
+          <Plus aria-hidden="true" className="size-200 shrink-0" />
+          Providers
+        </a>
+      </PageHeader>
+      <OverviewPanel effectiveUrl={publicUrl.effective} configured={publicUrl.configured !== null} />
     </PageSection>
   );
 }

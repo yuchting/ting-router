@@ -248,7 +248,7 @@ test("a LAN browser sets up, signs in and creates a key over plain HTTP", async 
     const problems: string[] = [];
     page.on("pageerror", (error) => problems.push(error.message));
     await page.goto(`http://192.0.2.1:${fresh.port}/setup`);
-    assert.equal(await page.evaluate("window.isSecureContext"), false);
+    assert.equal(await page.evaluate(() => window.isSecureContext), false);
     await page.getByLabel("First login password").fill(INITIAL_PASSWORD);
     await page.getByLabel("New password (at least 12 characters)").fill(PASSWORD);
     await page.getByRole("button", { name: "Set admin password" }).click();

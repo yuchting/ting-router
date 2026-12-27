@@ -172,7 +172,7 @@ test("options that a provider format or this server cannot honor are refused by 
     [() => chat("unknown-model", {}), 404, /unknown-model/],
     // Wrong options of the client itself.
     [() => new OpenAI({ apiKey: secret, baseURL: base(), maxRetries: 0 }).chat.completions.create({ model: "my-model", messages }), 404, /Not found/],
-    [() => new Anthropic({ apiKey: secret, baseURL: `${base()}/v1`, maxRetries: 0 }).models.list(), 404, /./],
+    [() => new Anthropic({ apiKey: secret, baseURL: `${base()}/v1/v1`, maxRetries: 0 }).models.list(), 404, /./],
     [() => new Anthropic({ apiKey: secret, baseURL: base(), maxRetries: 0, defaultHeaders: { authorization: "Bearer another-token" } }).models.list(), 401, /./],
     [() => new Anthropic({ apiKey: secret, baseURL: base(), maxRetries: 0, defaultHeaders: { "anthropic-version": "2020-01-01" } }).messages.create({ model: "my-model", max_tokens: 9, messages }), 400, /anthropic-version/],
     [() => anthropic.messages.countTokens({ model: "via-anthropic-messages", messages }), 404, /./],
@@ -185,8 +185,9 @@ test("options that a provider format or this server cannot honor are refused by 
     }, String(request));
   }
   assert.equal(upstream.requests.length, before);
-  // Both ways of the Anthropic SDK to present one credential are fine.
+  // Both ways of the Anthropic SDK to present one credential, and both base URL forms, are fine.
   assert.equal((await new Anthropic({ apiKey: null, authToken: secret, baseURL: base(), maxRetries: 0 }).models.list()).data.length, 4);
+  assert.equal((await new Anthropic({ apiKey: secret, baseURL: `${base()}/v1`, maxRetries: 0 }).models.list()).data.length, 4);
 });
 
 test("a new password ends every other sign-in and the old password; API keys go on working", async () => {

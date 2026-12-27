@@ -54,6 +54,7 @@ for (const mount of ["/ting-router", "/ting"]) {
       assert.equal((await ask(`${mount}/keys/${query}`)).location, `${mount}/keys${query}`);
       assert.equal(JSON.parse((await ask(`${mount}/fixture/echo${query}`, "POST", { "content-type": "application/json" })).text).search, query);
       assert.equal((await ask(`${mount}/v1/models`, "GET", { "x-api-key": secret })).status, 200);
+      assert.equal((await ask(`${mount}/v1/v1/models`, "GET", { "x-api-key": secret })).status, 200);
       // The slash is added on the same origin, whatever Host says.
       for (const search of ["", query]) {
         const slash = await ask(`${mount}${search}`, "GET", { host: "elsewhere.example:1" });
@@ -67,14 +68,16 @@ for (const mount of ["/ting-router", "/ting"]) {
         }
       }
       // Other spellings of the same path open neither a page nor the API, and are never redirected.
-      for (const path of [`${mount}//login`, `${mount}/./login`, `${mount}/x/../login`, `${mount}/%6cogin`, `/x/..${mount}/login`, `/${mount}/login`, `${mount}//v1/models`, `${mount}/v1/%6dodels`, `${mount}/api//session`]) {
+      for (const path of [`${mount}//login`, `${mount}/./login`, `${mount}/x/../login`, `${mount}/%6cogin`, `/x/..${mount}/login`, `/${mount}/login`, `${mount}//v1/models`, `${mount}/v1//v1/models`, `${mount}/v1/%6dodels`, `${mount}/api//session`]) {
         const answer = await ask(path, "GET", { "x-api-key": secret });
         assert.deepEqual([answer.status, answer.location, "error" in JSON.parse(answer.text)], [400, undefined, true], path);
       }
       // The prefix counts once, and only the whole segment.
       for (const path of [`${mount}${mount}/login`, `${mount}/setup`]) assert.equal((await ask(path)).status, 404, path);
       assert.equal((await ask(`${mount}s/login`)).status, 418);
-      for (const path of ["/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/messages/", "//v1/messages"]) {
+      const v1v1Messages = await ask(`${mount}/v1/v1/messages`, "POST", { "content-type": "application/json" });
+      assert.deepEqual([v1v1Messages.status, v1v1Messages.location], [401, undefined]);
+      for (const path of ["/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/messages/", "/v1/v1/messages/", "//v1/messages"]) {
         const answer = await ask(mount + path, "POST", { "content-type": "application/json" });
         assert.ok([400, 401, 404].includes(answer.status), path);
         assert.equal(answer.location, undefined, path);

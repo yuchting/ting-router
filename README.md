@@ -331,10 +331,10 @@ Applications sharing the same domain share browser origin trust: use a dedicated
 
 1. On the **Providers** page, add a custom provider (Anthropic or OpenAI compatible, with its API URL and API key), **or** open an OAuth vendor and sign in to an account.
 2. For a custom provider, discover models or enter names manually, choose the models to expose, and save. For an account, use **Refresh Models**.
-3. Create an inference key in the **API Keys** section of the **Endpoint** page (up to 1,000 active/disabled keys; the 200 most recently revoked stay listed, and revoking a key deletes its pinned [sessions](docs/combos.md#stored-sessions)). The same page shows copyable base URLs.
+3. Create an inference key in the **API Keys** section of the **Endpoint** page (up to 1,000 active/disabled keys; the 200 most recently revoked stay listed, and revoking a key deletes its pinned [sessions](docs/combos.md#stored-sessions)). The same page shows the copyable base URL.
 4. Optional: create a **Combo** on the **Combo Models** page to try multiple models in order when one is temporarily unavailable.
 
-OpenAI clients use `<public URL>/v1`; Anthropic clients use `<public URL>` (without `/v1`):
+Both OpenAI- and Anthropic-compatible clients can use `<public URL>/v1` (Anthropic clients configured with `<public URL>` without `/v1` also remain supported):
 
 ```js
 import OpenAI from "openai";
@@ -351,7 +351,7 @@ for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta.c
 ```js
 import Anthropic from "@anthropic-ai/sdk";
 
-const client = new Anthropic({ baseURL: "https://example.com/ting", apiKey: process.env.TING_API_KEY });
+const client = new Anthropic({ baseURL: "https://example.com/ting/v1", apiKey: process.env.TING_API_KEY });
 const message = await client.messages.create({
   model: "my-model",
   max_tokens: 1024,

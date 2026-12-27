@@ -219,6 +219,37 @@ const MIGRATIONS = [
   ) STRICT;
   CREATE INDEX provider_accounts_by_account ON provider_accounts (account_id);
   `,
+  // Multi-API-key connections, per-provider round-robin routing, and OAuth vendor custom header overrides.
+  `
+  CREATE TABLE provider_connections (
+    id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    secret BLOB,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (provider_id, position)
+  ) STRICT;
+  CREATE INDEX provider_connections_by_provider ON provider_connections (provider_id);
+  CREATE TABLE provider_routing (
+    provider_id TEXT PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
+    round_robin INTEGER NOT NULL CHECK (round_robin IN (0, 1)),
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE vendor_headers (
+    vendor TEXT PRIMARY KEY,
+    headers TEXT NOT NULL CHECK (json_valid(headers)),
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  INSERT INTO provider_connections (id, provider_id, name, enabled, position, secret, created_at, updated_at)
+    SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-'
+      || substr('89ab', 1 + abs(random() % 4), 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+      p.id, 'default', 1, 0, p.secret, p.created_at, p.updated_at
+    FROM providers p
+    WHERE NOT EXISTS (SELECT 1 FROM provider_accounts pa WHERE pa.provider_id = p.id);
+  `,
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length;
@@ -226,7 +257,7 @@ export const LATEST_VERSION = MIGRATIONS.length;
 /** Copied by restore in this order: a table follows every table it references. */
 export const RESTORED_TABLES = [
   "admin", "api_keys", "settings", "providers", "provider_models", "egress", "modifier_profiles", "modifier_revisions", "combos", "combo_candidates", "session_bindings",
-  "price_templates", "price_versions", "vendor_apps", "accounts", "provider_accounts",
+  "price_templates", "price_versions", "vendor_apps", "accounts", "provider_accounts", "provider_connections", "provider_routing", "vendor_headers",
 ] as const;
 /** Sign-in state. Never part of a backup and always emptied by restore. */
 export const EPHEMERAL_TABLES = ["sessions", "bootstrap_token"] as const;

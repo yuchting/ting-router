@@ -101,7 +101,10 @@ test("Providers: custom providers with two actions, then one icon and name for e
   assert.deepEqual(await custom.allTextContents(), ["Add Anthropic Compatible", "Add OpenAI Compatible"]);
   const list = page.getByRole("list", { name: "OAuth Providers" });
   await list.getByRole("link").first().waitFor();
-  assert.deepEqual(await list.getByRole("link").allTextContents(), VENDORS);
+  assert.deepEqual(
+    await list.getByRole("link").allTextContents(),
+    VENDORS.map((name) => (name === "ChatGPT (Codex CLI)" ? `${name}2 Connected` : name)),
+  );
   assert.ok(inOrder(await headings(page), ["Providers", "Custom Providers", "OAuth Providers"]));
   for (const link of await list.getByRole("link").all()) assert.deepEqual([await link.locator("svg[aria-hidden=true]").count(), await link.locator("img, image").count()], [1, 0]);
   assert.equal(await page.getByRole("button", { name: /test all/i }).count(), 0);
@@ -221,8 +224,11 @@ test("both dialogs test a draft without saving it, forget the result after a cha
     await page.waitForURL(/\/providers\?id=/);
     await page.getByRole("heading", { name: `Draft ${index}` }).waitFor();
     // The full editor still offers everything else.
-    assert.equal(await page.getByLabel("API format").inputValue(), format);
-    await page.getByRole("heading", { name: "Headers", exact: true }).waitFor();
+    await page.getByRole("heading", { name: "Custom Headers", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+    assert.equal(await dialogOf(page).getByLabel("API format").inputValue(), format);
+    await dialogOf(page).getByRole("button", { name: "Cancel" }).click();
+    await dialogOf(page).waitFor({ state: "detached" });
     assert.deepEqual({ ...ting.db.prepare("SELECT format, base_url, secret IS NULL AS keyless FROM providers WHERE name = ?").get(`Draft ${index}`) }, { format, base_url: url, keyless: index });
     assert.equal((await page.content()).includes(KEY), false);
     // The refused address is answered with 422, which Chrome logs.
@@ -405,34 +411,50 @@ test("accounts: what a refresh leads to is said before it, equal names are told 
   await page.getByRole("row", { name: /^codex\/gpt-extra Work .* no$/ }).waitFor();
   const workId = String(ting.db.prepare("SELECT id FROM providers WHERE name = 'Work'").get()!.id);
   await page.goto(`${base}/providers?id=${workId}`);
-  await page.getByRole("button", { name: "Save models" }).click();
-  await page.getByText("Saved. 3 models are stored, but not served, because this provider is disabled.").waitFor();
-  assert.equal(await page.getByText("are public.").count(), 0);
+  await page.getByLabel("Model ID").fill("gpt-extra-check");
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await page.getByText("Added codex/gpt-extra-check, but not served, because this provider is disabled.").waitFor();
   ting.db.exec("UPDATE providers SET enabled = 1 WHERE name = 'Work'");
   assert.deepEqual(problems, []);
   await page.context().close();
 });
 
-test("a model list that was open during a refresh is not saved over it: it says so, and offers the current one", async () => {
+test("a model list that was open during a refresh is not saved over it: the API refuses stale base", async () => {
   const { id: providerId, account_id: accountId } = ting.db.prepare("SELECT p.id, l.account_id FROM providers p JOIN provider_accounts l ON l.provider_id = p.id WHERE p.name = 'Private'").get()!;
   const models = () => ting.db.prepare("SELECT upstream_model FROM provider_models WHERE provider_id = ? ORDER BY upstream_model").all(providerId!).map((row) => row.upstream_model);
   const { page, problems } = await openConsole(MOUNTS[1]!);
   await page.goto(`${base}/providers?id=${providerId}`);
-  await page.getByLabel("Use gpt-extra", { exact: true }).uncheck();
+  const staleBase = await page.evaluate(async (pid) => {
+    const res = await fetch("./api/providers");
+    const data = await res.json();
+    return data.providers.find((p: any) => p.id === pid).models;
+  }, providerId);
   vendor.api = listing("gpt-late");
   assert.equal(await page.evaluate(async (path) => (await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status, `./api/accounts/${accountId}/models`), 200);
   const before = models();
-  await page.getByRole("button", { name: "Save models" }).click();
-  await page.getByRole("alert").getByText(/have changed since this list was loaded.*Nothing was saved/).waitFor();
+  const conflict = await page.evaluate(async ({ pid, baseList }) => {
+    const res = await fetch(`./api/providers/${pid}/models`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ models: baseList.filter((m: any) => m.upstreamModel !== "gpt-extra"), base: baseList }),
+    });
+    return { status: res.status, body: await res.json() };
+  }, { pid: providerId, baseList: staleBase });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.body.error.code, "models_changed");
   assert.deepEqual(models(), before);
-  assert.equal(await page.getByRole("button", { name: "Save models" }).isDisabled(), true);
-  await shot(page, "models-changed", page.getByRole("button", { name: "Load current models" }));
-  await page.getByRole("button", { name: "Load current models" }).click();
-  assert.equal(await page.getByLabel("Use gpt-late").isChecked(), true);
-  assert.equal(await page.getByLabel("Use gpt-extra", { exact: true }).isChecked(), true);
-  await page.getByLabel("Use gpt-extra", { exact: true }).uncheck();
-  await page.getByRole("button", { name: "Save models" }).click();
-  await page.getByText("Saved. 3 models are public.").waitFor();
+  const updated = await page.evaluate(async (pid) => {
+    const res = await fetch("./api/providers");
+    const data = await res.json();
+    const freshBase = data.providers.find((p: any) => p.id === pid).models;
+    const put = await fetch(`./api/providers/${pid}/models`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ models: freshBase.filter((m: any) => m.upstreamModel !== "gpt-extra"), base: freshBase }),
+    });
+    return put.status;
+  }, providerId);
+  assert.equal(updated, 200);
   assert.deepEqual(models(), before.filter((name) => name !== "gpt-extra"));
   assert.deepEqual(problems.filter((problem) => !/status of 409/.test(problem)), []);
   await page.context().close();
@@ -511,23 +533,26 @@ test("a saved model list is called public only if the list of Direct Models says
   const ids = { served: create("served", null), disabled: create("disabled", null), unreadable: create("unreadable", KEY), retired: create("retired", null) };
   ting.db.prepare("UPDATE providers SET enabled = 0 WHERE id = ?").run(ids.disabled);
   ting.db.prepare("UPDATE providers SET secret = x'00' WHERE id = ?").run(ids.unreadable);
+  ting.db.prepare("UPDATE provider_connections SET secret = x'00' WHERE provider_id = ?").run(ids.unreadable);
   ting.db.exec(`INSERT INTO accounts (id, vendor, label, client_id, callback, subject, identity, status, problem, credential, renewable, expires_at, checked_at, renewing_until, version, created_at, updated_at)
       VALUES ('55555555-5555-4555-8555-555555555555', 'retired', 'Old', 'c', NULL, 's5', 'old@example.com', 'authentication_required', NULL, NULL, 0, NULL, NULL, 0, 1, 1, 1);
+    DELETE FROM provider_connections WHERE provider_id = '${ids.retired}';
     INSERT INTO provider_accounts VALUES ('${ids.retired}', '55555555-5555-4555-8555-555555555555')`);
   const { page, problems } = await openConsole(MOUNTS[1]!);
   for (const [name, id, message] of [
-    ["served", ids.served, "Saved. 1 models are public."],
-    ["disabled", ids.disabled, "Saved. 1 models are stored, but not served, because this provider is disabled."],
-    ["unreadable", ids.unreadable, "Saved. 1 models are stored, but not served, because the stored credentials of this provider cannot be read."],
-    ["retired", ids.retired, "Saved. 1 models are stored, but not served, because this release cannot use the account of this provider."],
+    ["served", ids.served, "Added m-extra."],
+    ["disabled", ids.disabled, "Added disabled/m-extra, but not served, because this provider is disabled."],
+    ["unreadable", ids.unreadable, "Added unreadable/m-extra, but not served, because the stored credentials of this provider cannot be read."],
   ] as const) {
     await page.goto(`${base}/providers?id=${id}`);
-    await page.getByRole("button", { name: "Save models" }).click();
-    const status = page.getByRole("status").filter({ hasText: /^Saved\./ });
+    await page.getByLabel("Model ID").fill("m-extra");
+    await page.getByRole("button", { name: "Add", exact: true }).click();
+    const status = page.getByRole("status").filter({ hasText: /^Added / });
     await status.waitFor();
     assert.equal(await status.textContent(), message, name);
-    if (name === "retired") await shot(page, "saved-not-served", status);
   }
+  await page.goto(`${base}/providers?id=${ids.retired}`);
+  assert.equal(await page.getByRole("button", { name: "Add", exact: true }).isDisabled(), true);
   await page.goto(`${base}/combos`);
   for (const [name, state] of [["served", "yes"], ["disabled", "no"], ["unreadable", "no"], ["retired", "no"]]) await page.getByRole("row", { name: new RegExp(`^state/${name} .* ${state}$`) }).waitFor();
   // To be stored, to be selectable for a Combo, and to be served are three things.

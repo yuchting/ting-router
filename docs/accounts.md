@@ -2,7 +2,9 @@
 
 ting-router includes OAuth account sign-in adapters for 7 vendor routes, matching the wire protocols used by `9router` and `CLIProxyAPI`. API-key providers remain available in the **Custom Providers** section of the Providers page.
 
-The **OAuth Providers** section of the same page has one entry for each vendor that this release can sign in to. It opens the page of that vendor (`providers?vendor=<vendor ID>`) with its accounts, the sign-in, and everything to manage them. Several accounts of one vendor can be signed in side by side, up to 50 accounts in total. If accounts have the same name, the page adds the first 8 characters of their ID. Accounts of a vendor that this release does not know keep a page under the same address, where they can be disconnected and removed. Old links to `/accounts` lead to this section.
+The **OAuth Providers** section of the same page has one entry for each vendor that this release can sign in to, showing a green `{n} Connected` badge whenever active accounts exist. It opens the vendor's consolidated page (`providers?vendor=<vendor ID>`) with its **Connections**, collapsible **Custom Headers**, and **Available Models** grid (including the **Add Model** dialog with inline model testing). Several accounts of one vendor can be signed in side by side, up to 50 accounts in total. If accounts have the same name, the page adds the first 8 characters of their ID. Accounts of a vendor that this release does not know keep a page under the same address, where they can be disconnected and removed. Old links to `/accounts` lead to this section.
+
+**Custom Headers.** OAuth vendors with inference routes pre-populate their built-in request headers in plaintext inside **Custom Headers**. Admins can edit values, remove built-in headers, add custom headers, or **Reset** back to built-in defaults. Only the diff (`overrides` and `deleted`) is stored per vendor so untouched defaults track future releases; security-sensitive headers (auth, cookies, host, framing, forwarding, `X-Ting-`, and billing-fence headers on Google AI Ultra) remain blocked.
 
 ## Risk notice
 

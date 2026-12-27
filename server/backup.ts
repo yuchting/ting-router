@@ -152,6 +152,9 @@ function assertProviderContent(db: DatabaseSync): void {
     check("provider base URL", () => parseUpstreamUrl(row.base_url).href === row.base_url);
     check("provider credential", () => [row.secret, row.headers].every((value) => value === null || isSealed(value)));
   }
+  for (const { secret } of db.prepare("SELECT secret FROM provider_connections WHERE secret IS NOT NULL").iterate()) {
+    check("provider connection credential", () => isSealed(secret));
+  }
   for (const { secret } of db.prepare("SELECT secret FROM vendor_apps WHERE secret IS NOT NULL").iterate()) check("secret of a registered application", () => isSealed(secret));
   for (const row of db.prepare("SELECT alias, upstream_model FROM provider_models").iterate()) {
     check("model alias", () => isModelAlias(row.alias));

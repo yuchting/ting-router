@@ -78,7 +78,7 @@ export class SecretStore {
     return this.db
       .prepare(
         `SELECT DISTINCT lower(hex(substr(value, 2, 8))) AS id FROM (
-          SELECT secret AS value FROM providers UNION ALL SELECT headers FROM providers UNION ALL SELECT credential FROM egress
+          SELECT secret AS value FROM providers UNION ALL SELECT secret FROM provider_connections UNION ALL SELECT headers FROM providers UNION ALL SELECT credential FROM egress
           UNION ALL SELECT credential FROM accounts UNION ALL SELECT secret FROM vendor_apps
         ) WHERE length(value) > ${HEADER} AND substr(value, 1, 1) = x'01'`,
       )

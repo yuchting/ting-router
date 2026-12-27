@@ -182,6 +182,44 @@ export const SCHEMA_5 = `
     BEGIN SELECT RAISE(ABORT, 'a price version cannot be changed'); END;
   `;
 
+/** Added in schema version 6, frozen before schema version 7. */
+export const SCHEMA_6 = `
+  CREATE TABLE vendor_apps (
+    vendor TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    secret BLOB,
+    callback TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE accounts (
+    id TEXT PRIMARY KEY,
+    vendor TEXT NOT NULL,
+    label TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    callback TEXT,
+    subject TEXT,
+    identity TEXT,
+    status TEXT NOT NULL CHECK (status IN ('active', 'authentication_required')),
+    problem TEXT,
+    credential BLOB,
+    renewable INTEGER NOT NULL CHECK (renewable IN (0, 1)),
+    expires_at INTEGER,
+    checked_at INTEGER,
+    renewing_until INTEGER NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CHECK ((status = 'active') = (credential IS NOT NULL)),
+    CHECK (renewable = 0 OR credential IS NOT NULL),
+    UNIQUE (vendor, client_id, subject)
+  ) STRICT;
+  CREATE TABLE provider_accounts (
+    provider_id TEXT PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL REFERENCES accounts(id)
+  ) STRICT;
+  CREATE INDEX provider_accounts_by_account ON provider_accounts (account_id);
+  `;
+
 export const PHASE_1 = { password: "synthetic-password-1", key: "tr_synthetic-phase-1-key", revokedKey: "tr_synthetic-phase-1-revoked", session: "p".repeat(43), publicUrl: "https://example.com/ting" };
 
 export async function createPhase1Database(path: string): Promise<void> {

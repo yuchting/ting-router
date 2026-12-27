@@ -10,11 +10,11 @@ import { Providers } from "../../server/providers.ts";
 import { SessionBindings } from "../../server/session-bindings.ts";
 import { ApiKeys } from "../../server/api-keys.ts";
 import { backupDatabase, restoreDatabase } from "../../server/backup.ts";
-import { openDatabase, RESTORED_TABLES } from "../../server/database.ts";
+import { openDatabase, LATEST_VERSION, RESTORED_TABLES } from "../../server/database.ts";
 import { Pricing } from "../../server/pricing.ts";
 import { PublicUrlSetting } from "../../server/public-url.ts";
 import { SecretStore } from "../../server/secret-store.ts";
-import { createPhase1Database, PHASE_1, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5 } from "../support/phase1-database.ts";
+import { createPhase1Database, PHASE_1, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5, SCHEMA_6 } from "../support/phase1-database.ts";
 import { tempDir } from "../support/temp.ts";
 
 const ACCEPT = { acceptCredentialRollback: true };
@@ -48,7 +48,7 @@ test("a phase 1 database is upgraded in place and keeps its data", async () => {
   await createPhase1Database(file);
   const db = openDatabase(file);
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 6);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, LATEST_VERSION);
     assert.equal(new AdminAuth(db).findSession([PHASE_1.session]), PHASE_1.session, "an in-place upgrade keeps sessions");
     await assertPhase1Data(db);
     addProvider(db);
@@ -325,7 +325,7 @@ test("a phase 3 database gets prices and keeps everything; its backups restore, 
   copyFileSync(phase3, file);
   const db = openDatabase(file);
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 6);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, LATEST_VERSION);
     assert.equal(new AdminAuth(db).findSession([PHASE_1.session]), PHASE_1.session);
     await assertPhase1Data(db);
     assert.deepEqual(["combos", "combo_candidates", "session_bindings", "provider_models", "price_templates"].map((table) => db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n), [1, 1, 1, 2, 0]);
@@ -364,11 +364,12 @@ test("a phase 4 database gets accounts and keeps everything; its backups restore
   const db = openDatabase(file);
   const count = (table: string) => db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n;
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 6);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, LATEST_VERSION);
     assert.equal(new AdminAuth(db).findSession([PHASE_1.session]), PHASE_1.session);
     await assertPhase1Data(db);
     assert.deepEqual(["providers", "provider_models", "price_versions", "accounts", "vendor_apps"].map(count), [1, 2, 1, 0, 0]);
-    db.exec(`INSERT INTO accounts VALUES ('${P}', 'chatgpt', 'Mine', 'oaiapp_1', 'http://127.0.0.1:9175/oauth-callback', 'user-1', 'a@example.com', 'active', NULL, ${SEALED}, 1, 5, 1, 7, 3, 1, 1);
+    db.exec(`DELETE FROM provider_connections WHERE provider_id = 'p1';
+      INSERT INTO accounts VALUES ('${P}', 'chatgpt', 'Mine', 'oaiapp_1', 'http://127.0.0.1:9175/oauth-callback', 'user-1', 'a@example.com', 'active', NULL, ${SEALED}, 1, 5, 1, 7, 3, 1, 1);
       INSERT INTO vendor_apps VALUES ('synthetic', 'client', ${SEALED}, 'https://example.com/ting/oauth-callback', 1); INSERT INTO provider_accounts VALUES ('p1', '${P}')`);
     const saved = join(dir.path, "saved.db");
     await backupDatabase(file, saved);
@@ -389,6 +390,60 @@ test("a phase 4 database gets accounts and keeps everything; its backups restore
       await assert.rejects(restoreDatabase(path, file, ACCEPT), /content is invalid|foreign key/, sql);
     }
     assert.equal(count("accounts"), 1);
+  } finally {
+    db.close();
+  }
+});
+
+test("a schema 6 database upgrades to schema 7: custom providers get a default connection while account providers do not", async () => {
+  const schema6 = join(dir.path, "schema6.db");
+  await createPhase2Database(schema6);
+  const raw = new DatabaseSync(schema6);
+  raw.exec(SCHEMA_4);
+  raw.exec(SCHEMA_5);
+  raw.exec(SCHEMA_6);
+  raw.exec("PRAGMA user_version = 6");
+  raw.exec(`INSERT INTO providers VALUES ('p-acct', 'acct-provider', 1, 'openai-responses', 'https://api.openai.com/v1', NULL, NULL, 2, 2);
+    INSERT INTO accounts VALUES ('${P}', 'codex', 'Mine', 'client', NULL, 'user-1', 'a@example.com', 'authentication_required', NULL, NULL, 0, NULL, NULL, 0, 1, 1, 1);
+    INSERT INTO provider_accounts VALUES ('p-acct', '${P}');
+    UPDATE providers SET secret = ${SEALED} WHERE id = 'p1'`);
+  raw.close();
+  copyFileSync(schema6, file);
+  const db = openDatabase(file);
+  try {
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, LATEST_VERSION);
+    const conns = db.prepare("SELECT provider_id, name, enabled, position, secret FROM provider_connections").all();
+    assert.equal(conns.length, 1);
+    assert.equal(conns[0]!.provider_id, "p1");
+    assert.equal(conns[0]!.name, "default");
+    assert.equal(conns[0]!.enabled, 1);
+    assert.equal(conns[0]!.position, 0);
+    assert.ok(conns[0]!.secret instanceof Uint8Array);
+    db.prepare("INSERT INTO provider_routing VALUES ('p1', 1, 5)").run();
+    db.prepare("INSERT INTO vendor_headers VALUES ('codex', ?, 5)").run(JSON.stringify({ overrides: { "X-Custom": "1" }, deleted: ["originator"] }));
+    const saved = join(dir.path, "schema7.db");
+    await backupDatabase(file, saved);
+    await restoreDatabase(schema6, file, ACCEPT);
+    assert.equal(db.prepare("SELECT count(*) n FROM provider_routing").get()?.n, 0);
+    assert.equal(db.prepare("SELECT count(*) n FROM vendor_headers").get()?.n, 0);
+    await restoreDatabase(saved, file, ACCEPT);
+    assert.equal(db.prepare("SELECT round_robin FROM provider_routing WHERE provider_id = 'p1'").get()?.round_robin, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM vendor_headers WHERE vendor = 'codex'").get()?.n, 1);
+    for (const [index, sql] of [
+      "UPDATE provider_connections SET name = ''",
+      "UPDATE provider_connections SET secret = x'00'",
+      `INSERT INTO provider_connections VALUES ('${M1}', 'p-acct', 'bad', 1, 0, NULL, 1, 1)`,
+      "INSERT INTO provider_routing VALUES ('p-acct', 1, 1)",
+      `UPDATE vendor_headers SET headers = '{"overrides":{"Authorization":"x"},"deleted":[]}'`,
+      `UPDATE vendor_headers SET headers = '{"bad":true}'`,
+    ].entries()) {
+      const path = join(dir.path, `damaged-v7-${index}.db`);
+      copyFileSync(saved, path);
+      const damaged = new DatabaseSync(path, { enableForeignKeyConstraints: false });
+      damaged.exec(sql);
+      damaged.close();
+      await assert.rejects(restoreDatabase(path, file, ACCEPT), /content is invalid/, sql);
+    }
   } finally {
     db.close();
   }

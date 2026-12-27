@@ -1,9 +1,15 @@
 import type { IncomingHttpHeaders } from "node:http";
 import { AppError } from "./errors.ts";
+import type { VendorHeaderEntry } from "../shared/account-types.ts";
 import { PROVIDER_LIMITS, type EffectiveHeader, type ManagedHeader, type Protocol } from "../shared/provider-types.ts";
 
 export interface ManagedHeaderValue extends ManagedHeader {
   value: string;
+}
+
+export interface VendorHeaderConfig {
+  overrides: Record<string, string>;
+  deleted: string[];
 }
 
 /** Everything header resolution needs to know about a provider. */
@@ -125,4 +131,109 @@ export function parseManagedHeaders(input: unknown, stored: readonly ManagedHead
 
 function invalid(message: string): AppError {
   return new AppError(422, "invalid_header", message);
+}
+
+// Security/auth/framing/forwarding headers that even OAuth vendor customization must never override.
+const VENDOR_BLOCKED_HEADERS = new Set([
+  "authorization", "x-api-key", "api-key", "cookie", "cookie2", "set-cookie", "host", "content-length", "content-type", "content-encoding", "transfer-encoding",
+  "connection", "keep-alive", "te", "trailer", "upgrade", "http2-settings", "expect", "accept", "accept-encoding", "forwarded", "via", "x-real-ip", "origin", "referer",
+]);
+const VENDOR_BLOCKED_PREFIXES = ["proxy-", "x-forwarded-", "x-ting-", "sec-"];
+const GOOGLE_ULTRA_BLOCKED_HEADERS = new Set(["x-goog-api-key", "x-goog-user-project", "dpop"]);
+const VENDOR_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
+
+function assertVendorHeaderName(rawName: unknown, vendorId?: string): { name: string; lower: string } {
+  const name = typeof rawName === "string" ? rawName.trim() : "";
+  if (!VENDOR_NAME.test(name)) throw invalid("A header name contains characters that are not allowed.");
+  const lower = name.toLowerCase();
+  const ultraBlocked = vendorId === "google-ai-ultra" && GOOGLE_ULTRA_BLOCKED_HEADERS.has(lower);
+  if (VENDOR_BLOCKED_HEADERS.has(lower) || VENDOR_BLOCKED_PREFIXES.some((prefix) => lower.startsWith(prefix)) || ultraBlocked) {
+    throw new AppError(422, "reserved_header", `The header "${lower}" cannot be customized.`);
+  }
+  return { name, lower };
+}
+
+function assertVendorHeaderValue(name: string, rawValue: unknown): string {
+  const value = typeof rawValue === "string" ? rawValue.trim() : "";
+  if (value.length < 1 || value.length > PROVIDER_LIMITS.headerValue || !VALUE.test(value)) {
+    throw invalid(`Enter a value for "${name}" with 1 to ${PROVIDER_LIMITS.headerValue} printable ASCII characters.`);
+  }
+  return value;
+}
+
+/** Validates user-submitted vendor headers and stores only the diff against built-in defaults. */
+export function parseVendorHeaderOverrides(vendorId: string, input: unknown, defaults: readonly VendorHeaderEntry[]): VendorHeaderConfig {
+  if (!Array.isArray(input) || input.length > PROVIDER_LIMITS.headers) {
+    throw invalid(`Send a list of at most ${PROVIDER_LIMITS.headers} headers.`);
+  }
+  const defaultMap = new Map(defaults.map((entry) => [entry.name.toLowerCase(), entry]));
+  const seen = new Set<string>();
+  const overrides: Record<string, string> = {};
+  for (const rawEntry of input as unknown[]) {
+    const entry = (typeof rawEntry === "object" && rawEntry !== null ? rawEntry : {}) as Record<string, unknown>;
+    const { name, lower } = assertVendorHeaderName(entry.name, vendorId);
+    if (seen.has(lower)) throw invalid(`The header "${lower}" is listed twice.`);
+    seen.add(lower);
+    const value = assertVendorHeaderValue(name, entry.value);
+    const builtIn = defaultMap.get(lower);
+    if (!builtIn || builtIn.value !== value) overrides[name] = value;
+  }
+  const deleted = [...defaultMap.keys()].filter((lower) => !seen.has(lower)).sort();
+  return { overrides, deleted };
+}
+
+/** Validates a stored JSON vendor_headers document. Throws on invalid shape or blocked headers. */
+export function parseStoredVendorHeaders(raw: unknown, vendorId?: string): VendorHeaderConfig {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw invalid("Invalid stored vendor headers.");
+  const record = raw as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length !== 2 || !Object.hasOwn(record, "overrides") || !Object.hasOwn(record, "deleted")) {
+    throw invalid("Invalid stored vendor headers.");
+  }
+  const { overrides: rawOverrides, deleted: rawDeleted } = record;
+  if (typeof rawOverrides !== "object" || rawOverrides === null || Array.isArray(rawOverrides) || !Array.isArray(rawDeleted)) {
+    throw invalid("Invalid stored vendor headers.");
+  }
+  const overrideEntries = Object.entries(rawOverrides as Record<string, unknown>);
+  if (overrideEntries.length > PROVIDER_LIMITS.headers || rawDeleted.length > PROVIDER_LIMITS.headers) {
+    throw invalid("Too many stored vendor headers.");
+  }
+  const seenOverrides = new Set<string>();
+  const overrides: Record<string, string> = {};
+  for (const [rawName, rawValue] of overrideEntries) {
+    const { name, lower } = assertVendorHeaderName(rawName, vendorId);
+    if (seenOverrides.has(lower)) throw invalid("Duplicate stored vendor header.");
+    seenOverrides.add(lower);
+    overrides[name] = assertVendorHeaderValue(name, rawValue);
+  }
+  const seenDeleted = new Set<string>();
+  const deleted: string[] = [];
+  for (const rawName of rawDeleted as unknown[]) {
+    const { name, lower } = assertVendorHeaderName(rawName, vendorId);
+    if (name !== lower || seenDeleted.has(lower) || seenOverrides.has(lower)) throw invalid("Invalid deleted vendor header.");
+    seenDeleted.add(lower);
+    deleted.push(lower);
+  }
+  return { overrides, deleted };
+}
+
+/** Merges built-in vendor defaults with a stored diff config for UI display. */
+export function resolveVendorHeaderList(defaults: readonly VendorHeaderEntry[], config: VendorHeaderConfig | null): VendorHeaderEntry[] {
+  if (!config) return defaults.map((entry) => ({ ...entry }));
+  const deleted = new Set(config.deleted.map((name) => name.toLowerCase()));
+  const remaining = new Map(Object.entries(config.overrides).map(([name, value]) => [name.toLowerCase(), { name, value }]));
+  const result: VendorHeaderEntry[] = [];
+  for (const entry of defaults) {
+    const lower = entry.name.toLowerCase();
+    if (deleted.has(lower)) continue;
+    const override = remaining.get(lower);
+    if (override) {
+      result.push({ name: entry.name, value: override.value });
+      remaining.delete(lower);
+    } else {
+      result.push({ ...entry });
+    }
+  }
+  for (const extra of remaining.values()) result.push(extra);
+  return result;
 }

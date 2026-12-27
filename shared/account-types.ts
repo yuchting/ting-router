@@ -48,6 +48,11 @@ export interface AppRegistration {
   callbackCurrent: boolean;
 }
 
+export interface VendorHeaderEntry {
+  name: string;
+  value: string;
+}
+
 /** The part of a vendor that can be used in this release. */
 export interface VendorSignIn {
   flows: FlowKind[];
@@ -71,6 +76,9 @@ export interface VendorSignIn {
   revocable: boolean;
   /** The vendor's own page for usage and access. */
   manageUrl: string | null;
+  defaultHeaders: VendorHeaderEntry[];
+  customHeaders: VendorHeaderEntry[];
+  hasCustomHeaders: boolean;
 }
 
 export interface Vendor extends VendorInfo {

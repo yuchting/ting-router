@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { describeHeaders, outboundHeaders, parseManagedHeaders } from "../../server/outbound-headers.ts";
+import { describeHeaders, outboundHeaders, parseManagedHeaders, parseStoredVendorHeaders, parseVendorHeaderOverrides, resolveVendorHeaderList } from "../../server/outbound-headers.ts";
+import { applyVendorHeaderConfig, defaultVendorHeaders } from "../../server/inference/vendor-routes.ts";
 
 const code = (expected: string) => (error: unknown) => (error as { code?: string }).code === expected;
 const KEY = "sk-synthetic-provider";
@@ -77,4 +78,52 @@ test("the description matches what is sent and never contains entered values", (
   assert.equal(described.find((header) => header.name === "x-team")?.source, "managed");
   assert.equal(described.find((header) => header.name === "x-api-key")?.source, "protected");
   assert.equal(described.find((header) => header.name === "anthropic-beta")?.source, "client");
+});
+
+test("vendor custom headers diff against defaults, allow editing/deleting built-ins, and block security headers", () => {
+  const defaults = defaultVendorHeaders("codex");
+  assert.ok(defaults.some((entry) => entry.name === "originator" && entry.value === "codex_cli_rs"));
+  assert.ok(defaults.some((entry) => entry.name === "User-Agent"));
+  assert.ok(defaults.some((entry) => entry.name === "version"));
+
+  // Unchanged defaults produce an empty diff.
+  assert.deepEqual(parseVendorHeaderOverrides("codex", defaults, defaults), { overrides: {}, deleted: [] });
+
+  // Edit User-Agent, delete originator, add X-Custom.
+  const config = parseVendorHeaderOverrides("codex", [
+    { name: "User-Agent", value: "custom-codex/9.9.9" },
+    { name: "version", value: defaults.find((entry) => entry.name === "version")!.value },
+    { name: "X-Custom", value: "hello" },
+  ], defaults);
+  assert.deepEqual(config, {
+    overrides: { "User-Agent": "custom-codex/9.9.9", "X-Custom": "hello" },
+    deleted: ["originator"],
+  });
+
+  // Stored config round-trips validation.
+  assert.deepEqual(parseStoredVendorHeaders(config, "codex"), config);
+
+  // Display list merges overrides, omits deleted, and appends custom entries.
+  assert.deepEqual(resolveVendorHeaderList(defaults, config), [
+    { name: "User-Agent", value: "custom-codex/9.9.9" },
+    { name: "version", value: defaults.find((entry) => entry.name === "version")!.value },
+    { name: "X-Custom", value: "hello" },
+  ]);
+
+  // Runtime map removes deleted built-in and applies overrides case-insensitively.
+  assert.deepEqual(
+    applyVendorHeaderConfig({ "user-agent": "old", originator: "codex_cli_rs", version: "1", "chatgpt-account-id": "acct" }, config),
+    { version: "1", "chatgpt-account-id": "acct", "user-agent": "custom-codex/9.9.9", "x-custom": "hello" },
+  );
+
+  // Blocked security headers are refused across vendors, and Google AI Ultra blocks billing-fence headers.
+  for (const name of ["Authorization", "X-API-Key", "Cookie", "Host", "Content-Length", "Content-Type", "X-Forwarded-For", "X-Ting-Session-Id", "Proxy-Authorization", "Sec-Fetch-Site"]) {
+    assert.throws(() => parseVendorHeaderOverrides("codex", [{ name, value: "x" }], defaults), code("reserved_header"), name);
+  }
+  for (const name of ["X-Goog-Api-Key", "X-Goog-User-Project", "DPoP"]) {
+    assert.throws(() => parseVendorHeaderOverrides("google-ai-ultra", [{ name, value: "x" }], defaultVendorHeaders("google-ai-ultra")), code("reserved_header"), name);
+  }
+  assert.throws(() => parseVendorHeaderOverrides("codex", [{ name: "x-a", value: "1" }, { name: "X-A", value: "2" }], defaults), code("invalid_header"));
+  assert.throws(() => parseStoredVendorHeaders({ overrides: {}, deleted: ["originator"], extra: 1 }, "codex"), code("invalid_header"));
+  assert.throws(() => parseStoredVendorHeaders({ overrides: { "x-a": "1" }, deleted: ["x-a"] }, "codex"), code("invalid_header"));
 });

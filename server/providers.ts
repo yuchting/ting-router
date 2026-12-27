@@ -7,7 +7,7 @@ import { describeHeaders, parseManagedHeaders, type HeaderOwner, type ManagedHea
 import type { SecretStore } from "./secret-store.ts";
 import { assertReachable, parseUpstreamUrl, type UpstreamUrl } from "./upstream-url.ts";
 import { accountTag } from "../shared/account-types.ts";
-import { isModelAlias, isUpstreamModel, PROVIDER_FORMATS, PROVIDER_LIMITS, type ModelMapping, type Protocol, type Provider, type ProviderAccount, type ReplacedModels } from "../shared/provider-types.ts";
+import { isModelAlias, isUpstreamModel, PROVIDER_FORMATS, PROVIDER_LIMITS, type ModelMapping, type Protocol, type Provider, type ProviderAccount, type ProviderConnection, type ReplacedModels } from "../shared/provider-types.ts";
 
 /** A provider with decrypted credentials. Never serialize it or put it in a log. */
 export interface ProviderTarget extends HeaderOwner {
@@ -32,6 +32,8 @@ type Row = Record<string, SQLOutputValue>;
 
 /** SQL for: the provider "p" uses an account that this release cannot use. ?1 is the JSON list of usable vendors. */
 const BLOCKED = "EXISTS (SELECT 1 FROM provider_accounts l JOIN accounts a ON a.id = l.account_id WHERE l.provider_id = p.id AND a.vendor NOT IN (SELECT value FROM json_each(?1)))";
+/** SQL for: custom provider "p" has no connections table rows (legacy fixture) or at least one enabled connection. */
+const HAS_ENABLED_CONN = "(NOT EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.provider_id = p.id) OR EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.provider_id = p.id AND pc.enabled = 1))";
 
 export class Providers {
   private readonly db: DatabaseSync;
@@ -39,6 +41,7 @@ export class Providers {
   private readonly privateOrigins: ReadonlySet<string>;
   private readonly accountVendors: ReadonlySet<string>;
   private readonly now: () => number;
+  private readonly rrCursor = new Map<string, number>();
 
   /** Providers with an account of any vendor outside accountVendors are never listed or used. */
   constructor(db: DatabaseSync, secrets: SecretStore, privateOrigins: ReadonlySet<string>, accountVendors: ReadonlySet<string> = new Set(), now: () => number = Date.now) {
@@ -69,7 +72,7 @@ export class Providers {
 
   resolveAlias(alias: string): ResolvedModel | null {
     const row = this.db
-      .prepare("SELECT p.*, m.id AS model_id, m.upstream_model FROM provider_models m JOIN providers p ON p.id = m.provider_id WHERE m.alias = ?2 AND p.enabled = 1 AND NOT " + BLOCKED)
+      .prepare(`SELECT p.*, m.id AS model_id, m.upstream_model FROM provider_models m JOIN providers p ON p.id = m.provider_id WHERE m.alias = ?2 AND p.enabled = 1 AND NOT ${BLOCKED} AND ${HAS_ENABLED_CONN}`)
       .get(this.usableVendors(), alias);
     return row ? this.openModel(row) : null;
   }
@@ -91,9 +94,9 @@ export class Providers {
   publicModels(): { alias: string; createdAt: number }[] {
     const candidates = "FROM combo_candidates x JOIN provider_models m ON m.id = x.model_id JOIN providers p ON p.id = m.provider_id WHERE x.combo_id = c.id";
     return this.db
-      .prepare(`SELECT m.alias AS alias, m.created_at AS createdAt FROM provider_models m JOIN providers p ON p.id = m.provider_id WHERE p.enabled = 1 AND NOT ${BLOCKED}
+      .prepare(`SELECT m.alias AS alias, m.created_at AS createdAt FROM provider_models m JOIN providers p ON p.id = m.provider_id WHERE p.enabled = 1 AND NOT ${BLOCKED} AND ${HAS_ENABLED_CONN}
           UNION ALL SELECT alias, created_at FROM combos c WHERE enabled = 1
-            AND (NOT EXISTS (SELECT 1 ${candidates} AND ${BLOCKED}) OR EXISTS (SELECT 1 ${candidates} AND p.enabled = 1 AND NOT ${BLOCKED})) ORDER BY alias`,
+            AND (NOT EXISTS (SELECT 1 ${candidates} AND ${BLOCKED}) OR EXISTS (SELECT 1 ${candidates} AND p.enabled = 1 AND NOT ${BLOCKED} AND ${HAS_ENABLED_CONN})) ORDER BY alias`,
       )
       .all(this.usableVendors()) as unknown as { alias: string; createdAt: number }[];
   }
@@ -110,9 +113,13 @@ export class Providers {
     return transaction(this.db, () => {
       this.assertRoom();
       this.assertNameFree(name, id);
+      const sealedKey = this.sealKey(id, url, apiKey);
       this.db
         .prepare("INSERT INTO providers (id, name, enabled, format, base_url, secret, headers, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(id, name, enabled, format, url.href, this.sealKey(id, url, apiKey), this.sealHeaders(id, url, headers), now, now);
+        .run(id, name, enabled, format, url.href, sealedKey, this.sealHeaders(id, url, headers), now, now);
+      this.db
+        .prepare("INSERT INTO provider_connections (id, provider_id, name, enabled, position, secret, created_at, updated_at) VALUES (?, ?, 'default', 1, 0, ?, ?, ?)")
+        .run(randomUUID(), id, sealedKey, now, now);
       return this.get(id);
     });
   }
@@ -192,7 +199,7 @@ export class Providers {
   update(id: string, input: Record<string, unknown>): Provider {
     return transaction(this.db, () => {
       const row = this.row(id);
-      if (this.accountOf(id) !== null && ["format", "baseUrl", "apiKey", "headers"].some((field) => input[field] !== undefined)) {
+      if (this.accountOf(id) !== null && ["format", "baseUrl", "apiKey", "headers", "roundRobin", "connections"].some((field) => input[field] !== undefined)) {
         throw new AppError(409, "provider_uses_account", "The address, format and credential of this provider come from its account.");
       }
       const name = input.name === undefined ? String(row.name) : parseName(input.name);
@@ -202,21 +209,229 @@ export class Providers {
       const url = input.baseUrl === undefined || input.baseUrl === before.href ? before : this.parseUrl(input.baseUrl);
       this.assertNameFree(name, id);
 
-      // Credentials belong to the origin they were entered for.
+      const now = this.now();
+      const existingConns = this.accountOf(id) === null ? this.connectionRows(id) : [];
+      const hasSecret = existingConns.length > 0 ? existingConns.some((conn) => conn.secret !== null) : row.secret !== null;
       const moved = url.origin !== before.origin;
-      if (moved && ((row.secret !== null && input.apiKey === undefined) || (row.headers !== null && !hasAllValues(input.headers)))) {
+      if (moved && row.headers !== null && !hasAllValues(input.headers)) {
         throw new AppError(422, "credentials_required", "The host changed. Enter the API key and all header values again, or remove them.");
       }
-      const secret = input.apiKey === undefined ? (row.secret as Uint8Array | null) : this.sealKey(id, url, parseApiKey(input.apiKey));
+      let secret = row.secret as Uint8Array | null;
+      if (this.accountOf(id) === null && input.connections !== undefined) {
+        if (!Array.isArray(input.connections)) throw new AppError(400, "invalid_field", '"connections" must be a list.');
+        const byId = new Map(existingConns.map((conn) => [String(conn.id), conn]));
+        const seen = new Set<string>();
+        const kept: { row: Row; apiKey: string | null }[] = [];
+        for (const rawEntry of input.connections as unknown[]) {
+          const entry = (typeof rawEntry === "object" && rawEntry !== null ? rawEntry : {}) as Record<string, unknown>;
+          const connId = typeof entry.id === "string" ? entry.id : "";
+          const match = byId.get(connId);
+          if (!match || seen.has(connId)) throw new AppError(422, "invalid_connection", "Unknown or duplicate connection ID.");
+          if (!Object.hasOwn(entry, "apiKey") || entry.apiKey === undefined) {
+            throw new AppError(422, "credentials_required", "The host changed. Enter the API key for each connection again, or remove it.");
+          }
+          seen.add(connId);
+          kept.push({ row: match, apiKey: parseApiKey(entry.apiKey) });
+        }
+        const del = this.db.prepare("DELETE FROM provider_connections WHERE id = ?");
+        for (const conn of existingConns) {
+          if (!seen.has(String(conn.id))) del.run(conn.id!);
+        }
+        const updateConn = this.db.prepare("UPDATE provider_connections SET secret = ?, position = ?, updated_at = ? WHERE id = ?");
+        for (const [index, { row: conn }] of kept.entries()) updateConn.run(conn.secret as Uint8Array | null, index + 1_000, now, conn.id!);
+        for (const [index, { row: conn, apiKey }] of kept.entries()) updateConn.run(this.sealKey(id, url, apiKey), index, now, conn.id!);
+        secret = kept.length > 0 ? this.sealKey(id, url, kept[0]!.apiKey) : null;
+      } else if (moved) {
+        if (existingConns.length > 1 && hasSecret) {
+          throw new AppError(422, "credentials_required", "The host changed. Enter the API key for each connection again, or remove them.");
+        }
+        if (hasSecret && input.apiKey === undefined) {
+          throw new AppError(422, "credentials_required", "The host changed. Enter the API key and all header values again, or remove them.");
+        }
+        if (input.apiKey !== undefined) {
+          secret = this.sealKey(id, url, parseApiKey(input.apiKey));
+          if (existingConns.length === 1) {
+            this.db.prepare("UPDATE provider_connections SET secret = ?, updated_at = ? WHERE id = ?").run(secret, now, existingConns[0]!.id!);
+          }
+        }
+      } else if (input.apiKey !== undefined) {
+        secret = this.sealKey(id, url, parseApiKey(input.apiKey));
+        if (this.accountOf(id) === null) {
+          if (existingConns.length === 0) {
+            this.db
+              .prepare("INSERT INTO provider_connections (id, provider_id, name, enabled, position, secret, created_at, updated_at) VALUES (?, ?, 'default', 1, 0, ?, ?, ?)")
+              .run(randomUUID(), id, secret, now, now);
+          } else {
+            this.db.prepare("UPDATE provider_connections SET secret = ?, updated_at = ? WHERE id = ?").run(secret, now, existingConns[0]!.id!);
+          }
+        }
+      }
       let headers = row.headers as Uint8Array | null;
       if (input.headers !== undefined) {
         const keepsValues = !hasAllValues(input.headers);
         headers = this.sealHeaders(id, url, parseManagedHeaders(input.headers, keepsValues ? this.openHeaders(row, before) : []));
       }
+      if (input.roundRobin !== undefined) {
+        if (typeof input.roundRobin !== "boolean") throw new AppError(400, "invalid_field", '"roundRobin" must be a boolean.');
+        this.db
+          .prepare("INSERT INTO provider_routing (provider_id, round_robin, updated_at) VALUES (?, ?, ?) ON CONFLICT (provider_id) DO UPDATE SET round_robin = excluded.round_robin, updated_at = excluded.updated_at")
+          .run(id, input.roundRobin ? 1 : 0, now);
+      }
       this.db
         .prepare("UPDATE providers SET name = ?, enabled = ?, format = ?, base_url = ?, secret = ?, headers = ?, updated_at = ? WHERE id = ?")
-        .run(name, enabled, format, url.href, secret, headers, this.now(), id);
+        .run(name, enabled, format, url.href, secret, headers, now, id);
       return this.get(id);
+    });
+  }
+
+  addConnection(providerId: string, input: Record<string, unknown>): { provider: Provider; connection: ProviderConnection } {
+    return transaction(this.db, () => {
+      const row = this.row(providerId);
+      this.assertCustom(providerId);
+      const name = parseConnectionName(input.name);
+      const enabled = parseEnabled(input.enabled ?? true);
+      const apiKey = parseApiKey(input.apiKey ?? null);
+      const url = parseUpstreamUrl(row.base_url);
+      const existing = this.connectionRows(providerId);
+      if (existing.length >= PROVIDER_LIMITS.connections) {
+        throw new AppError(409, "too_many_connections", `At most ${PROVIDER_LIMITS.connections} connections can exist per provider.`);
+      }
+      const id = randomUUID();
+      const now = this.now();
+      const sealed = this.sealKey(providerId, url, apiKey);
+      this.db
+        .prepare("INSERT INTO provider_connections (id, provider_id, name, enabled, position, secret, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(id, providerId, name, enabled, existing.length, sealed, now, now);
+      this.syncPrimarySecret(providerId, now);
+      const provider = this.get(providerId);
+      return { provider, connection: provider.connections.find((conn) => conn.id === id)! };
+    });
+  }
+
+  updateConnection(providerId: string, connectionId: string, input: Record<string, unknown>): { provider: Provider; connection: ProviderConnection } {
+    return transaction(this.db, () => {
+      const row = this.row(providerId);
+      this.assertCustom(providerId);
+      const existing = this.connectionRows(providerId);
+      const targetIndex = existing.findIndex((conn) => String(conn.id) === connectionId);
+      if (targetIndex === -1) throw connectionNotFound();
+      const current = existing[targetIndex]!;
+      const name = input.name === undefined ? String(current.name) : parseConnectionName(input.name);
+      const enabled = input.enabled === undefined ? Number(current.enabled) : parseEnabled(input.enabled);
+      const url = parseUpstreamUrl(row.base_url);
+      const secret = input.apiKey === undefined ? (current.secret as Uint8Array | null) : this.sealKey(providerId, url, parseApiKey(input.apiKey));
+      const now = this.now();
+      this.db
+        .prepare("UPDATE provider_connections SET name = ?, enabled = ?, secret = ?, updated_at = ? WHERE id = ?")
+        .run(name, enabled, secret, now, connectionId);
+      if (input.position !== undefined) {
+        const position = input.position;
+        if (typeof position !== "number" || !Number.isInteger(position) || position < 0 || position >= existing.length) {
+          throw new AppError(422, "invalid_position", "Choose a valid connection position.");
+        }
+        if (position !== targetIndex) {
+          const ordered = existing.map((conn) => String(conn.id));
+          ordered.splice(targetIndex, 1);
+          ordered.splice(position, 0, connectionId);
+          this.reindexConnections(ordered);
+        }
+      }
+      this.syncPrimarySecret(providerId, now);
+      const provider = this.get(providerId);
+      return { provider, connection: provider.connections.find((conn) => conn.id === connectionId)! };
+    });
+  }
+
+  removeConnection(providerId: string, connectionId: string): { provider: Provider } {
+    return transaction(this.db, () => {
+      this.row(providerId);
+      this.assertCustom(providerId);
+      if (this.db.prepare("DELETE FROM provider_connections WHERE id = ? AND provider_id = ?").run(connectionId, providerId).changes === 0) {
+        throw connectionNotFound();
+      }
+      const remaining = this.connectionRows(providerId).map((conn) => String(conn.id));
+      this.reindexConnections(remaining);
+      this.syncPrimarySecret(providerId, this.now());
+      return { provider: this.get(providerId) };
+    });
+  }
+
+  /** Decrypts a specific connection's credential for connection/model testing, even if disabled. */
+  connectionTarget(providerId: string, connectionId: string): ProviderTarget {
+    const row = this.row(providerId);
+    this.assertCustom(providerId);
+    const conn = this.db.prepare("SELECT * FROM provider_connections WHERE id = ? AND provider_id = ?").get(connectionId, providerId);
+    if (!conn) throw connectionNotFound();
+    const baseUrl = parseUpstreamUrl(row.base_url);
+    return {
+      id: providerId,
+      baseUrl,
+      format: row.format as Protocol,
+      apiKey: conn.secret === null ? null : this.secrets.open(conn.secret as Uint8Array, context("key", providerId, baseUrl)),
+      headers: this.openHeaders(row, baseUrl),
+    };
+  }
+
+  /** Adds one model immediately without replacing the rest of the provider's models. */
+  addModel(id: string, input: { upstreamModel: unknown; alias?: unknown }): { provider: Provider; model: ModelMapping } {
+    return transaction(this.db, () => this.addModelInTx(id, input));
+  }
+
+  /** Caller holds the write transaction (used by Accounts.addCustomModel to avoid nested BEGIN IMMEDIATE). */
+  addModelInTx(id: string, input: { upstreamModel: unknown; alias?: unknown }): { provider: Provider; model: ModelMapping } {
+    const upstreamModel = typeof input.upstreamModel === "string" ? input.upstreamModel.trim() : "";
+    if (!isUpstreamModel(upstreamModel)) throw new AppError(422, "invalid_models", "A model name needs 1 to 256 characters without control characters.");
+    const rawAlias = input.alias === undefined || input.alias === null || input.alias === "" ? null : input.alias;
+    if (rawAlias !== null && !isModelAlias(rawAlias)) {
+      throw new AppError(422, "invalid_models", "A public name needs 1 to 128 letters, digits or . _ : / @ + - and starts with a letter or digit.");
+    }
+    const row = this.row(id);
+    if (!this.isAvailable(id)) throw accountUnavailable();
+    const existing = this.db.prepare("SELECT 1 FROM provider_models WHERE provider_id = ? AND upstream_model = ?").get(id, upstreamModel);
+    if (existing) throw new AppError(409, "model_exists", `The model "${upstreamModel}" is already added.`);
+    const count = Number(this.db.prepare("SELECT count(*) AS total FROM provider_models WHERE provider_id = ?").get(id)?.total);
+    if (count >= PROVIDER_LIMITS.models) throw new AppError(409, "invalid_models", `At most ${PROVIDER_LIMITS.models} models can exist per provider.`);
+    const taken = new Set(this.db.prepare("SELECT alias FROM provider_models UNION ALL SELECT alias FROM combos").all().map((entry) => String(entry.alias)));
+    let alias: string;
+    if (rawAlias !== null) {
+      if (taken.has(rawAlias)) throw new AppError(409, "alias_taken", `The public name "${rawAlias}" is already in use.`);
+      alias = rawAlias;
+    } else {
+      alias = this.deriveSingleAlias(id, String(row.name), upstreamModel, taken);
+    }
+    const modelId = randomUUID();
+    this.db.prepare("INSERT INTO provider_models (id, alias, provider_id, upstream_model, created_at) VALUES (?, ?, ?, ?, ?)").run(modelId, alias, id, upstreamModel, this.now());
+    return { provider: this.get(id), model: { id: modelId, alias, upstreamModel } };
+  }
+
+  /** Appends any valid non-duplicate models up to the per-provider limit. */
+  addModelsBulk(id: string, upstreamModels: readonly string[]): { provider: Provider; added: number; omitted: number } {
+    return transaction(this.db, () => {
+      const row = this.row(id);
+      if (!this.isAvailable(id)) throw accountUnavailable();
+      const existing = new Set(this.db.prepare("SELECT upstream_model FROM provider_models WHERE provider_id = ?").all(id).map((entry) => String(entry.upstream_model)));
+      const taken = new Set(this.db.prepare("SELECT alias FROM provider_models UNION ALL SELECT alias FROM combos").all().map((entry) => String(entry.alias)));
+      const wanted = [...new Set(upstreamModels.map((model) => model.trim()).filter((model) => isUpstreamModel(model) && !existing.has(model)))];
+      const room = Math.max(0, PROVIDER_LIMITS.models - existing.size);
+      const insert = this.db.prepare("INSERT INTO provider_models (id, alias, provider_id, upstream_model, created_at) VALUES (?, ?, ?, ?, ?)");
+      for (const upstreamModel of wanted.slice(0, room)) {
+        const alias = this.deriveSingleAlias(id, String(row.name), upstreamModel, taken);
+        taken.add(alias);
+        insert.run(randomUUID(), alias, id, upstreamModel, this.now());
+      }
+      return { provider: this.get(id), added: Math.min(room, wanted.length), omitted: Math.max(0, wanted.length - room) };
+    });
+  }
+
+  /** Deletes one model immediately without rewriting sibling mappings. */
+  removeModel(id: string, modelId: string): { provider: Provider; removed: string } {
+    return transaction(this.db, () => {
+      this.row(id);
+      const existing = this.db.prepare("SELECT upstream_model FROM provider_models WHERE id = ? AND provider_id = ?").get(modelId, id);
+      if (!existing) throw new AppError(404, "not_found", "Model not found.");
+      if (!this.isAvailable(id)) throw accountUnavailable();
+      this.db.prepare("DELETE FROM provider_models WHERE id = ? AND provider_id = ?").run(modelId, id);
+      return { provider: this.get(id), removed: String(existing.upstream_model) };
     });
   }
 
@@ -285,10 +500,20 @@ export class Providers {
    * none of them is used without the credential its owner configured.
    */
   discardSecrets(): number {
-    const { changes } = this.db
-      .prepare("UPDATE providers SET secret = NULL, headers = NULL, enabled = 0, updated_at = ? WHERE secret IS NOT NULL OR headers IS NOT NULL")
-      .run(this.now());
-    return Number(changes);
+    const run = () => {
+      const now = this.now();
+      const affected = new Set(
+        this.db
+          .prepare("SELECT id FROM providers WHERE secret IS NOT NULL OR headers IS NOT NULL UNION SELECT DISTINCT provider_id AS id FROM provider_connections WHERE secret IS NOT NULL")
+          .all()
+          .map(({ id }) => String(id)),
+      );
+      this.db.prepare("UPDATE provider_connections SET secret = NULL, updated_at = ? WHERE secret IS NOT NULL").run(now);
+      const disable = this.db.prepare("UPDATE providers SET secret = NULL, headers = NULL, enabled = 0, updated_at = ? WHERE id = ?");
+      for (const id of affected) disable.run(now, id);
+      return affected.size;
+    };
+    return this.db.isTransaction ? run() : transaction(this.db, run);
   }
 
   private row(id: string): Row {
@@ -301,35 +526,99 @@ export class Providers {
     const id = String(row.id);
     const baseUrl = parseUpstreamUrl(row.base_url);
     const account = this.accountOf(id);
+    let apiKey: string | null;
+    if (account !== null) {
+      apiKey = null;
+    } else {
+      const connections = this.connectionRows(id);
+      if (connections.length === 0) {
+        apiKey = row.secret === null ? null : this.secrets.open(row.secret as Uint8Array, context("key", id, baseUrl));
+      } else {
+        const enabled = connections.filter((conn) => conn.enabled === 1);
+        if (enabled.length === 0) {
+          throw new AppError(503, "provider_unavailable", "All connections of this provider are disabled.");
+        }
+        const roundRobin = this.isRoundRobin(id);
+        let chosen = enabled[0]!;
+        if (roundRobin && enabled.length > 1) {
+          const cursor = this.rrCursor.get(id) ?? 0;
+          chosen = enabled[cursor % enabled.length]!;
+          this.rrCursor.set(id, (cursor + 1) >>> 0);
+        }
+        apiKey = chosen.secret === null ? null : this.secrets.open(chosen.secret as Uint8Array, context("key", id, baseUrl));
+      }
+    }
     return {
       id,
       ...(account === null ? {} : { account: { id: account.id } }),
       baseUrl,
       format: row.format as Protocol,
-      apiKey: row.secret === null ? null : this.secrets.open(row.secret as Uint8Array, context("key", id, baseUrl)),
+      apiKey,
       headers: this.openHeaders(row, baseUrl),
     };
   }
 
   private view(row: Row): Provider {
-    let owner: HeaderOwner = { format: row.format as Protocol, apiKey: row.secret === null ? null : "", headers: [] };
-    let credentialsReadable = true;
+    const id = String(row.id);
+    const baseUrl = parseUpstreamUrl(row.base_url);
+    const account = this.accountOf(id);
+    let headers: ManagedHeaderValue[] = [];
+    let headersReadable = true;
     try {
-      owner = this.open(row);
+      headers = this.openHeaders(row, baseUrl);
     } catch (error) {
       if (!(error instanceof AppError)) throw error;
-      credentialsReadable = false;
+      headersReadable = false;
     }
+    const connRows = account === null ? this.connectionRows(id) : [];
+    const connections: ProviderConnection[] = connRows.map((conn) => {
+      let readable = true;
+      if (conn.secret !== null) {
+        try {
+          this.secrets.open(conn.secret as Uint8Array, context("key", id, baseUrl));
+        } catch (error) {
+          if (!(error instanceof AppError)) throw error;
+          readable = false;
+        }
+      }
+      return {
+        id: String(conn.id),
+        name: String(conn.name),
+        enabled: conn.enabled === 1,
+        position: Number(conn.position),
+        hasApiKey: conn.secret !== null,
+        credentialsReadable: readable,
+        createdAt: Number(conn.created_at),
+        updatedAt: Number(conn.updated_at),
+      };
+    });
+    let legacySecretReadable = true;
+    if (account === null && connections.length === 0 && row.secret !== null) {
+      try {
+        this.secrets.open(row.secret as Uint8Array, context("key", id, baseUrl));
+      } catch (error) {
+        if (!(error instanceof AppError)) throw error;
+        legacySecretReadable = false;
+      }
+    }
+    const hasApiKey = connections.length > 0 ? connections.some((conn) => conn.hasApiKey) : row.secret !== null;
+    const credentialsReadable = headersReadable && (connections.length > 0 ? connections.every((conn) => conn.credentialsReadable) : legacySecretReadable);
+    const previewKey = connections.length > 0
+      ? ((connections.find((conn) => conn.enabled && conn.hasApiKey) ?? connections.find((conn) => conn.hasApiKey)) ? "" : null)
+      : row.secret === null ? null : "";
+    const owner: HeaderOwner = { format: row.format as Protocol, apiKey: previewKey, headers: headersReadable ? headers : [] };
     return {
-      id: String(row.id),
+      id,
       name: String(row.name),
       enabled: row.enabled === 1,
       format: owner.format,
       baseUrl: String(row.base_url),
-      account: this.accountOf(String(row.id)),
-      hasApiKey: row.secret !== null,
+      account,
+      hasApiKey,
       hasHeaders: row.headers !== null,
       credentialsReadable,
+      roundRobin: account === null && this.isRoundRobin(id),
+      connections,
       headers: owner.headers.map(({ name, mode }) => ({ name, mode })),
       effectiveHeaders: describeHeaders(owner),
       models: this.db
@@ -338,6 +627,53 @@ export class Providers {
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     };
+  }
+
+  private connectionRows(providerId: string): Row[] {
+    return this.db.prepare("SELECT * FROM provider_connections WHERE provider_id = ? ORDER BY position").all(providerId);
+  }
+
+  private isRoundRobin(providerId: string): boolean {
+    return this.db.prepare("SELECT round_robin FROM provider_routing WHERE provider_id = ?").get(providerId)?.round_robin === 1;
+  }
+
+  private reindexConnections(orderedIds: readonly string[]): void {
+    const stmt = this.db.prepare("UPDATE provider_connections SET position = ? WHERE id = ?");
+    for (const [index, connId] of orderedIds.entries()) stmt.run(index + 1_000, connId);
+    for (const [index, connId] of orderedIds.entries()) stmt.run(index, connId);
+  }
+
+  private syncPrimarySecret(providerId: string, now: number): void {
+    const first = this.db.prepare("SELECT secret FROM provider_connections WHERE provider_id = ? ORDER BY position LIMIT 1").get(providerId);
+    const secret = first ? (first.secret as Uint8Array | null) : null;
+    this.db.prepare("UPDATE providers SET secret = ?, updated_at = ? WHERE id = ?").run(secret, now, providerId);
+  }
+
+  private assertCustom(id: string): void {
+    if (this.accountOf(id) !== null) {
+      throw new AppError(409, "provider_uses_account", "The address, format and credential of this provider come from its account.");
+    }
+  }
+
+  private deriveSingleAlias(providerId: string, providerName: string, upstreamModel: string, taken: ReadonlySet<string>): string {
+    const account = this.accountOf(providerId);
+    if (account) {
+      const prefix = `${account.vendor}/`;
+      const ofVendor = this.db
+        .prepare("SELECT a.id AS account, m.alias FROM accounts a JOIN provider_accounts l ON l.account_id = a.id JOIN provider_models m ON m.provider_id = l.provider_id WHERE a.vendor = ?")
+        .all(account.vendor)
+        .map((row) => ({ account: String(row.account), alias: String(row.alias) }));
+      const tagged = (row: { account: string; alias: string }) => row.alias.includes(`@${accountTag(row.account)}`);
+      const plainOwners = new Set(ofVendor.filter((row) => row.alias.startsWith(prefix) && !tagged(row)).map((row) => row.account));
+      const usesTag = !plainOwners.has(account.id) && (plainOwners.size > 0 || ofVendor.some((row) => row.account === account.id && tagged(row)));
+      const base = slug(prefix + upstreamModel, account.vendor);
+      return usesTag || taken.has(base) ? freeName(base, `@${accountTag(account.id)}`, taken) : base;
+    }
+    const base = slug(upstreamModel, "model");
+    if (!taken.has(base)) return base;
+    const qualified = slug(`${slug(providerName, "provider").toLowerCase()}/${base}`, "model");
+    if (!taken.has(qualified)) return qualified;
+    return freeName(qualified, "", taken);
   }
 
   private usableVendors(): string {
@@ -439,6 +775,12 @@ function parseName(value: unknown): string {
   return name;
 }
 
+function parseConnectionName(value: unknown): string {
+  const name = typeof value === "string" ? value.trim() : "";
+  if (name.length < 1 || name.length > 80 || /\p{Cc}/u.test(name)) throw new AppError(422, "invalid_name", "Enter a connection name of 1 to 80 characters.");
+  return name;
+}
+
 function parseEnabled(value: unknown): number {
   if (typeof value !== "boolean") throw new AppError(400, "invalid_field", '"enabled" must be a boolean.');
   return value ? 1 : 0;
@@ -464,4 +806,8 @@ export function accountUnavailable(): AppError {
 
 function notFound(): AppError {
   return new AppError(404, "not_found", "Provider not found.");
+}
+
+function connectionNotFound(): AppError {
+  return new AppError(404, "not_found", "Connection not found.");
 }

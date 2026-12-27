@@ -8,7 +8,7 @@ export const FORMAT_LABELS: Record<Protocol, string> = {
   "anthropic-messages": "Anthropic Messages",
 };
 
-export const PROVIDER_LIMITS = { providers: 200, models: 2_000, headers: 32, headerValue: 4_096, secret: 4_096 } as const;
+export const PROVIDER_LIMITS = { providers: 200, models: 2_000, connections: 50, headers: 32, headerValue: 4_096, secret: 4_096 } as const;
 
 /** "unused" means that nothing is encrypted yet, so no key file is needed. */
 export type SecretKeyState = "unused" | "ready" | "missing" | "mismatch" | "unusable";
@@ -50,6 +50,22 @@ export interface ProviderAccount {
   available: boolean;
 }
 
+export interface ProviderConnection {
+  id: string;
+  name: string;
+  enabled: boolean;
+  position: number;
+  hasApiKey: boolean;
+  credentialsReadable: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ConnectionTestResult extends DraftTestResult {
+  connectionId: string;
+  name: string;
+}
+
 export interface Provider {
   id: string;
   name: string;
@@ -62,6 +78,8 @@ export interface Provider {
   hasHeaders: boolean;
   /** False when stored credentials cannot be decrypted; the provider is then unusable. */
   credentialsReadable: boolean;
+  roundRobin: boolean;
+  connections: ProviderConnection[];
   /** Empty when the stored headers cannot be decrypted. */
   headers: ManagedHeader[];
   effectiveHeaders: EffectiveHeader[];
@@ -72,13 +90,17 @@ export interface Provider {
 
 /**
  * Why no client can use the stored models of a provider, as the end of a
- * sentence, or null if they are served. The server routes by the same three
- * facts. Whether an upstream request then succeeds is another matter.
+ * sentence, or null if they are served. The server routes by the same facts.
+ * Whether an upstream request then succeeds is another matter.
  */
-export function unservedReason({ enabled, credentialsReadable, account }: Pick<Provider, "enabled" | "credentialsReadable" | "account">): string | null {
+export function unservedReason({ enabled, credentialsReadable, account, connections }: Pick<Provider, "enabled" | "credentialsReadable" | "account"> & { connections?: readonly Pick<ProviderConnection, "enabled">[] }): string | null {
   if (account?.available === false) return "this release cannot use the account of this provider";
   if (!credentialsReadable) return "the stored credentials of this provider cannot be read";
-  return enabled ? null : "this provider is disabled";
+  if (!enabled) return "this provider is disabled";
+  if (!account && connections && connections.length > 0 && connections.every((connection) => !connection.enabled)) {
+    return "all connections of this provider are disabled";
+  }
+  return null;
 }
 
 export interface DiscoveryResult {

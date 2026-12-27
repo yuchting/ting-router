@@ -115,7 +115,7 @@ test("without vendors: no sign-in and no quota is offered, and what is left can 
     await page.getByText("account unavailable in this release, skipped").first().waitFor();
     await page.goto(`${base}/providers?id=p-plan`);
     await page.getByText("Unavailable: this release cannot use accounts of this vendor.").waitFor();
-    assert.equal(await page.getByRole("button", { name: "Discover models" }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "Import from /models" }).isDisabled(), true);
     assert.equal(await page.getByRole("button", { name: "Test real-model" }).isDisabled(), true);
     await page.getByRole("button", { name: "Delete provider" }).click();
     await page.waitForURL(`${base}/providers`);
@@ -186,10 +186,9 @@ test("in the browser: sign in with ChatGPT, use the plan, disconnect and remove,
     await page.waitForURL(/\/providers\?id=/);
     await page.getByText("This provider uses the account").waitFor();
     assert.equal(await page.getByLabel("Base URL").count(), 0);
-    await page.getByLabel("Add a model name manually").fill("real-model");
+    await page.getByLabel("Model ID").fill("real-model");
     await page.getByRole("button", { name: "Add", exact: true }).click();
-    await page.getByRole("button", { name: "Save models" }).click();
-    await page.getByText("Saved. 1 models are public.").waitFor();
+    await page.getByText("Added chatgpt/real-model.").waitFor();
     vendor.api = sse(TOOL_ANSWER["openai-responses"].events) as never;
     await page.getByRole("button", { name: "Test real-model" }).click();
     await page.getByTestId("model-test").getByText("Test passed").waitFor();
@@ -245,6 +244,20 @@ test("in the browser: default server renders all 7 OAuth vendors and opens paste
     await dialogOf(page).getByText("Risk Notice").waitFor();
     await dialogOf(page).getByLabel("Kind of sign-in").selectOption("paste");
     await dialogOf(page).getByRole("button", { name: "Cancel" }).click();
+
+    // Verify Custom Headers collapse/expand and Save/Reset UI on OAuth vendor page.
+    await page.getByRole("button", { name: "Custom Headers" }).click();
+    await page.getByLabel("Header name 1", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Add header" }).click();
+    const count = await page.locator('input[aria-label^="Header name "]').count();
+    await page.getByLabel(`Header name ${count}`, { exact: true }).fill("X-Vendor-Test");
+    await page.getByLabel(`Header value ${count}`, { exact: true }).fill("ok");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.getByText("Custom headers saved.").waitFor();
+    await page.getByRole("button", { name: "Reset", exact: true }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.getByText("Custom headers saved.").waitFor();
+
     assert.deepEqual(problems, []);
     await context.close();
   } finally {
@@ -255,7 +268,7 @@ test("in the browser: default server renders all 7 OAuth vendors and opens paste
 
 test("in the browser: a registered application, a pasted address, a device code, and a quota", async () => {
   const { context, page, problems } = await openConsole("/ting", "/providers?vendor=synthetic", "Synthetic vendor");
-  const card = page.locator("section").filter({ has: page.getByRole("heading", { name: "Add an account", exact: true }) });
+  const card = page.locator("section").filter({ has: page.getByRole("heading", { name: "Connections", exact: true }) });
   assert.equal(await card.getByRole("button", { name: "Sign in to the synthetic vendor" }).count(), 0, "no sign-in before there is an application");
   assert.equal(await card.getByTestId("callback").textContent(), `${base}/oauth-callback`);
   await card.getByLabel("Client ID").fill(CLIENT.clientId);
@@ -327,6 +340,11 @@ test("in the browser: a registered application, a pasted address, a device code,
   await card.getByText("The public address changed.").waitFor();
   assert.equal(await card.getByTestId("callback").textContent(), `${base}/oauth-callback`);
   await page.getByTestId("account").getByText("signed in", { exact: true }).waitFor();
+  // OAuth Providers list shows a green connected badge only when active accounts exist.
+  await page.goto(`${base}/providers`);
+  const list = page.getByRole("list", { name: "OAuth Providers" });
+  await list.getByText("1 Connected").waitFor();
+  assert.equal(await list.getByText(/Connected/).count(), 1);
   // The address that was refused is answered with 422, which Chrome logs.
   assert.deepEqual(problems.filter((problem) => !/status of 422/.test(problem)), []);
   await context.close();

@@ -4,12 +4,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { transaction } from "../database.ts";
 import { EgressError } from "../egress.ts";
 import { AppError } from "../errors.ts";
-import { vendorRequestProfile } from "../inference/vendor-routes.ts";
+import { applyVendorHeaderConfig, defaultVendorHeaders, vendorRequestProfile } from "../inference/vendor-routes.ts";
+import { parseStoredVendorHeaders, parseVendorHeaderOverrides, type VendorHeaderConfig } from "../outbound-headers.ts";
 import type { ProviderTarget, Providers } from "../providers.ts";
 import type { SecretStore } from "../secret-store.ts";
 import { parseUpstreamUrl } from "../upstream-url.ts";
 import { ACCOUNT_LIMITS, type Account, type AccountProblem, type Revocation } from "../../shared/account-types.ts";
-import type { Provider } from "../../shared/provider-types.ts";
+import type { ModelMapping, Provider } from "../../shared/provider-types.ts";
 import { combine, toVendorError, type AppCredentials, type Grant, type IssuedTokens, type OAuthClient, type VendorError } from "./oauth-client.ts";
 import { createOAuthLogger, maskClientId, type OAuthLogger } from "./oauth-log.ts";
 import { isCallback, isClientId, appContext } from "./stored.ts";
@@ -196,13 +197,14 @@ export class Accounts {
     if (!vendor.inference) throw unsupported();
     const { format, route } = vendor.inference;
     const profile = vendorRequestProfile(vendor, grant);
+    const vendorHeaders = applyVendorHeaderConfig(profile.vendorHeaders ?? {}, this.vendorHeaders(vendor.info.id));
     return {
       id: target.id,
       format,
       baseUrl: parseUpstreamUrl(profile.baseUrl),
       apiKey: token,
       headers: [],
-      ...(profile.vendorHeaders ? { vendorHeaders: profile.vendorHeaders } : {}),
+      ...(Object.keys(vendorHeaders).length > 0 ? { vendorHeaders } : {}),
       ...(profile.bearerAuth ? { bearerAuth: profile.bearerAuth } : {}),
       account: { id: target.account.id, version, ...(grant.meta ? { meta: grant.meta } : {}) },
       route,
@@ -359,6 +361,43 @@ export class Accounts {
       const target = providerId ?? bound[0] ?? this.providers.createForAccount(id, { name: this.providers.nameForAccount(String(row.label), id), format: vendor.inference.format, baseUrl: vendor.inference.baseUrl }).id;
       const result = this.providers.addAccountModels(target, { id, vendor: vendor.info.id }, models);
       return { provider: this.providers.get(target), ...result };
+    });
+  }
+
+  /** Reads saved custom header overrides for an OAuth vendor, or null when using pure built-in defaults. */
+  vendorHeaders(vendorId: string): VendorHeaderConfig | null {
+    const row = this.db.prepare("SELECT headers FROM vendor_headers WHERE vendor = ?").get(vendorId);
+    if (!row) return null;
+    return parseStoredVendorHeaders(JSON.parse(String(row.headers)), vendorId);
+  }
+
+  /** Saves custom header overrides as a diff against built-in defaults, or resets them when reset=true or diff is empty. */
+  saveVendorHeaders(vendor: VendorAdapter, input: Record<string, unknown>): VendorHeaderConfig | null {
+    if (input.reset === true) {
+      this.db.prepare("DELETE FROM vendor_headers WHERE vendor = ?").run(vendor.info.id);
+      return null;
+    }
+    const config = parseVendorHeaderOverrides(vendor.info.id, input.headers, defaultVendorHeaders(vendor.info.id));
+    if (Object.keys(config.overrides).length === 0 && config.deleted.length === 0) {
+      this.db.prepare("DELETE FROM vendor_headers WHERE vendor = ?").run(vendor.info.id);
+      return null;
+    }
+    this.db
+      .prepare("INSERT INTO vendor_headers (vendor, headers, updated_at) VALUES (?, ?, ?) ON CONFLICT (vendor) DO UPDATE SET headers = excluded.headers, updated_at = excluded.updated_at")
+      .run(vendor.info.id, JSON.stringify(config), this.now());
+    return config;
+  }
+
+  /** Adds a single custom model to an account, creating its backing provider automatically if needed. */
+  addCustomModel(accountId: string, input: { upstreamModel: unknown; alias?: unknown }): { provider: Provider; model: ModelMapping } {
+    return transaction(this.db, () => {
+      const row = this.row(accountId);
+      const vendor = this.vendor(row);
+      if (!vendor.inference) throw unsupported();
+      this.assertActive(row);
+      const bound = this.providers.ofAccount(accountId);
+      const providerId = bound[0] ?? this.providers.createForAccount(accountId, { name: this.providers.nameForAccount(String(row.label), accountId), format: vendor.inference.format, baseUrl: vendor.inference.baseUrl }).id;
+      return this.providers.addModelInTx(providerId, input);
     });
   }
 

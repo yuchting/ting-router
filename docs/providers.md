@@ -28,9 +28,9 @@ Four drafts can be tested at the same time. Each one has connections of its own,
 
 None of them says that a model answers. Use the test of a model for that, after saving.
 
-**Models.** "Discover models" asks the provider for its list and stores nothing. Select the models you want and save. If a provider has no list, add names manually. Each selected model gets a public name, which is what clients send as `model`. An empty public name becomes the provider's own name, or `<provider>/<model>` if that is taken. It then stays the same until you edit it.
+**Connections and Round Robin.** Each custom provider can hold up to 50 named API-key connections (`provider_connections`). Requests use the first enabled connection by default, or cycle across enabled connections when **Round Robin** is turned on. Connections can be added, renamed, edited, toggled, reordered, deleted, and tested sequentially with **Test One-by-One**. When all connections of a custom provider are disabled, its models are not served.
 
-**Saving a list that is out of date.** Saving replaces the whole selection. If the models of the provider have changed since the page loaded them, for example by [Refresh Models](accounts.md#refresh-models) or in another tab, nothing is saved. The page says so and offers to load the current list. Scripts can do the same with `PUT /api/providers/<id>/models`:
+**Models.** Enter a **Model ID** and choose **Add** to store it immediately, or use **Import from /models** to discover and add models immediately without a separate save step. Each model row lets you copy its public name, run a direct test request (which the provider can bill), or delete the model. An empty public name becomes the provider's own name, or `<provider>/<model>` if that is taken. Scripts can still replace the full list atomically with `PUT /api/providers/<id>/models`:
 
 | Field | Meaning |
 | --- | --- |

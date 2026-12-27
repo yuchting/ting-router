@@ -5,8 +5,12 @@ import type { VendorAdapter } from "./accounts/vendor.ts";
 import { publicUrlState, type Services } from "./admin-api.ts";
 import { AppError } from "./errors.ts";
 import { sendJson, type RequestContext } from "./http-boundary.ts";
-import { closedSignal, readJsonObject } from "./request-guards.ts";
+import { defaultVendorHeaders } from "./inference/vendor-routes.ts";
+import { resolveVendorHeaderList } from "./outbound-headers.ts";
+import { testModel } from "./provider-probe.ts";
+import { closedSignal, readJsonObject, requireString } from "./request-guards.ts";
 import type { Vendor } from "../shared/account-types.ts";
+import { isUpstreamModel } from "../shared/provider-types.ts";
 
 /**
  * Accounts, sign-ins and quotas. The caller has verified transport, origin and
@@ -34,11 +38,16 @@ export async function routeAccounts(services: Services, { req, res, path }: Requ
     const needsAppSecret = (client.kind === "registered" && client.secret) || appOptional;
     const app = needsApp ? accounts.app(info.id) : null;
     const { address, problem } = callback(vendor);
+    const defaultHeaders = inference !== null ? defaultVendorHeaders(info.id) : [];
+    const headerConfig = inference !== null ? accounts.vendorHeaders(info.id) : null;
     return {
       ...info,
       signIn: {
         flows: [...flows], action, confirmation, riskNotice, needsApp, needsAppSecret, appOptional, app: app && { ...app, callbackCurrent: Boolean(vendor.fixedRedirect) || app.callback === address }, callback: address, callbackProblem: problem,
         inference: inference !== null, revocable: server.revocation_endpoint !== undefined, manageUrl,
+        defaultHeaders,
+        customHeaders: resolveVendorHeaderList(defaultHeaders, headerConfig),
+        hasCustomHeaders: headerConfig !== null,
       },
     };
   };
@@ -63,6 +72,28 @@ export async function routeAccounts(services: Services, { req, res, path }: Requ
       return send({ authorization: await authorizations.completeCallback((await body()).response, session) });
     case "GET /api/quota":
       return send({ supported: quotas.isSupported, reports: quotas.list() });
+  }
+
+  const vendorHeadersMatch = /^\/api\/accounts\/vendors\/([\w-]{1,64})\/headers$/.exec(path);
+  if (vendorHeadersMatch && method === "PUT") {
+    const vendor = vendorOf(vendorHeadersMatch[1]);
+    if (!vendor.inference) throw new AppError(422, "unsupported_vendor", "This vendor does not support inference headers.");
+    accounts.saveVendorHeaders(vendor, await body());
+    return send({ vendor: describe(vendor) });
+  }
+
+  const accountModelMatch = /^\/api\/accounts\/([\w-]{1,64})\/models\/(custom|test)$/.exec(path);
+  if (accountModelMatch && method === "POST") {
+    const [, accountId, action] = accountModelMatch;
+    const input = await body();
+    if (action === "custom") {
+      return send(accounts.addCustomModel(accountId!, { upstreamModel: input.upstreamModel, alias: input.alias }), 201);
+    }
+    const model = requireString(input, "upstreamModel");
+    if (!isUpstreamModel(model)) throw new AppError(422, "invalid_models", "Enter a valid model name.");
+    if (input.acceptCost !== true) throw new AppError(422, "cost_not_accepted", "A model test is a real request that the provider can bill. Confirm it first.");
+    const { target } = await accounts.discoveryTarget(accountId!);
+    return send(await testModel(services.egress, target, model, closedSignal(res)));
   }
 
   const [, kind, id = "", action = ""] = /^\/api\/(accounts\/authorizations|accounts\/apps|accounts|quota)\/([\w-]{1,64})(?:\/([a-z]{1,16}))?$/.exec(path) ?? [];

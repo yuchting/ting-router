@@ -258,7 +258,7 @@ test("unavailable candidates are skipped, whether disabled, removed or without a
   setup.replies.d = good();
   setup.providers.update(setup.providerId("a"), { enabled: false });
   setup.providers.setModels(setup.providerId("b"), []);
-  setup.ting.db.prepare("UPDATE providers SET secret = (SELECT secret FROM providers WHERE id = ?) WHERE id = ?").run(setup.providerId("d"), setup.providerId("c"));
+  setup.ting.db.prepare("UPDATE provider_connections SET secret = (SELECT secret FROM provider_connections WHERE provider_id = ? LIMIT 1) WHERE provider_id = ?").run(setup.providerId("d"), setup.providerId("c"));
   assert.equal((await setup.ask(CHAT)).status, 200);
   assert.deepEqual(setup.tried(), ["d"]);
   assert.deepEqual(attempts.map(({ position, outcome, failure }) => [position, outcome, failure?.code ?? null]), [[0, "skipped", "provider_unavailable"], [1, "skipped", "provider_unavailable"], [2, "failed", "provider_unavailable"], [3, "completed", null]]);

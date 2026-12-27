@@ -220,7 +220,7 @@ test("the deployment guide works as written", async (t) => {
     assert.deepEqual(readdirSync(first).sort(), ["SHA256SUMS", "manifest", "provider.key", "ting.db", "usage.db"]);
     assert.equal(statSync(first).mode & 0o777, 0o700);
     for (const name of readdirSync(first)) assert.equal(statSync(join(first, name)).mode & 0o777, 0o600, name);
-    assert.match(readFileSync(join(first, "manifest"), "utf8"), new RegExp(`^release=${OPT}/${revisions.first}\ncreated=\\S+Z\nschema=6\nhistory_schema=1\n$`));
+    assert.match(readFileSync(join(first, "manifest"), "utf8"), new RegExp(`^release=${OPT}/${revisions.first}\ncreated=\\S+Z\nschema=7\nhistory_schema=1\n$`));
     const before = contents(first);
 
     const key = join(DATA, "provider.key");
@@ -295,9 +295,9 @@ test("the deployment guide works as written", async (t) => {
       assert.deepEqual([await ask(added), await ask(removed.secret)], [200, 401]);
 
       const present = save();
-      assert.match(readFileSync(join(present, "manifest"), "utf8"), /^schema=7\nhistory_schema=2$/m);
+      assert.match(readFileSync(join(present, "manifest"), "utf8"), /^schema=8\nhistory_schema=2$/m);
       refuse("Restore the old release", { REVISION: revisions.second, SET: present }, /grep -qxF release=/);
-      assert.equal(schema(join(DATA, "ting.db")), 7, "a refusal leaves the files in place");
+      assert.equal(schema(join(DATA, "ting.db")), 8, "a refusal leaves the files in place");
       // As if the key had been replaced after the recovery point.
       const key = join(DATA, "provider.key");
       const original = readFileSync(key, "utf8");
@@ -307,7 +307,7 @@ test("the deployment guide works as written", async (t) => {
       const text = succeed("Restore the old release", { REVISION: revisions.second, SET });
       assert.equal(/cannot be decrypted/.test(text), round === 2);
       const quarantine = /^Quarantine: (.*)$/m.exec(text)![1]!;
-      assert.deepEqual([schema(join(quarantine, "ting.db")), schema(join(DATA, "ting.db"))], [7, 6]);
+      assert.deepEqual([schema(join(quarantine, "ting.db")), schema(join(DATA, "ting.db"))], [8, 7]);
       assert.equal(maintenance("quarantine-2").length, round);
       if (round === 2) {
         assert.equal(readFileSync(join(quarantine, "provider.key"), "utf8"), replaced);

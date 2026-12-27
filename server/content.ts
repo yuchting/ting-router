@@ -5,7 +5,8 @@ import { readDescriptors } from "./modifier-rules.ts";
 import { ACCOUNT_LIMITS } from "../shared/account-types.ts";
 import { COMBO_LIMITS, isProfileName, MODIFIER_LIMITS, SESSION_LIMITS } from "../shared/combo-types.ts";
 import { PRICE_LIMITS } from "../shared/pricing-types.ts";
-import { isModelAlias, isUpstreamModel } from "../shared/provider-types.ts";
+import { isModelAlias, isUpstreamModel, PROVIDER_LIMITS } from "../shared/provider-types.ts";
+import { parseStoredVendorHeaders } from "./outbound-headers.ts";
 
 /** The form that randomUUID() and the migration write, and the only one that the admin API creates. */
 export const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -33,6 +34,17 @@ export function assertRoutingContent(db: DatabaseSync): void {
   const count = (table: string) => Number(db.prepare(`SELECT count(*) AS total FROM ${table}`).get()?.total);
 
   for (const { id } of db.prepare("SELECT id FROM provider_models").iterate()) check("model ID", () => UUID.test(String(id)));
+  for (const row of db.prepare("SELECT id, name FROM provider_connections").iterate()) {
+    check("connection ID", () => UUID.test(String(row.id)));
+    check("connection name", () => {
+      const name = String(row.name);
+      return name.length >= 1 && name.length <= 80 && name === name.trim() && !/\p{Cc}/u.test(name);
+    });
+  }
+  const connections = db.prepare("SELECT count(*) AS total, max(position) AS last FROM provider_connections GROUP BY provider_id");
+  for (const { total, last } of connections.iterate()) check("provider connection positions", () => Number(total) >= 1 && Number(total) <= PROVIDER_LIMITS.connections && Number(last) === Number(total) - 1);
+  check("connections of an account-backed provider", () => none("SELECT 1 FROM provider_accounts a JOIN provider_connections c ON c.provider_id = a.provider_id"));
+  check("routing of an account-backed provider", () => none("SELECT 1 FROM provider_accounts a JOIN provider_routing r ON r.provider_id = a.provider_id"));
 
   check("number of Combos", () => count("combos") <= COMBO_LIMITS.combos);
   for (const { id, alias } of db.prepare("SELECT id, alias FROM combos").iterate()) {
@@ -90,4 +102,8 @@ export function assertAccountContent(db: DatabaseSync): void {
   }
   // The provider of an account has no credential of its own, so that none can be sent in place of the account's.
   check("credential of a provider that uses an account", () => db.prepare("SELECT 1 FROM provider_accounts a JOIN providers p ON p.id = a.provider_id WHERE p.secret IS NOT NULL OR p.headers IS NOT NULL LIMIT 1").get() === undefined);
+  check("vendor headers size", () => db.prepare("SELECT 1 FROM vendor_headers WHERE length(headers) > 65536 LIMIT 1").get() === undefined);
+  for (const { vendor, headers } of db.prepare("SELECT vendor, headers FROM vendor_headers").iterate()) {
+    check("vendor headers", () => isVendorId(vendor) && parseStoredVendorHeaders(JSON.parse(String(headers)), String(vendor)) !== null);
+  }
 }

@@ -1,174 +1,237 @@
 "use client";
 
-import { useState } from "react";
-import { unservedReason, type DiscoveryResult, type ModelTestResult, type Provider, type ReplacedModels } from "../shared/provider-types.ts";
+import { Bot, Check, CheckCircle2, Copy, Download, FlaskConical, Loader2, Plus, Trash2, XCircle } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { unservedReason, type DiscoveryResult, type ModelMapping, type ModelTestResult, type Provider } from "../shared/provider-types.ts";
 import type { EditorProps } from "./provider-editor.tsx";
 import { Button, Card, ErrorText, Field, Notice } from "./ui.tsx";
-import { formValue, request, RequestError, useAction } from "./use-request.ts";
+import { request, useAction } from "./use-request.ts";
 
-interface Row {
-  selected: boolean;
-  alias: string;
+interface ImportResponse {
+  provider: Provider;
+  outcome: DiscoveryResult["outcome"];
+  found: number;
+  added: number;
+  omitted: number;
+  message: string | null;
+  builtIn?: true;
 }
 
-const OUTCOMES: Record<DiscoveryResult["outcome"], string> = {
-  complete: "Discovery finished.",
-  partial: "Discovery was only partly successful.",
-  unsupported: "Discovery is not supported.",
-  failed: "Discovery failed.",
+const TEST_OUTCOMES: Record<ModelTestResult["outcome"], string> = {
+  passed: "Test passed",
+  incomplete: "Test incomplete",
+  failed: "Test failed",
 };
 
-const TEST_OUTCOMES: Record<ModelTestResult["outcome"], string> = { passed: "Test passed", incomplete: "Test incomplete", failed: "Test failed" };
-
-const fromProvider = (provider: Provider) => new Map<string, Row>(provider.models.map(({ alias, upstreamModel }) => [upstreamModel, { selected: true, alias }]));
-
-/** Discovery only extends the list on screen. Saving stores the selected rows and nothing else. */
+/**
+ * Available Models card with immediate add, import from /models, copy alias,
+ * direct inline test (no confirm prompt), and immediate delete.
+ */
 export function ProviderModels({ provider, onChange }: EditorProps) {
   const { busy, error, run } = useAction();
-  const [rows, setRows] = useState(() => fromProvider(provider));
-  /** What the rows were made from. The provider itself can be newer, for example after it was renamed. */
-  const [base, setBase] = useState(provider.models);
-  const [isStale, setStale] = useState(false);
-  const [filter, setFilter] = useState("");
+  const [modelInput, setModelInput] = useState("");
+  const [importing, setImporting] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
-  const [test, setTest] = useState<(ModelTestResult & { model: string }) | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>({});
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const isUsable = provider.credentialsReadable && provider.account?.available !== false;
-  const visible = [...rows].filter(([model, { alias }]) => `${model}\n${alias}`.toLowerCase().includes(filter.trim().toLowerCase()));
-  const chosen = [...rows.values()].filter((row) => row.selected).length;
-  const allVisible = visible.length > 0 && visible.every(([, row]) => row.selected);
-  const edit = (models: readonly string[], change: Partial<Row>) =>
-    setRows((current) => {
-      const next = new Map(current);
-      for (const model of models) next.set(model, { selected: false, alias: "", ...next.get(model), ...change });
-      return next;
-    });
+  useEffect(() => () => {
+    if (timer.current) clearTimeout(timer.current);
+  }, []);
 
-  const show = (next: Provider) => {
-    setRows((current) => new Map([...[...current].map(([model]) => [model, { selected: false, alias: "" }] as const), ...fromProvider(next)]));
-    setBase(next.models);
-    setStale(false);
-    onChange(next);
+  const isAnthropic = provider.format === "anthropic-messages";
+  const hasEnabledConnection = provider.account !== null || provider.connections.length === 0 || provider.connections.some((conn) => conn.enabled);
+  const isUsable = provider.credentialsReadable && provider.account?.available !== false && hasEnabledConnection;
+  const canEdit = provider.account?.available !== false;
+
+  const copyAlias = async (model: ModelMapping) => {
+    try {
+      await navigator.clipboard.writeText(model.alias);
+      setCopiedId(model.id);
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = setTimeout(() => setCopiedId(null), 1500);
+    } catch {
+      setMessage("Could not copy to clipboard.");
+    }
   };
 
-  const discover = () =>
-    run(async () => {
+  const addSingle = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const upstreamModel = modelInput.trim();
+    if (!upstreamModel || busy || !canEdit) return;
+    void run(async () => {
       setMessage(null);
-      const result = await request<DiscoveryResult>("POST", `providers/${provider.id}/discover`, {});
-      edit(result.models, {});
-      setMessage([OUTCOMES[result.outcome], `${result.models.length} models found.`, result.builtIn && "They are the built-in names of this release, not a list of the vendor.", result.message].filter(Boolean).join(" "));
+      const result = await request<{ provider: Provider; model: ModelMapping }>("POST", `providers/${provider.id}/models`, { upstreamModel });
+      setModelInput("");
+      onChange(result.provider);
+      const reason = unservedReason(result.provider);
+      setMessage(reason === null ? `Added ${result.model.alias}.` : `Added ${result.model.alias}, but not served, because ${reason}.`);
     });
-  const save = () =>
+  };
+
+  const importModels = () =>
     run(async () => {
       setMessage(null);
-      const models = [...rows].filter(([, row]) => row.selected).map(([upstreamModel, { alias }]) => ({ upstreamModel, ...(alias.trim() ? { alias: alias.trim() } : {}) }));
+      setImporting(true);
       try {
-        const result = await request<ReplacedModels>("PUT", `providers/${provider.id}/models`, { models, base });
-        show(result.provider);
-        const reason = unservedReason(result.provider);
-        setMessage(`Saved. ${models.length} models are ${reason === null ? "public" : `stored, but not served, because ${reason}`}.`);
-      } catch (cause) {
-        setStale(cause instanceof RequestError && cause.code === "models_changed");
-        throw cause;
+        const result = await request<ImportResponse>("POST", `providers/${provider.id}/models/import`, {});
+        onChange(result.provider);
+        const notes = [
+          `${result.found} found, ${result.added} added.`,
+          result.omitted > 0 ? `${result.omitted} omitted due to limit.` : null,
+          result.builtIn ? "Used built-in model names." : null,
+          result.message,
+        ].filter(Boolean);
+        setMessage(notes.join(" "));
+      } finally {
+        setImporting(false);
       }
     });
-  const reload = () =>
+
+  const removeModel = (model: ModelMapping) =>
     run(async () => {
-      const { providers } = await request<{ providers: Provider[] }>("GET", "providers");
-      const current = providers.find(({ id }) => id === provider.id);
-      if (!current) throw new Error("This provider does not exist any more.");
-      show(current);
-      setMessage("This is the current list. Make your changes again, then save.");
+      setMessage(null);
+      const result = await request<{ provider: Provider; removed: string }>("DELETE", `providers/${provider.id}/models/${model.id}`);
+      onChange(result.provider);
+      setTestResults((current) => {
+        const next = { ...current };
+        delete next[model.id];
+        return next;
+      });
     });
-  const runTest = (model: string) => {
-    if (!window.confirm(`Send a real request to "${model}"? The provider can bill it.`)) return;
+
+  const testOne = (model: ModelMapping) =>
     void run(async () => {
-      setTest(null);
-      setTest({ model, ...(await request<ModelTestResult>("POST", `providers/${provider.id}/test`, { upstreamModel: model, acceptCost: true })) });
+      setMessage(null);
+      setTestingId(model.id);
+      try {
+        const result = await request<ModelTestResult>("POST", `providers/${provider.id}/test`, { upstreamModel: model.upstreamModel, acceptCost: true });
+        setTestResults((current) => ({ ...current, [model.id]: result }));
+      } finally {
+        setTestingId(null);
+      }
     });
-  };
+
+  const description = provider.account
+    ? "Add models manually or import them from this account's model catalog."
+    : `Add ${isAnthropic ? "Anthropic" : "OpenAI"}-compatible models manually or import them from the /models endpoint.`;
 
   return (
-    <Card title="Models">
-      <p className="mb-200">
-        Clients see only the public names of the models you select. An empty public name is filled in when you save and then stays the same.
-      </p>
-      <div className="mb-200 flex flex-wrap items-end gap-150">
-        <Button quiet disabled={busy || !isUsable} onClick={() => void discover()}>Discover models</Button>
-        <form
-          method="post"
-          className="flex min-w-0 flex-wrap items-end gap-100"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const model = formValue(event.currentTarget, "model").trim();
-            if (model) edit([model], { selected: true });
-            event.currentTarget.reset();
-          }}
-        >
-          <Field label="Add a model name manually" name="model" maxLength={256} autoComplete="off" required />
-          <Button type="submit" quiet>Add</Button>
-        </form>
-      </div>
+    <Card title="Available Models" description={description}>
+      <form method="post" className="mb-200 flex flex-col gap-100 sm:flex-row sm:items-end" onSubmit={addSingle}>
+        <div className="min-w-0 sm:flex-1">
+          <Field
+            label="Model ID"
+            name="model"
+            placeholder={isAnthropic ? "claude-3-opus-20240229" : "gpt-4o"}
+            maxLength={256}
+            autoComplete="off"
+            value={modelInput}
+            onChange={(event) => setModelInput(event.target.value)}
+            disabled={!canEdit}
+          />
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-100">
+          <Button type="submit" disabled={busy || !modelInput.trim() || !canEdit}>
+            <Plus aria-hidden="true" className="size-200 shrink-0" />
+            Add
+          </Button>
+          <Button quiet disabled={busy || !isUsable} onClick={() => void importModels()}>
+            <Download aria-hidden="true" className="size-200 shrink-0" />
+            {importing ? "Importing..." : "Import from /models"}
+          </Button>
+        </div>
+      </form>
+
       <ErrorText>{error}</ErrorText>
-      <p role="status">{message}</p>
-      {test && (
-        <Notice>
-          <span data-testid="model-test">
-            {TEST_OUTCOMES[test.outcome]} for {test.model}: {test.message} ({test.status === null ? "no response" : `status ${test.status}`}, {test.durationMs} ms)
-          </span>
-        </Notice>
-      )}
-      {rows.size === 0 ? (
-        <p className="my-200">No models yet. Discover them, or add names manually.</p>
+      {message && <p role="status" className="mb-200 text-body-sm text-ink-subtle">{message}</p>}
+
+      {provider.models.length === 0 ? (
+        <p className="rounded-md border border-dashed border-line bg-surface-sunken px-200 py-300 text-center text-body-md text-ink-subtle">
+          No models yet. Enter a Model ID above or import from /models.
+        </p>
       ) : (
-        <>
-          <div className="my-200 flex flex-wrap items-end gap-200">
-            <Field label="Filter" type="search" value={filter} onChange={(event) => setFilter(event.target.value)} />
-            <label className="flex h-control-md items-center gap-100">
-              <input type="checkbox" checked={allVisible} disabled={visible.length === 0} onChange={() => edit(visible.map(([model]) => model), { selected: !allVisible })} />
-              Select all shown ({visible.length})
-            </label>
-            <p className="flex h-control-md items-center text-body-sm text-ink-subtle tabular-nums">{chosen} selected</p>
-          </div>
-          <div className="max-h-scroll-table overflow-auto rounded-md border border-line">
-            <table className="w-full border-collapse text-left">
-              <thead className="sticky top-0 bg-surface">
-                <tr className="border-b border-line">
-                  {["Use", "Provider model", "Public name", "Test"].map((heading) => (
-                    <th key={heading} scope="col" className="px-150 py-100 text-heading-xs font-semibold whitespace-nowrap text-ink-subtle">
-                      {heading}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {visible.map(([model, row]) => (
-                  <tr key={model} className="border-t border-line-subtle align-middle">
-                    <td className="px-150 py-100"><input type="checkbox" aria-label={`Use ${model}`} checked={row.selected} onChange={() => edit([model], { selected: !row.selected })} /></td>
-                    <td className="px-150 py-100"><code className="break-all">{model}</code></td>
-                    <td className="px-150 py-100">
-                      <input
-                        aria-label={`Public name for ${model}`}
-                        className="h-control-sm w-full rounded-md border border-line-input bg-surface px-100 text-body-md text-ink disabled:bg-surface-sunken disabled:text-ink-subtle"
-                        value={row.alias}
-                        disabled={!row.selected}
-                        maxLength={128}
-                        placeholder="automatic"
-                        onChange={(event) => edit([model], { alias: event.target.value })}
-                      />
-                    </td>
-                    <td className="px-150 py-100"><Button quiet size="sm" aria-label={`Test ${model}`} disabled={busy || !isUsable} onClick={() => runTest(model)}>Test</Button></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </>
+        <ul className="space-y-150">
+          {provider.models.map((model) => {
+            const test = testResults[model.id];
+            const isTesting = testingId === model.id;
+            const borderTone = test?.outcome === "passed"
+              ? "border-success-line"
+              : test?.outcome === "failed"
+                ? "border-danger-line"
+                : test?.outcome === "incomplete"
+                  ? "border-line-warning"
+                  : "border-line";
+            return (
+              <li key={model.id} className={`rounded-md border bg-surface px-150 py-150 transition-colors ${borderTone}`}>
+                <div className="flex items-start justify-between gap-150">
+                  <div className="flex min-w-0 flex-1 items-start gap-150">
+                    {test?.outcome === "passed" ? (
+                      <CheckCircle2 aria-hidden="true" className="mt-025 size-200 shrink-0 text-success-ink" />
+                    ) : test?.outcome === "failed" ? (
+                      <XCircle aria-hidden="true" className="mt-025 size-200 shrink-0 text-danger" />
+                    ) : (
+                      <Bot aria-hidden="true" className="mt-025 size-200 shrink-0 text-ink-subtle" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="break-all text-body-md font-medium text-ink">{model.upstreamModel}</p>
+                      <div className="mt-050 flex flex-wrap items-center gap-075">
+                        <code className="break-all rounded-sm bg-surface-sunken px-075 py-025 text-body-sm text-ink-subtle">{model.alias}</code>
+                        <button
+                          type="button"
+                          aria-label={`Copy ${model.alias}`}
+                          title="Copy public name"
+                          onClick={() => void copyAlias(model)}
+                          className="inline-flex size-300 items-center justify-center rounded-sm text-ink-subtle transition-colors hover:bg-surface-subtle hover:text-ink"
+                        >
+                          {copiedId === model.id ? (
+                            <Check aria-hidden="true" className="size-200 text-success-ink" />
+                          ) : (
+                            <Copy aria-hidden="true" className="size-200" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Test ${model.upstreamModel}`}
+                          title="Test model"
+                          disabled={busy || !isUsable}
+                          onClick={() => testOne(model)}
+                          className="inline-flex size-300 items-center justify-center rounded-sm text-ink-subtle transition-colors hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+                        >
+                          {isTesting ? (
+                            <Loader2 aria-hidden="true" className="size-200 animate-spin" />
+                          ) : (
+                            <FlaskConical aria-hidden="true" className="size-200" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${model.upstreamModel}`}
+                    title="Delete model"
+                    disabled={busy || !canEdit}
+                    onClick={() => void removeModel(model)}
+                    className="inline-flex size-400 shrink-0 items-center justify-center rounded-md text-danger transition-colors hover:bg-danger-subtle disabled:opacity-50"
+                  >
+                    <Trash2 aria-hidden="true" className="size-200" />
+                  </button>
+                </div>
+                {test && (
+                  <Notice tone={test.outcome === "passed" ? "success" : "warning"}>
+                    <span data-testid="model-test" className="text-body-sm">
+                      {TEST_OUTCOMES[test.outcome]} for {model.upstreamModel}: {test.message} ({test.status === null ? "no response" : `status ${test.status}`}, {test.durationMs} ms)
+                    </span>
+                  </Notice>
+                )}
+              </li>
+            );
+          })}
+        </ul>
       )}
-      <div className="mt-200 flex flex-wrap gap-100">
-        <Button disabled={busy || isStale} onClick={() => void save()}>Save models</Button>
-        {isStale && <Button quiet disabled={busy} onClick={() => void reload()}>Load current models</Button>}
-      </div>
     </Card>
   );
 }

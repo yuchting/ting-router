@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import type { VendorHeaderEntry } from "../../shared/account-types.ts";
 import { pickTrustedCopilotBase, type Grant } from "../accounts/oauth-client.ts";
 import type { VendorAdapter } from "../accounts/vendor.ts";
+import type { VendorHeaderConfig } from "../outbound-headers.ts";
 import { CLAUDE_CLI_VERSION } from "./claude-oauth.ts";
 import { isObject, type JsonObject } from "./json.ts";
 
@@ -22,6 +24,78 @@ const CLAUDE_BASE_BETAS = [
   "context-management-2025-06-27",
   "extended-cache-ttl-2025-04-11",
 ].join(",");
+
+/** Static built-in headers for each OAuth vendor, shown in the console and customizable per vendor. */
+export function defaultVendorHeaders(vendorId: string): VendorHeaderEntry[] {
+  switch (vendorId) {
+    case "codex":
+      return [
+        { name: "originator", value: "codex_cli_rs" },
+        { name: "User-Agent", value: `codex_cli_rs/${CODEX_CLIENT_VERSION}` },
+        { name: "version", value: CODEX_CLIENT_VERSION },
+      ];
+    case "github-copilot":
+      return [
+        { name: "User-Agent", value: "copilot/1.0.117 (linux v24.22.3) term/unknown client/github/cli" },
+        { name: "editor-version", value: "copilot-cli/1.0.117" },
+        { name: "copilot-integration-id", value: "copilot-developer-cli" },
+        { name: "x-github-api-version", value: "2026-08-01" },
+        { name: "openai-intent", value: "conversation-agent" },
+        { name: "x-initiator", value: "user" },
+      ];
+    case "claude":
+      return [
+        { name: "User-Agent", value: `claude-cli/${CLAUDE_CLI_VERSION} (external, cli)` },
+        { name: "anthropic-version", value: "2023-06-01" },
+        { name: "anthropic-dangerous-direct-browser-access", value: "true" },
+        { name: "anthropic-beta", value: CLAUDE_BASE_BETAS },
+        { name: "x-app", value: "cli" },
+        { name: "x-stainless-lang", value: "js" },
+        { name: "x-stainless-runtime", value: "node" },
+        { name: "x-stainless-runtime-version", value: "v26.12.1" },
+        { name: "x-stainless-package-version", value: "0.128.0" },
+        { name: "x-stainless-retry-count", value: "0" },
+        { name: "x-stainless-timeout", value: "600" },
+        { name: "x-stainless-arch", value: "arm64" },
+        { name: "x-stainless-os", value: "MacOS" },
+      ];
+    case "google-ai-ultra":
+      return [
+        { name: "User-Agent", value: GOOGLE_ULTRA_UA },
+        { name: "api-revision", value: "2026-05-20" },
+      ];
+    case "google-antigravity":
+      return [{ name: "User-Agent", value: ANTIGRAVITY_UA }];
+    case "xai":
+      return [
+        { name: "User-Agent", value: `xai-grok-workspace/${GROK_CLI_VERSION}` },
+        { name: "x-xai-token-auth", value: "xai-grok-cli" },
+        { name: "x-grok-client-identifier", value: "grok-shell" },
+        { name: "x-grok-client-version", value: GROK_CLI_VERSION },
+        { name: "x-authenticateresponse", value: "authenticate-response" },
+      ];
+    default:
+      return [];
+  }
+}
+
+/** Applies a vendor header diff (deleted names + overrides) to the runtime request headers. */
+export function applyVendorHeaderConfig(defaults: Record<string, string>, config: VendorHeaderConfig | null): Record<string, string> {
+  if (!config) return { ...defaults };
+  const deleted = new Set(config.deleted.map((name) => name.toLowerCase()));
+  const result: Record<string, string> = {};
+  for (const [name, value] of Object.entries(defaults)) {
+    if (!deleted.has(name.toLowerCase())) result[name] = value;
+  }
+  for (const [rawName, value] of Object.entries(config.overrides)) {
+    const lower = rawName.toLowerCase();
+    for (const existing of Object.keys(result)) {
+      if (existing.toLowerCase() === lower) delete result[existing];
+    }
+    result[lower] = value;
+  }
+  return result;
+}
 
 /** Builds the fixed/validated upstream base URL and vendor-required headers for an account target. */
 export function vendorRequestProfile(vendor: VendorAdapter, grant: Grant): VendorRequestProfile {

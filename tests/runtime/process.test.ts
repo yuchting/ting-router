@@ -135,7 +135,7 @@ test("reset-admin-password refuses a file that is not a database of this release
     ["no database", () => writeFileSync(file, "synthetic text ".repeat(100)), /not a database/],
     ["another application", () => create("CREATE TABLE admin (id INTEGER); CREATE TABLE sessions (id INTEGER); INSERT INTO admin VALUES (1)"), /not a ting-router database/],
     ["another application with the same version", () => (current(), create("PRAGMA application_id = 1")), /not a ting-router database/],
-    ["an older schema", () => (current(), create("DROP TABLE provider_accounts; DROP TABLE accounts; DROP TABLE vendor_apps; PRAGMA user_version = 5")), /has to be upgraded first/],
+    ["an older schema", () => (current(), create("DROP TABLE vendor_headers; DROP TABLE provider_routing; DROP TABLE provider_connections; DROP TABLE provider_accounts; DROP TABLE accounts; DROP TABLE vendor_apps; PRAGMA user_version = 5")), /has to be upgraded first/],
     ["a newer schema", () => (current(), create(`PRAGMA user_version = ${LATEST_VERSION + 1}`)), /is newer than this release supports/],
     ["a changed schema", () => (current(), create("CREATE TRIGGER t AFTER DELETE ON admin BEGIN DELETE FROM api_keys; END")), /does not match schema version/],
     ["the version of this release without its tables", () => create(`PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${LATEST_VERSION}`), /does not match schema version/],

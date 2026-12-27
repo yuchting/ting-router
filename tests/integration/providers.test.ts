@@ -155,3 +155,63 @@ test("a lost key keeps providers manageable and blocks only their use", () => {
   providers.update(id, { apiKey: "new", enabled: true });
   assert.equal(providers.resolveAlias("m")?.target.apiKey, "new");
 });
+
+test("multi-connection CRUD, round-robin selection, disabled connections, host change, and immediate model CRUD", () => {
+  const created = providers.create(INPUT);
+  assert.equal(created.connections.length, 1);
+  assert.equal(created.connections[0]!.name, "default");
+  assert.equal(created.roundRobin, false);
+  const firstConnId = created.connections[0]!.id;
+
+  const { connection: second } = providers.addConnection(created.id, { name: "backup", apiKey: "sk-key-2" });
+  const { connection: third } = providers.addConnection(created.id, { name: "disabled-key", apiKey: "sk-key-3", enabled: false });
+  assert.equal(providers.get(created.id).connections.length, 3);
+  assert.deepEqual(providers.get(created.id).connections.map((c) => c.position), [0, 1, 2]);
+
+  // Without round robin, always picks first enabled connection.
+  assert.equal(providers.target(created.id).apiKey, KEY);
+  assert.equal(providers.target(created.id).apiKey, KEY);
+
+  // With round robin, cycles across enabled connections and skips disabled ones.
+  providers.update(created.id, { roundRobin: true });
+  assert.deepEqual(
+    [providers.target(created.id).apiKey, providers.target(created.id).apiKey, providers.target(created.id).apiKey],
+    [KEY, "sk-key-2", KEY],
+  );
+
+  // Reordering moves backup to position 0.
+  providers.updateConnection(created.id, second.id, { position: 0 });
+  assert.deepEqual(providers.get(created.id).connections.map((c) => c.name), ["backup", "default", "disabled-key"]);
+  assert.equal(providers.connectionTarget(created.id, third.id).apiKey, "sk-key-3");
+
+  // Immediate model CRUD.
+  const added = providers.addModel(created.id, { upstreamModel: "m-one" });
+  assert.equal(added.model.alias, "m-one");
+  assert.throws(() => providers.addModel(created.id, { upstreamModel: "m-one" }), code("model_exists"));
+  const bulk = providers.addModelsBulk(created.id, ["m-one", "m-two", "m-three"]);
+  assert.deepEqual([bulk.added, bulk.omitted, bulk.provider.models.length], [2, 0, 3]);
+  providers.removeModel(created.id, added.model.id);
+  assert.equal(providers.get(created.id).models.length, 2);
+
+  // Disabling all connections hides models from resolveAlias and publicModels.
+  providers.updateConnection(created.id, second.id, { enabled: false });
+  providers.updateConnection(created.id, firstConnId, { enabled: false });
+  assert.equal(providers.resolveAlias("m-two"), null);
+  assert.deepEqual(providers.publicModels(), []);
+  assert.throws(() => providers.target(created.id), code("provider_unavailable"));
+
+  // Re-enable and verify host change requires explicit replacement for every kept connection.
+  providers.updateConnection(created.id, second.id, { enabled: true });
+  assert.throws(() => providers.update(created.id, { baseUrl: "https://other.example/v1" }), code("credentials_required"));
+  providers.update(created.id, {
+    baseUrl: "https://other.example/v1",
+    connections: [{ id: second.id, apiKey: "new-second" }],
+  });
+  assert.equal(providers.get(created.id).connections.length, 1);
+  assert.equal(providers.target(created.id).apiKey, "new-second");
+
+  // discardSecrets clears connection secrets too.
+  providers.discardSecrets();
+  assert.equal(providers.get(created.id).hasApiKey, false);
+  assert.equal(providers.get(created.id).enabled, false);
+});

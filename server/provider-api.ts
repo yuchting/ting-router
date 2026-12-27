@@ -55,31 +55,69 @@ export async function routeProviders({ providers, drafts, egress, secrets, accou
       return true;
   }
 
-  const [, id, action = ""] = /^\/api\/providers\/([\w-]{1,64})(?:\/(models|discover|test))?$/.exec(path) ?? [];
+  const [, id, action = "", itemId = "", subAction = ""] = /^\/api\/providers\/([\w-]{1,64})(?:\/(models|discover|test|connections)(?:\/([\w-]{1,64})(?:\/(test))?)?)?$/.exec(path) ?? [];
   if (!id) return false;
-  switch (`${method} ${action}`) {
-    case "PATCH ":
+  switch (`${method} ${action} ${itemId ? (subAction ? `item/${subAction}` : "item") : ""}`) {
+    case "PATCH  ":
       sendJson(res, 200, { provider: providers.update(id, await body(PROVIDER_BYTES)) });
       return true;
-    case "DELETE ":
+    case "DELETE  ":
       providers.remove(id);
       sendJson(res, 200, { ok: true });
       return true;
-    case "PUT models": {
+    case "PUT models ": {
       const { models, base } = await body(MODELS_BYTES);
       sendJson(res, 200, providers.replaceModels(id, models, base));
       return true;
     }
-    case "POST discover":
+    case "POST models ": {
+      const input = await body();
+      sendJson(res, 201, providers.addModel(id, { upstreamModel: input.upstreamModel, alias: input.alias }));
+      return true;
+    }
+    case "DELETE models item":
+      sendJson(res, 200, providers.removeModel(id, itemId));
+      return true;
+    case "POST models import":
+    case "POST models item": {
+      if (itemId !== "import") return false;
+      await body();
+      const target = await accounts.prepare(providers.target(id));
+      const result = await discoverModels(egress, target, canceled());
+      const stored = result.models.length > 0 ? providers.addModelsBulk(id, result.models) : { provider: providers.get(id), added: 0, omitted: 0 };
+      sendJson(res, 200, { ...stored, outcome: result.outcome, found: result.models.length, message: result.message, ...(result.builtIn ? { builtIn: true } : {}) });
+      return true;
+    }
+    case "POST connections ":
+      sendJson(res, 201, providers.addConnection(id, await body(PROVIDER_BYTES)));
+      return true;
+    case "PATCH connections item":
+      sendJson(res, 200, providers.updateConnection(id, itemId, await body(PROVIDER_BYTES)));
+      return true;
+    case "DELETE connections item":
+      sendJson(res, 200, providers.removeConnection(id, itemId));
+      return true;
+    case "POST connections item/test": {
+      await body();
+      const target = providers.connectionTarget(id, itemId);
+      const result = await testDraft(egress, target, canceled());
+      const connection = providers.get(id).connections.find((conn) => conn.id === itemId);
+      sendJson(res, 200, { connectionId: itemId, name: connection?.name ?? "", ...result });
+      return true;
+    }
+    case "POST discover ":
       await body();
       sendJson(res, 200, await discoverModels(egress, await accounts.prepare(providers.target(id)), canceled()));
       return true;
-    case "POST test": {
+    case "POST test ": {
       const input = await body();
       const model = requireString(input, "upstreamModel");
       if (!isUpstreamModel(model)) throw new AppError(422, "invalid_models", "Enter a valid model name.");
       if (input.acceptCost !== true) throw new AppError(422, "cost_not_accepted", "A model test is a real request that the provider can bill. Confirm it first.");
-      sendJson(res, 200, await testModel(egress, await accounts.prepare(providers.target(id)), model, canceled()));
+      const target = typeof input.connectionId === "string" && input.connectionId
+        ? providers.connectionTarget(id, input.connectionId)
+        : await accounts.prepare(providers.target(id));
+      sendJson(res, 200, await testModel(egress, target, model, canceled()));
       return true;
     }
   }

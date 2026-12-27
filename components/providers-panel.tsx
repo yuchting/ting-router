@@ -80,15 +80,17 @@ function ProviderList({ providers }: { providers: Provider[] | null }) {
         />
       )}
       {providers !== null && providers.length > 0 && (
-        <DataTable headings={["Name", "API format", "Base URL", "Models", "Status"]}>
+        <DataTable headings={["Name", "API format", "Base URL", "Connections", "Models", "Status"]}>
           {providers.map((provider) => {
-            const label = !provider.credentialsReadable ? "credential unreadable" : provider.enabled ? "enabled" : "disabled";
-            const tone = !provider.credentialsReadable ? "warning" : provider.enabled ? "success" : "neutral";
+            const noEnabledConn = provider.connections.length > 0 && provider.connections.every((conn) => !conn.enabled);
+            const label = !provider.credentialsReadable ? "credential unreadable" : !provider.enabled ? "disabled" : noEnabledConn ? "all connections disabled" : "enabled";
+            const tone = !provider.credentialsReadable || noEnabledConn ? "warning" : provider.enabled ? "success" : "neutral";
             return (
               <tr key={provider.id} className={TABLE_ROW}>
                 <td className={`${TABLE_CELL} font-medium whitespace-nowrap`}><a className={LINK} href={`./providers?id=${provider.id}`}>{provider.name}</a></td>
                 <td className={`${TABLE_CELL} whitespace-nowrap text-ink-subtle`}>{FORMAT_LABELS[provider.format]}</td>
                 <td className={`${TABLE_CELL} whitespace-nowrap`}><code>{provider.baseUrl}</code></td>
+                <td className={`${TABLE_CELL} tabular-nums`}>{provider.connections.length}</td>
                 <td className={`${TABLE_CELL} tabular-nums`}>{provider.models.length}</td>
                 <td className={TABLE_CELL}><Badge tone={tone}>{label}</Badge></td>
               </tr>

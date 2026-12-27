@@ -155,40 +155,41 @@ test("in the browser: add, discover, select all, rename, test, edit, disable and
     await page.getByRole("heading", { name: "Browser provider" }).waitFor();
     assert.equal((await page.content()).includes(PROVIDER_KEY), false);
 
-    // Discovery alone stores nothing.
-    await page.getByRole("button", { name: "Discover models" }).click();
-    await page.getByText("3 models found.").waitFor();
-    await page.reload();
-    await page.getByText("No models yet.").waitFor();
+    // Import immediately stores discovered models.
+    await page.getByRole("button", { name: "Import from /models" }).click();
+    await page.getByText("3 found, 3 added.").waitFor();
+    await page.getByRole("button", { name: "Delete third-model" }).click();
+    await page.getByRole("button", { name: "Delete third-model" }).waitFor({ state: "detached" });
 
-    await page.getByRole("button", { name: "Discover models" }).click();
-    await page.getByText("3 models found.").waitFor();
-    await page.getByLabel("Select all shown (3)").check();
-    await page.getByText("3 selected").waitFor();
-    await page.getByLabel("Use third-model").uncheck();
-    await page.getByLabel("Add a model name manually").fill("manual-model");
+    // Manual add stores immediately without a Save models button.
+    await page.getByLabel("Model ID").fill("manual-model");
     await page.getByRole("button", { name: "Add", exact: true }).click();
-    await page.getByLabel("Public name for real-model").fill("fast");
-    await page.getByRole("button", { name: "Save models" }).click();
-    await page.getByText("Saved. 3 models are public.").waitFor();
-    assert.equal(await page.getByLabel("Public name for second-model").inputValue(), "second-model");
+    await page.getByText("Added manual-model.").waitFor();
+    assert.equal(await page.getByRole("button", { name: "Save models" }).count(), 0);
 
-    // The cost warning can be declined.
-    const before = requests.length;
-    const messages: string[] = [];
-    page.once("dialog", (dialog) => {
-      messages.push(dialog.message());
-      void dialog.dismiss();
-    });
-    await page.getByRole("button", { name: "Test real-model" }).click();
-    assert.match(messages[0]!, /bill/);
-    assert.equal(requests.length, before);
-    page.on("dialog", (dialog) => void dialog.accept());
+    // Direct inline test (no confirmation dialog).
     await page.getByRole("button", { name: "Test real-model" }).click();
     await page.getByTestId("model-test").getByText(/Test passed for real-model.*status 200/).waitFor();
     await page.getByRole("button", { name: "Test manual-model" }).click();
     await page.getByTestId("model-test").getByText(/Test failed for manual-model: no such model/).waitFor();
 
+    // Multi-connection controls: add a second API key, toggle Round Robin, run Test One-by-One.
+    await page.getByRole("button", { name: "Add API Key" }).click();
+    const connDialog = page.getByRole("dialog");
+    await connDialog.getByLabel("Connection name").fill("backup-key");
+    await connDialog.getByLabel("API key").fill("sk-synthetic-backup");
+    await connDialog.getByRole("button", { name: "Add API Key" }).click();
+    await connDialog.waitFor({ state: "detached" });
+    assert.equal(await page.getByTestId("provider-connection").count(), 2);
+    await page.getByRole("switch", { name: "Round Robin" }).click();
+    await page.getByRole("button", { name: "Test One-by-One" }).click();
+    await page.getByTestId("connection-test").first().waitFor();
+    page.once("dialog", (dialog) => void dialog.accept());
+    await page.getByRole("button", { name: "Delete backup-key" }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="provider-connection"]').length === 1);
+
+    // Collapsible Custom Headers card.
+    await page.getByRole("button", { name: "Custom Headers" }).click();
     await page.getByRole("button", { name: "Add header" }).click();
     await page.getByLabel("Name", { exact: true }).fill("X-Team");
     await page.getByRole("combobox", { name: "Mode" }).selectOption("override");
@@ -203,50 +204,62 @@ test("in the browser: add, discover, select all, rename, test, edit, disable and
     const shots = process.env.TING_TEST_SCREENSHOTS;
     if (shots) await page.screenshot({ path: `${shots}/provider${nextMount.replaceAll("/", "-") || "-root"}.png`, fullPage: true });
 
-    // A new host needs every credential again, and all of it is one request.
+    // Edit modal: a new host needs every credential again, and all of it is one request.
     const stored = async () => (await (await signedIn()).send("GET", "/api/providers")).json.providers[0];
     const patches: any[] = [];
     page.on("request", (request) => void (request.method() === "PATCH" && patches.push(request.postDataJSON())));
     const original = await stored();
-    await page.getByLabel("Replace API key").fill("typed-for-the-old-host");
-    await page.getByLabel("Base URL").fill("https://other.example/v1");
-    await page.getByText("Credentials for https://other.example").waitFor();
-    const newKey = page.getByLabel("API key for the new host");
-    const newHeader = page.getByLabel("New value for header x-team");
+    await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+    const editDialog = page.getByRole("dialog");
+    await editDialog.getByLabel("Base URL").fill("https://other.example/v1");
+    await editDialog.getByText("Credentials for https://other.example").waitFor();
+    const newKey = editDialog.getByLabel("API key for default");
+    const newHeader = editDialog.getByLabel("New value for header x-team");
     assert.deepEqual([await newKey.inputValue(), await newHeader.inputValue()], ["", ""]);
     await newKey.fill("typed-for-other");
-    await page.getByLabel("Base URL").fill("https://third.example/v1");
+    await editDialog.getByLabel("Base URL").fill("https://third.example/v1");
     assert.equal(await newKey.inputValue(), "", "a value entered for one host is not offered to the next");
     // Nothing is sent while a value is neither entered nor removed.
-    await page.getByRole("button", { name: "Change host and save" }).click();
+    await editDialog.getByRole("button", { name: "Change host and save" }).click();
     assert.equal(await newKey.evaluate((input: HTMLInputElement) => input.validity.valueMissing), true);
     assert.equal(patches.length, 0);
-    await page.getByLabel("Provider name").fill("Moved provider");
+    await editDialog.getByLabel("Provider name").fill("Moved provider");
     await newKey.fill("bad key");
     await newHeader.fill("green");
-    await page.getByRole("button", { name: "Change host and save" }).click();
-    await page.getByText("Enter the API key as printable").waitFor();
+    await editDialog.getByRole("button", { name: "Change host and save" }).click();
+    await editDialog.getByText("Enter the API key as printable").waitFor();
     assert.deepEqual(await stored(), original, "a refused change stores nothing");
     if (shots) await page.screenshot({ path: `${shots}/host-change${nextMount.replaceAll("/", "-") || "-root"}.png`, fullPage: true });
     await newKey.fill("new-host-key");
-    await page.getByLabel("Remove header x-team").and(page.getByRole("checkbox")).check();
-    await page.getByRole("button", { name: "Change host and save" }).click();
-    await page.getByText("Saved.", { exact: true }).waitFor();
+    await editDialog.getByLabel("Remove header x-team").and(editDialog.getByRole("checkbox")).check();
+    await editDialog.getByRole("button", { name: "Change host and save" }).click();
+    await editDialog.waitFor({ state: "detached" });
     assert.equal(patches.length, 2);
-    assert.deepEqual(patches[1], { name: "Moved provider", format: "openai-chat", baseUrl: "https://third.example/v1", apiKey: "new-host-key", headers: [] });
+    assert.deepEqual(patches[1], {
+      name: "Moved provider",
+      format: "openai-chat",
+      baseUrl: "https://third.example/v1",
+      enabled: true,
+      connections: [{ id: original.connections[0].id, apiKey: "new-host-key" }],
+      headers: [],
+    });
     const moved = await stored();
     assert.deepEqual([moved.name, moved.baseUrl, moved.hasApiKey, moved.headers, moved.models], ["Moved provider", "https://third.example/v1", true, [], original.models]);
     assert.equal((await page.content()).includes("new-host-key"), false);
-    await page.getByLabel("Replace API key").waitFor();
-    await page.getByLabel("Provider name").fill("Browser provider");
-    await page.getByRole("button", { name: "Save connection" }).click();
+
+    // Rename back and disable via Edit modal.
+    await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+    await editDialog.getByLabel("Provider name").fill("Browser provider");
+    await editDialog.getByRole("switch", { name: "Provider enabled" }).click();
+    await editDialog.getByRole("button", { name: "Save changes" }).click();
+    await editDialog.waitFor({ state: "detached" });
     await page.getByRole("heading", { name: "Browser provider" }).waitFor();
-    await page.getByRole("button", { name: "Disable provider" }).click();
-    await page.getByRole("button", { name: "Enable provider" }).waitFor();
+    await page.getByText("disabled", { exact: true }).first().waitFor();
     await page.getByRole("link", { name: "Combo Models", exact: true }).click();
-    await page.getByRole("row", { name: "fast Browser provider real-model no" }).waitFor();
+    await page.getByRole("row", { name: "real-model Browser provider real-model no" }).waitFor();
     await page.getByRole("link", { name: "Browser provider" }).first().click();
-    await page.getByRole("button", { name: "Delete provider" }).click();
+    page.once("dialog", (dialog) => void dialog.accept());
+    await page.getByRole("button", { name: "Delete", exact: true }).first().click();
     await page.waitForURL(`${origin + mount}/providers`);
     await page.getByText("No custom providers yet.").waitFor();
     // The refused key is answered with 422, which Chrome logs.
@@ -299,44 +312,54 @@ test("in the browser: proxy settings are tested, used, and fail closed", async (
   await use("/ting");
   const credential = { username: "synthetic-user", password: "synthetic-pass" };
   const named = upstream.origin.replace("127.0.0.1", "origin.example");
-  for (const proxy of [await startSocksProxy({ credential }), await startConnectProxy(certificate, { credential })]) {
-    const { page, problems } = await openPage("/settings");
-    await page.getByLabel("Send provider traffic through a proxy").check();
-    await page.getByLabel("Proxy address").fill(proxy.url);
-    await page.getByLabel("Proxy user name").fill(credential.username);
-    await page.getByLabel("Proxy password").fill(credential.password);
-    await page.getByLabel("Test URL").fill(named);
-    await page.getByRole("button", { name: "Save proxy settings" }).click();
-    await page.getByText("Saved.").waitFor();
-    assert.equal(await page.getByLabel("Proxy password").inputValue(), "");
-    assert.equal((await page.content()).includes(credential.password), false);
-    await page.getByRole("button", { name: "Test saved settings" }).click();
-    await page.getByTestId("egress-test").getByText(/through the proxy: status 200, \d+ ms/).waitFor();
-    assert.equal(proxy.targets.at(-1), new URL(named).host);
-    const probe = requests.at(-1)!.headers;
-    assert.deepEqual([probe.authorization, probe["x-api-key"], probe["x-team"], probe.cookie], [undefined, undefined, undefined, undefined]);
+  for (const createProxy of [() => startSocksProxy({ credential }), () => startConnectProxy(certificate, { credential })]) {
+    const proxy = await createProxy();
+    let proxyClosed = false;
+    let page: Page | undefined;
+    try {
+      const opened = await openPage("/settings");
+      page = opened.page;
+      const { problems } = opened;
+      await page.getByLabel("Send provider traffic through a proxy").check();
+      await page.getByLabel("Proxy address").fill(proxy.url);
+      await page.getByLabel("Proxy user name").fill(credential.username);
+      await page.getByLabel("Proxy password").fill(credential.password);
+      await page.getByLabel("Test URL").fill(named);
+      await page.getByRole("button", { name: "Save proxy settings" }).click();
+      await page.getByText("Saved.").waitFor();
+      assert.equal(await page.getByLabel("Proxy password").inputValue(), "");
+      assert.equal((await page.content()).includes(credential.password), false);
+      await page.getByRole("button", { name: "Test saved settings" }).click();
+      await page.getByTestId("egress-test").getByText(/through the proxy: status 200, \d+ ms/).waitFor();
+      assert.equal(proxy.targets.at(-1), new URL(named).host);
+      const probe = requests.at(-1)!.headers;
+      assert.deepEqual([probe.authorization, probe["x-api-key"], probe["x-team"], probe.cookie], [undefined, undefined, undefined, undefined]);
 
-    const openai = new OpenAI({ apiKey: secret, baseURL: `${origin}/ting/v1`, maxRetries: 0 });
-    const stream = () => openai.chat.completions.stream({ model: "via-anthropic-messages", messages: [{ role: "user", content: "hi" }] }).finalChatCompletion();
-    const used = proxy.connections;
-    assert.equal((await stream()).choices[0]!.message.content, "Looking up.");
-    assert.ok(proxy.connections > used, "inference uses the proxy");
+      const openai = new OpenAI({ apiKey: secret, baseURL: `${origin}/ting/v1`, maxRetries: 0 });
+      const stream = () => openai.chat.completions.stream({ model: "via-anthropic-messages", messages: [{ role: "user", content: "hi" }] }).finalChatCompletion();
+      const used = proxy.connections;
+      assert.equal((await stream()).choices[0]!.message.content, "Looking up.");
+      assert.ok(proxy.connections > used, "inference uses the proxy");
 
-    await proxy.close();
-    const direct = connections;
-    await page.getByRole("button", { name: "Test saved settings" }).click();
-    await page.getByTestId("egress-test").getByText(/Failed after \d+ ms \(through the proxy\)/).waitFor();
-    await assert.rejects(stream(), OpenAI.InternalServerError);
-    assert.equal(connections, direct, "no direct connection after a proxy failure");
+      await proxy.close();
+      proxyClosed = true;
+      const direct = connections;
+      await page.getByRole("button", { name: "Test saved settings" }).click();
+      await page.getByTestId("egress-test").getByText(/Failed after \d+ ms \(through the proxy\)/).waitFor();
+      await assert.rejects(stream(), OpenAI.InternalServerError);
+      assert.equal(connections, direct, "no direct connection after a proxy failure");
 
-    if (process.env.TING_TEST_SCREENSHOTS) await page.screenshot({ path: `${process.env.TING_TEST_SCREENSHOTS}/egress.png`, fullPage: true });
-    await page.getByLabel("Send provider traffic through a proxy").uncheck();
-    await page.getByLabel("Remove the stored proxy credential").check();
-    await page.getByRole("button", { name: "Save proxy settings" }).click();
-    await page.getByText("Saved.").waitFor();
-    assert.equal((await stream()).choices[0]!.message.content, "Looking up.");
-    assert.deepEqual(problems, []);
-    await page.context().close();
+      if (process.env.TING_TEST_SCREENSHOTS) await page.screenshot({ path: `${process.env.TING_TEST_SCREENSHOTS}/egress.png`, fullPage: true });
+      await page.getByLabel("Send provider traffic through a proxy").uncheck();
+      await page.getByLabel("Remove the stored proxy credential").check();
+      await page.getByRole("button", { name: "Save proxy settings" }).click();
+      await page.getByText("Saved.").waitFor();
+      assert.equal((await stream()).choices[0]!.message.content, "Looking up.");
+      assert.deepEqual(problems, []);
+    } finally {
+      await page?.context().close();
+      if (!proxyClosed) await proxy.close();
+    }
   }
 });
 
@@ -367,45 +390,51 @@ test("providers survive a restart; backups need the separate key; a lost key is 
 
   // This proxy would also accept connections without the credential.
   const proxy = await startSocksProxy();
-  const setProxy = async (input: object) => (await (await signedIn()).send("PUT", "/api/egress", { enabled: true, proxyUrl: proxy.url, testUrl: "https://www.google.com", ...input })).json;
-  assert.equal((await setProxy({ credential: { username: "synthetic-user", password: "synthetic-pass" } })).hasCredential, true);
-  assert.equal((await ask()).model, "via-openai-chat");
-  const again = await run(process.execPath, ["server/cli.ts", "restore", backup, "--accept-credential-rollback"], { cwd: root, env });
-  assert.match(again.stdout, /now go out directly/);
-  assert.match(again.stderr, /Before the restore they went out through the proxy socks5:.*Check it/);
-  assert.equal((await setProxy({ credential: { username: "synthetic-user", password: "synthetic-pass" } })).hasCredential, true);
-  assert.equal((await ask()).model, "via-openai-chat");
+  try {
+    const setProxy = async (input: object) => (await (await signedIn()).send("PUT", "/api/egress", { enabled: true, proxyUrl: proxy.url, testUrl: "https://www.google.com", ...input })).json;
+    assert.equal((await setProxy({ credential: { username: "synthetic-user", password: "synthetic-pass" } })).hasCredential, true);
+    assert.equal((await ask()).model, "via-openai-chat");
+    const again = await run(process.execPath, ["server/cli.ts", "restore", backup, "--accept-credential-rollback"], { cwd: root, env });
+    assert.match(again.stdout, /now go out directly/);
+    assert.match(again.stderr, /Before the restore they went out through the proxy socks5:.*Check it/);
+    assert.equal((await setProxy({ credential: { username: "synthetic-user", password: "synthetic-pass" } })).hasCredential, true);
+    assert.equal((await ask()).model, "via-openai-chat");
 
-  renameSync(keyFile, `${keyFile}.lost`);
-  await assert.rejects(cli("discard-provider-secrets"), /Usage/);
-  await assert.rejects(cli("discard-provider-secrets", "--yes"), /Usage/);
-  assert.match(await cli("discard-provider-secrets", "--accept-secret-loss"), /3 providers were disabled.*All provider requests are blocked/s);
-  await assert.rejects(ask(), OpenAI.NotFoundError);
-  const admin = await signedIn();
-  const { providers } = (await admin.send("GET", "/api/providers")).json;
-  const { id } = providers.find((provider: any) => provider.format === "openai-chat");
-  assert.equal((await admin.send("PATCH", `/api/providers/${id}`, { apiKey: PROVIDER_KEY, enabled: true })).status, 200);
-  const used = [proxy.connections, connections];
-  await assert.rejects(ask(), OpenAI.InternalServerError);
-  await stop();
-  await start();
-  await assert.rejects(ask(), OpenAI.InternalServerError);
-  assert.deepEqual([proxy.connections, connections], used, "neither the proxy without its credential nor a direct connection is used");
+    renameSync(keyFile, `${keyFile}.lost`);
+    await assert.rejects(cli("discard-provider-secrets"), /Usage/);
+    await assert.rejects(cli("discard-provider-secrets", "--yes"), /Usage/);
+    assert.match(await cli("discard-provider-secrets", "--accept-secret-loss"), /3 providers were disabled.*All provider requests are blocked/s);
+    await assert.rejects(ask(), OpenAI.NotFoundError);
+    const admin = await signedIn();
+    const { providers } = (await admin.send("GET", "/api/providers")).json;
+    const { id } = providers.find((provider: any) => provider.format === "openai-chat");
+    assert.equal((await admin.send("PATCH", `/api/providers/${id}`, { apiKey: PROVIDER_KEY, enabled: true })).status, 200);
+    const used = [proxy.connections, connections];
+    await assert.rejects(ask(), OpenAI.InternalServerError);
+    await stop();
+    await start();
+    await assert.rejects(ask(), OpenAI.InternalServerError);
+    assert.deepEqual([proxy.connections, connections], used, "neither the proxy without its credential nor a direct connection is used");
 
-  const { page, problems } = await openPage("/settings");
-  await page.getByText("The stored proxy credential was discarded. All provider requests are blocked").waitFor();
-  await page.getByRole("button", { name: "Save proxy settings" }).click();
-  await page.getByText("The credential of the proxy was discarded, so").waitFor();
-  await page.getByLabel("This proxy needs no credential").check();
-  await page.getByRole("button", { name: "Save proxy settings" }).click();
-  await page.getByText("Saved.").waitFor();
-  assert.equal(await page.getByText("All provider requests are blocked").count(), 0);
-  assert.deepEqual(problems.filter((problem) => !/status of 422/.test(problem)), []);
-  await page.context().close();
-  assert.equal((await ask()).model, "via-openai-chat");
-  assert.ok(proxy.connections > used[0]!);
-  await setProxy({ enabled: false });
-  await proxy.close();
+    const { page, problems } = await openPage("/settings");
+    try {
+      await page.getByText("The stored proxy credential was discarded. All provider requests are blocked").waitFor();
+      await page.getByRole("button", { name: "Save proxy settings" }).click();
+      await page.getByText("The credential of the proxy was discarded, so").waitFor();
+      await page.getByLabel("This proxy needs no credential").check();
+      await page.getByRole("button", { name: "Save proxy settings" }).click();
+      await page.getByText("Saved.").waitFor();
+      assert.equal(await page.getByText("All provider requests are blocked").count(), 0);
+      assert.deepEqual(problems.filter((problem) => !/status of 422/.test(problem)), []);
+    } finally {
+      await page.context().close();
+    }
+    assert.equal((await ask()).model, "via-openai-chat");
+    assert.ok(proxy.connections > used[0]!);
+    await setProxy({ enabled: false });
+  } finally {
+    await proxy.close();
+  }
 });
 
 test("the process never printed a credential", () => {

@@ -69,7 +69,7 @@ export function Card({
           <h2 className="text-heading-sm font-semibold text-ink">{title}</h2>
           {description && <p className="mt-050 text-body-sm text-ink-subtle">{description}</p>}
         </div>
-        {action && <div className="flex shrink-0 flex-wrap gap-100">{action}</div>}
+        {action && <div className="flex min-w-0 max-w-full flex-wrap gap-100">{action}</div>}
       </div>
       {children}
     </section>
@@ -231,6 +231,46 @@ export function Button({
 
 export function ErrorText({ children }: { children: string | null }) {
   return <p role="alert" className="text-body-md font-medium text-danger empty:hidden">{children}</p>;
+}
+
+export function Switch({
+  checked,
+  onChange,
+  label,
+  disabled = false,
+  ariaLabel,
+}: {
+  checked: boolean;
+  onChange(next: boolean): void;
+  label?: string;
+  disabled?: boolean;
+  ariaLabel?: string;
+}) {
+  const control = (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel ?? label ?? "Toggle"}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`inline-flex h-300 w-500 shrink-0 items-center rounded-full border p-025 transition-colors disabled:opacity-50 ${
+        checked ? "justify-end border-transparent bg-brand" : "justify-start border-line-input bg-surface-subtle"
+      }`}
+    >
+      <span
+        aria-hidden="true"
+        className={`size-200 rounded-full transition-colors ${checked ? "bg-ink-on-brand" : "bg-ink-subtle"}`}
+      />
+    </button>
+  );
+  if (!label) return control;
+  return (
+    <span className="inline-flex items-center gap-100 text-body-sm font-medium text-ink-subtle">
+      <span>{label}</span>
+      {control}
+    </span>
+  );
 }
 
 export function DataTable({

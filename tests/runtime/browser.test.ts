@@ -144,6 +144,11 @@ test("one build serves root, /ting, /tools/ting and root again", async () => {
     assert.equal(await page.getByTestId("api-base").textContent(), `${publicUrl}/v1`);
     assert.equal(await page.getByTestId("anthropic-base").count(), 0);
 
+    await page.goto(`${publicUrl}/management`);
+    await page.getByRole("heading", { name: "Client base URL", exact: true }).waitFor();
+    assert.equal(await page.getByTestId("api-base").textContent(), `${publicUrl}/v1`);
+    assert.equal(await page.getByText("Anthropic base URL").count(), 0);
+
     await page.getByRole("button", { name: "Sign out" }).click();
     await page.waitForURL(`${publicUrl}/login`);
 

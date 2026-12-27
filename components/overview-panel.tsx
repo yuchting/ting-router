@@ -51,7 +51,7 @@ export function OverviewPanel({ effectiveUrl, configured }: { effectiveUrl: stri
   const activeKeys = data?.keys.filter((k) => k.status === "active").length ?? 0;
   const totalModels = data?.providers.reduce((sum, p) => sum + p.models.length, 0) ?? 0;
   const enabledCombos = data?.combos.filter((c) => c.enabled).length ?? 0;
-  const openaiBase = `${effectiveUrl}/v1`;
+  const apiBase = `${effectiveUrl}/v1`;
 
   const metrics = [
     {
@@ -107,21 +107,14 @@ export function OverviewPanel({ effectiveUrl, configured }: { effectiveUrl: stri
       </div>
       <div className="grid grid-cols-1 gap-300 md:grid-cols-12">
         <div className="md:col-span-7">
-          <Card title="Client endpoints" description="Connect OpenAI- and Anthropic-compatible SDKs using an API key from this console.">
-            <dl className="space-y-150">
-              <div className="flex flex-wrap items-center justify-between gap-100 rounded-md border border-line bg-surface-sunken px-150 py-100">
+          <Card title="Client base URL" description="Use one base URL for OpenAI- and Anthropic-compatible clients, with an API key from this console.">
+            <dl className="grid grid-cols-1 gap-150">
+              <div className="flex flex-wrap items-center justify-between gap-100 rounded-md border border-line bg-surface-sunken px-150 py-150">
                 <div className="min-w-0">
-                  <dt className="text-body-sm font-medium text-ink-subtle">OpenAI base URL</dt>
-                  <dd><code className="break-all text-ink">{openaiBase}</code></dd>
+                  <dt className="mb-050 text-body-sm font-medium text-ink-subtle">OpenAI- and Anthropic-compatible clients</dt>
+                  <dd><code data-testid="api-base" className="break-all text-ink">{apiBase}</code></dd>
                 </div>
-                <CopyButton value={openaiBase} ariaLabel="Copy OpenAI base URL" />
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-100 rounded-md border border-line bg-surface-sunken px-150 py-100">
-                <div className="min-w-0">
-                  <dt className="text-body-sm font-medium text-ink-subtle">Anthropic base URL</dt>
-                  <dd><code className="break-all text-ink">{effectiveUrl}</code></dd>
-                </div>
-                <CopyButton value={effectiveUrl} ariaLabel="Copy Anthropic base URL" />
+                <CopyButton value={apiBase} ariaLabel="Copy API base URL" />
               </div>
             </dl>
             {!configured && <p className="mt-150 text-body-sm text-ink-subtle">Loopback default shown. Set a public base URL in <a className={LINK} href="./settings">Settings</a> for remote access.</p>}

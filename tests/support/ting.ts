@@ -3,6 +3,7 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { AuthorizationOptions } from "../../server/accounts/authorizations.ts";
+import type { OAuthLogSink } from "../../server/accounts/oauth-log.ts";
 import type { VendorAdapter } from "../../server/accounts/vendor.ts";
 import { AdminAuth, INITIAL_PASSWORD } from "../../server/admin-auth.ts";
 import { openDatabase } from "../../server/database.ts";
@@ -65,6 +66,8 @@ export interface StartOptions {
   draftLimits?: Partial<DraftLimits>;
   /** Pretends every connection comes from this address, without an external listener. */
   peerAddress?: string;
+  /** Overrides OAuth diagnostic log sink (silent by default in tests). */
+  oauthLogSink?: OAuthLogSink;
 }
 
 export async function startTing(options: StartOptions = {}): Promise<TestInstance> {
@@ -81,7 +84,7 @@ export async function startTing(options: StartOptions = {}): Promise<TestInstanc
   };
   const servers = createTingServer({
     config: { host: "127.0.0.1", port, tlsProxyPort: null, dataDir: dir.path, historyDir: dir.path, keyFile: join(dir.path, "provider.key"), privateUpstreams: options.privateUpstreams ?? new Set() }, db, renderer, extraRoutes: options.extraRoutes, inferenceLimits: options.limits,
-    inferenceHooks: options.hooks, modifierRules: options.rules, sessionLimits: options.sessionLimits, historyConfig: options.history, vendorAdapters: options.vendors, authorizationOptions: options.authorization, draftLimits: options.draftLimits,
+    inferenceHooks: options.hooks, modifierRules: options.rules, sessionLimits: options.sessionLimits, historyConfig: options.history, vendorAdapters: options.vendors, authorizationOptions: options.authorization, draftLimits: options.draftLimits, oauthLogSink: options.oauthLogSink ?? (() => undefined),
   });
   if (options.peerAddress) {
     for (const server of [servers.direct, servers.tlsProxy]) {

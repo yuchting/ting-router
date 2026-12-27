@@ -20,7 +20,7 @@ import { PASSWORD, startTing, type TestInstance } from "../support/ting.ts";
 
 const MOUNTS = [{ mount: "", strip: false }, { mount: "/ting", strip: false }, { mount: "/tools/ting", strip: true }];
 const KEY = "sk-synthetic-draft-key";
-const VENDORS = ["ChatGPT (SIWC Plan)", "ChatGPT (Codex CLI)", "GitHub Copilot", "Claude (Claude Code)", "Google AI Ultra", "Google Antigravity", "Google Gemini CLI", "xAI / Grok"];
+const VENDORS = ["ChatGPT (SIWC Plan)", "ChatGPT (Codex CLI)", "GitHub Copilot", "Claude (Claude Code)", "Google AI Ultra", "Google Antigravity", "xAI / Grok"];
 const shots = process.env.TING_TEST_SCREENSHOTS;
 const buildId = () => readFileSync(new URL("../../.next/BUILD_ID", import.meta.url), "utf8");
 const initialBuildId = buildId();
@@ -233,7 +233,7 @@ test("both dialogs test a draft without saving it, forget the result after a cha
 
 test("only Google AI Ultra has lost its risk notice, on its page and in its sign-in", async () => {
   const { page, problems } = await openConsole(MOUNTS[1]!);
-  for (const [id, action, hasNotice] of [["google-ai-ultra", "Sign in with Google AI Ultra", false], ["claude", "Sign in with Claude", true], ["codex", "Sign in with Codex CLI", true], ["github-copilot", "Sign in with GitHub Copilot", true], ["google-antigravity", "Sign in with Antigravity", true], ["google-gemini-cli", "Sign in with Gemini CLI", true], ["xai", "Sign in with xAI / Grok", true]] as const) {
+  for (const [id, action, hasNotice] of [["google-ai-ultra", "Sign in with Google AI Ultra", false], ["claude", "Sign in with Claude", true], ["codex", "Sign in with Codex CLI", true], ["github-copilot", "Sign in with GitHub Copilot", true], ["google-antigravity", "Sign in with Antigravity", true], ["xai", "Sign in with xAI / Grok", true]] as const) {
     await page.goto(`${base}/providers?vendor=${id}`);
     await page.getByRole("button", { name: action }).click();
     await dialogOf(page).getByRole("checkbox").waitFor();

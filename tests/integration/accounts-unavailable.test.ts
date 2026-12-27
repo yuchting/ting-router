@@ -140,7 +140,7 @@ test("an admin can clean everything up, and is told that nothing was revoked", a
   assert.deepEqual([accounts, unusedApps, proxy.connections], [[], [], 0]);
 });
 
-test("default createTingServer wires all 8 production OAuth vendors prioritizing device and paste over BasePath", async () => {
+test("default createTingServer wires all 7 production OAuth vendors prioritizing device and paste over BasePath", async () => {
   const defaultTing = await startTing();
   try {
     const remote = new Client(`${defaultTing.tlsOrigin}/ting`, "https://example.com", { "x-forwarded-proto": "https" });
@@ -149,7 +149,7 @@ test("default createTingServer wires all 8 production OAuth vendors prioritizing
     const { vendors } = (await remote.send("GET", "/api/accounts")).json;
     assert.deepEqual(
       vendors.map(({ id }: any) => id),
-      ["chatgpt", "codex", "github-copilot", "claude", "google-ai-ultra", "google-antigravity", "google-gemini-cli", "xai"],
+      ["chatgpt", "codex", "github-copilot", "claude", "google-ai-ultra", "google-antigravity", "xai"],
     );
     for (const vendor of vendors) {
       assert.ok(vendor.signIn !== null, vendor.id);

@@ -2,6 +2,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { Accounts } from "../../server/accounts/accounts.ts";
 import { OAuthClient } from "../../server/accounts/oauth-client.ts";
+import { createOAuthLogger } from "../../server/accounts/oauth-log.ts";
 import type { VendorAdapter } from "../../server/accounts/vendor.ts";
 import { Egress } from "../../server/egress.ts";
 import { Providers } from "../../server/providers.ts";
@@ -16,8 +17,9 @@ export function openAccounts(db: DatabaseSync, dataDir: string, vendor: FakeVend
   const secrets = new SecretStore(db, join(dataDir, "provider.key"));
   const egress = new Egress(db, secrets, allowed);
   const providers = new Providers(db, secrets, allowed, new Set(adapters.map(({ info }) => info.id)));
-  const oauth = new OAuthClient(egress);
-  const accounts = new Accounts(db, secrets, providers, oauth, new Map(adapters.map((adapter) => [adapter.info.id, adapter])), { now: () => Date.now() + clock.ahead, ...(disconnectWaitMs === undefined ? {} : { disconnectWaitMs }) });
+  const logger = createOAuthLogger({ sink: () => undefined });
+  const oauth = new OAuthClient(egress, logger);
+  const accounts = new Accounts(db, secrets, providers, oauth, new Map(adapters.map((adapter) => [adapter.info.id, adapter])), { logger, now: () => Date.now() + clock.ahead, ...(disconnectWaitMs === undefined ? {} : { disconnectWaitMs }) });
   return { accounts, clock, egress, providers, secrets };
 }
 

@@ -34,6 +34,95 @@ function extractProjectId(value: unknown): string | undefined {
   return undefined;
 }
 
+const ANTIGRAVITY_PROJECT_ID = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+const ANTIGRAVITY_METADATA_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const ANTIGRAVITY_LOCAL_PROJECTS = new Set(["default-cli-project", "outside-of-project", "agy-sobi-project"]);
+const ANTIGRAVITY_DENIAL_REASONS = new Set([
+  "DASHER_USER",
+  "INELIGIBLE_ACCOUNT",
+  "NON_USER_ACCOUNT",
+  "RESTRICTED_AGE",
+  "RESTRICTED_NETWORK",
+  "UNKNOWN_LOCATION",
+  "UNSUPPORTED_CLIENT",
+  "UNSUPPORTED_LOCATION",
+  "VALIDATION_REQUIRED",
+]);
+
+function extractValidAntigravityProject(raw: unknown): string | undefined {
+  const id = extractProjectId(raw)?.replace(/^projects\//i, "");
+  if (!id) return undefined;
+  if (!ANTIGRAVITY_PROJECT_ID.test(id) || ANTIGRAVITY_LOCAL_PROJECTS.has(id)) {
+    throw new VendorError("access_denied", "refused", "Antigravity did not return a valid Google Cloud project for this account.");
+  }
+  return id;
+}
+
+function extractTierId(data: Record<string, unknown>, keys: readonly string[]): string {
+  for (const key of keys) {
+    const tier = data[key];
+    if (isObject(tier) && typeof tier.id === "string" && ANTIGRAVITY_METADATA_ID.test(tier.id)) {
+      return tier.id;
+    }
+  }
+  return "";
+}
+
+function resolveAntigravityLoginTier(data: Record<string, unknown>): string {
+  const paid = extractTierId(data, ["paidTier", "paid_tier"]);
+  if (paid) return paid;
+  const current = extractTierId(data, ["currentTier", "current_tier"]);
+  if (current) return current;
+  const allowed = data.allowedTiers ?? data.allowed_tiers;
+  if (Array.isArray(allowed)) {
+    const preferred = allowed.find((entry) => isObject(entry) && (entry.isDefault === true || entry.is_default === true) && typeof entry.id === "string" && ANTIGRAVITY_METADATA_ID.test(entry.id));
+    if (isObject(preferred) && typeof preferred.id === "string") return preferred.id;
+    const first = allowed.find((entry) => isObject(entry) && typeof entry.id === "string" && ANTIGRAVITY_METADATA_ID.test(entry.id));
+    if (isObject(first) && typeof first.id === "string") return first.id;
+  }
+  return "";
+}
+
+function assertAntigravityEligible(data: Record<string, unknown>, selectedTier: string): void {
+  if (data.projectValidationError != null || data.project_validation_error != null) {
+    throw new VendorError("access_denied", "refused", "Google rejected Antigravity project validation for this account.");
+  }
+  for (const key of ["ineligibleTiers", "ineligible_tiers"] as const) {
+    if (!Object.hasOwn(data, key)) continue;
+    const list = data[key];
+    if (!Array.isArray(list)) {
+      throw new VendorError("access_denied", "refused", "Google did not confirm Antigravity eligibility for this account.");
+    }
+    for (const raw of list) {
+      const entry = isObject(raw) ? raw : {};
+      let id = "";
+      for (const field of ["tierId", "tier_id"] as const) {
+        if (!Object.hasOwn(entry, field)) continue;
+        const val = entry[field];
+        if (typeof val !== "string" || !ANTIGRAVITY_METADATA_ID.test(val) || (id !== "" && val !== id)) {
+          throw new VendorError("access_denied", "refused", "Google did not confirm Antigravity eligibility for this account.");
+        }
+        id = val;
+      }
+      if (!selectedTier || !id || id.toLowerCase() === selectedTier.toLowerCase()) {
+        throw new VendorError("access_denied", "refused", "Google did not confirm Antigravity access for this account, plan, or region.");
+      }
+      let reason = "";
+      for (const field of ["reasonCode", "reason_code"] as const) {
+        if (!Object.hasOwn(entry, field)) continue;
+        const val = entry[field];
+        if (typeof val !== "string" || !ANTIGRAVITY_DENIAL_REASONS.has(val) || (reason !== "" && val !== reason)) {
+          throw new VendorError("access_denied", "refused", "Google did not confirm Antigravity access for this account, plan, or region.");
+        }
+        reason = val;
+      }
+      if (!reason) {
+        throw new VendorError("access_denied", "refused", "Google did not confirm Antigravity access for this account, plan, or region.");
+      }
+    }
+  }
+}
+
 function unwrapVal(value: unknown): string | null {
   if (isObject(value) && "val" in value) return plainNumber(value.val);
   return plainNumber(value);
@@ -50,15 +139,17 @@ export function chatgptSiwc(overrides: { issuer?: string; api?: string } = {}): 
     flows: ["paste", "callback"],
     paste: "url",
     loopback: false,
-    fixedRedirect: { host: "127.0.0.1", port: 1455, path: "/auth/callback" },
+    fixedRedirect: { host: "127.0.0.1", port: 1456, path: "/auth/callback" },
     tolerateOmittedRefreshScope: true,
     refreshLeadMs: 5 * 60_000,
+    agentNameHint: "ChatGPT",
+    hostParameter: null,
     info: {
       id: "chatgpt",
       name: "ChatGPT (SIWC Plan)",
       summary: "Sign in with ChatGPT using dynamic client registration (oaiapp_*) and the official Responses API.",
       capabilities: [
-        { area: "Authorization", state: "supported", detail: "Authorization Code + PKCE + OIDC nonce via 127.0.0.1:1455/auth/callback (paste URL or automatic local callback)." },
+        { area: "Authorization", state: "supported", detail: "Authorization Code + PKCE + OIDC nonce via 127.0.0.1:1456/auth/callback (paste URL or automatic local callback)." },
         { area: "Inference", state: "supported", detail: "OpenAI Responses API with preview limitations (store: false, stream: true, no max_output_tokens)." },
         { area: "Renewal and revocation", state: "supported", detail: "Honors earliest_refresh_at, rotates refresh tokens, and supports OAuth revocation." },
         { area: "Quota", state: "unavailable", detail: "OpenAI does not expose a documented plan-usage API for SIWC." },
@@ -83,7 +174,7 @@ export function openaiCodex(overrides: { issuer?: string; api?: string; quotaUrl
       capabilities: [
         { area: "Authorization", state: "supported", detail: "Codex device code flow (preferred) or PKCE via http://localhost:1455/auth/callback." },
         { area: "Inference", state: "supported", detail: "OpenAI Responses API via chatgpt.com/backend-api/codex/responses." },
-        { area: "Renewal and revocation", state: "supported", detail: "Form-encoded refresh with proactive 8-day rotation; no revocation endpoint." },
+        { area: "Renewal and revocation", state: "supported", detail: "Form code exchange and JSON refresh (preserves unrotated refresh token) with proactive 8-day rotation; no revocation endpoint." },
         { area: "Quota", state: "supported", detail: "Reads primary and secondary rate-limit windows from /backend-api/wham/usage." },
       ],
       alternative: "An OpenAI Platform API key on the Providers page.",
@@ -105,9 +196,8 @@ export function openaiCodex(overrides: { issuer?: string; api?: string; quotaUrl
     loopback: false,
     fixedRedirect: { host: "localhost", port: 1455, path: "/auth/callback" },
     pkce: true,
-    pkceBytes: 96,
+    pkceBytes: 32,
     scope: "openid profile email offline_access",
-    refreshScope: "openid profile email",
     requiredScopes: ["openid", "profile", "email"],
     strictRenewal: false,
     parameters: {},
@@ -115,7 +205,6 @@ export function openaiCodex(overrides: { issuer?: string; api?: string; quotaUrl
       id_token_add_organizations: "true",
       codex_cli_simplified_flow: "true",
       originator: "codex_cli_rs",
-      prompt: "login",
     },
     hostParameter: null,
     openid: "decode",
@@ -198,14 +287,16 @@ export function githubCopilot(overrides: { issuer?: string; apiBase?: string; in
         authorization: `Bearer ${ghToken}`,
         accept: "application/json",
         "user-agent": COPILOT_AUTH_UA,
-        "editor-version": "copilot-cli/1.0.117",
-        "copilot-integration-id": "copilot-sdk",
-        "x-github-api-version": "2026-09-21",
       };
       const userRes = await ctx.request({ url: `${apiBase}/user`, headers });
-      const user = isObject(userRes.json) ? userRes.json : null;
-      const subject = user && (typeof user.id === "number" || typeof user.id === "string") ? String(user.id) : null;
-      const identity = user && typeof user.login === "string" && user.login ? user.login : user && typeof user.email === "string" && user.email ? user.email : null;
+      const user = userRes.status === 200 && isObject(userRes.json) ? userRes.json : null;
+      const rawId = user?.id;
+      const numericId = typeof rawId === "number" ? rawId : typeof rawId === "string" && /^\d+$/.test(rawId) ? Number(rawId) : 0;
+      if (!user || !Number.isFinite(numericId) || numericId <= 0) {
+        throw new VendorError("vendor_answer_invalid", "refused", "Failed to read a valid GitHub account ID.");
+      }
+      const subject = String(rawId);
+      const identity = typeof user.login === "string" && user.login ? user.login : typeof user.email === "string" && user.email ? user.email : null;
 
       const copilotRes = await ctx.request({ url: `${apiBase}/copilot_internal/v2/token`, headers });
       if (copilotRes.status === 401 || copilotRes.status === 403) {
@@ -217,7 +308,7 @@ export function githubCopilot(overrides: { issuer?: string; apiBase?: string; in
       const copilotToken = typeof copilotRes.json.token === "string" ? copilotRes.json.token : "";
       const rawExp = copilotRes.json.expires_at;
       const expiresAt = typeof rawExp === "number" && rawExp > 0 ? Math.floor(rawExp * (rawExp < 1e12 ? 1000 : 1)) : 0;
-      if (!copilotToken || expiresAt <= 0) {
+      if (!copilotToken || expiresAt <= Date.now()) {
         throw new VendorError("vendor_answer_invalid", "refused", "The GitHub Copilot token response was invalid.");
       }
       const endpoints = isObject(copilotRes.json.endpoints) ? copilotRes.json.endpoints : null;
@@ -309,7 +400,12 @@ export function claudeCode(overrides: { authOrigin?: string; tokenOrigin?: strin
       const org = isObject(res.json.organization) ? res.json.organization : null;
       const accountUuid = typeof account?.uuid === "string" && account.uuid ? account.uuid : undefined;
       const orgUuid = typeof org?.uuid === "string" && org.uuid ? org.uuid : undefined;
-      const identity = typeof account?.email_address === "string" && account.email_address ? account.email_address : null;
+      const identity =
+        typeof account?.email === "string" && account.email.trim()
+          ? account.email.trim()
+          : typeof account?.email_address === "string" && account.email_address.trim()
+            ? account.email_address.trim()
+            : null;
       return {
         subject: accountUuid ?? null,
         identity,
@@ -385,8 +481,8 @@ export function claudeCode(overrides: { authOrigin?: string; tokenOrigin?: strin
       const claudeDeviceId = tokens.meta?.claudeDeviceId ?? randomBytes(32).toString("hex");
       return {
         ...tokens,
-        subject: tokens.subject ?? profile.subject,
-        identity: tokens.identity ?? profile.identity,
+        subject: profile.subject ?? tokens.subject,
+        identity: profile.identity ?? tokens.identity,
         meta: {
           ...tokens.meta,
           claudeDeviceId,
@@ -400,8 +496,8 @@ export function claudeCode(overrides: { authOrigin?: string; tokenOrigin?: strin
       const claudeDeviceId = tokens.meta?.claudeDeviceId ?? previous.meta?.claudeDeviceId ?? randomBytes(32).toString("hex");
       return {
         ...tokens,
-        subject: tokens.subject ?? profile.subject,
-        identity: tokens.identity ?? profile.identity,
+        subject: profile.subject ?? tokens.subject,
+        identity: profile.identity ?? tokens.identity,
         meta: {
           ...previous.meta,
           ...tokens.meta,
@@ -550,7 +646,7 @@ export function googleAntigravity(overrides: {
   const authOrigin = overrides.authOrigin ?? "https://accounts.google.com";
   const tokenOrigin = overrides.tokenOrigin ?? "https://oauth2.googleapis.com";
   const userinfoUrl = overrides.userinfoUrl ?? "https://www.googleapis.com/oauth2/v2/userinfo";
-  const cloudcodeOrigin = overrides.cloudcodeOrigin ?? "https://cloudcode-pa.googleapis.com";
+  const cloudcodeOrigin = overrides.cloudcodeOrigin ?? "https://daily-cloudcode-pa.googleapis.com";
   const inferenceOrigin = overrides.inferenceOrigin ?? "https://daily-cloudcode-pa.googleapis.com";
   const pollDelayMs = overrides.pollDelayMs ?? 1_000;
 
@@ -626,53 +722,76 @@ export function googleAntigravity(overrides: {
 
       const headers = { authorization: `Bearer ${current.accessToken}`, "user-agent": ANTIGRAVITY_UA, "content-type": "application/json" };
       const userRes = await ctx.request({ url: `${userinfoUrl}?alt=json`, headers });
-      const user = isObject(userRes.json) ? userRes.json : null;
-      if (user?.verified_email === false) {
-        throw new VendorError("access_denied", "refused", "The Google account email address is not verified.");
+      const user = userRes.status === 200 && isObject(userRes.json) ? userRes.json : null;
+      const email = typeof user?.email === "string" ? user.email.trim() : "";
+      const userId = typeof user?.id === "string" ? user.id.trim() : "";
+      if (user?.verified_email !== true || !userId || !email) {
+        throw new VendorError("access_denied", "refused", "Antigravity requires a verified Google account identity.");
       }
-      const subject = user && typeof user.id === "string" && user.id ? user.id : current.subject;
-      const identity = user && typeof user.email === "string" && user.email ? user.email : current.identity;
 
+      const cloudHeaders = { ...headers, "x-aicode-account-track": "consumer" };
       const metaBody = { ideType: "ANTIGRAVITY" };
       const loadRes = await ctx.request({
         url: `${cloudcodeOrigin}/v1internal:loadCodeAssist`,
         method: "POST",
-        headers,
+        headers: cloudHeaders,
         body: JSON.stringify({ metadata: metaBody, mode: "FULL_ELIGIBILITY_CHECK" }),
       });
       const load = isObject(loadRes.json) ? loadRes.json : {};
-      let projectId = extractProjectId(load.cloudaicompanionProject);
-      const paidTier = isObject(load.paidTier) && typeof load.paidTier.id === "string" ? load.paidTier.id : undefined;
+      const selectedTier = resolveAntigravityLoginTier(load);
+      assertAntigravityEligible(load, selectedTier);
+      let projectId = extractValidAntigravityProject(load.cloudaicompanionProject ?? load.cloudaicompanion_project);
+      let paidTier = extractTierId(load, ["paidTier", "paid_tier"]) || undefined;
 
       if (!projectId) {
-        const tierList = Array.isArray(load.allowedTiers) ? load.allowedTiers : [];
-        const chosen = tierList.find((t) => isObject(t) && t.isDefault === true) ?? tierList[0];
-        const tierId = isObject(chosen) && typeof chosen.id === "string" ? chosen.id : "free-tier";
+        if (!selectedTier) {
+          throw new VendorError("access_denied", "refused", "Google did not return an eligible Antigravity tier for this account.");
+        }
         const onboardRes = await ctx.request({
           url: `${cloudcodeOrigin}/v1internal:onboardUser`,
           method: "POST",
-          headers,
-          body: JSON.stringify({ tierId, metadata: metaBody }),
+          headers: cloudHeaders,
+          body: JSON.stringify({ tierId: selectedTier, metadata: metaBody }),
         });
         let op = isObject(onboardRes.json) ? onboardRes.json : {};
         for (let attempt = 0; attempt < 30 && op.done !== true && typeof op.name === "string" && op.name; attempt++) {
           await delay(pollDelayMs);
-          const pollRes = await ctx.request({ url: `${cloudcodeOrigin}/v1internal/${op.name.replace(/^\/+/, "")}`, headers });
+          const pollRes = await ctx.request({ url: `${cloudcodeOrigin}/v1internal/${op.name.replace(/^\/+/, "")}`, headers: cloudHeaders });
           if (!isObject(pollRes.json)) break;
           op = pollRes.json;
         }
         const responseObj = isObject(op.response) ? op.response : {};
-        projectId = extractProjectId(responseObj.cloudaicompanionProject);
+        projectId = extractValidAntigravityProject(responseObj.cloudaicompanionProject ?? responseObj.cloudaicompanion_project);
+        if (!projectId) {
+          throw new VendorError("access_denied", "refused", "Antigravity did not return a valid Google Cloud project after onboarding.");
+        }
+      } else if (!paidTier) {
+        const secondRes = await ctx.request({
+          url: `${cloudcodeOrigin}/v1internal:loadCodeAssist`,
+          method: "POST",
+          headers: cloudHeaders,
+          body: JSON.stringify({ metadata: metaBody, mode: "FULL_ELIGIBILITY_CHECK", cloudaicompanionProject: projectId }),
+        });
+        const second = isObject(secondRes.json) ? secondRes.json : {};
+        const secondTier = resolveAntigravityLoginTier(second) || selectedTier;
+        if (secondTier !== selectedTier) assertAntigravityEligible(load, secondTier);
+        assertAntigravityEligible(second, secondTier);
+        const secondProject = extractValidAntigravityProject(second.cloudaicompanionProject ?? second.cloudaicompanion_project);
+        if (secondProject && secondProject !== projectId) {
+          throw new VendorError("access_denied", "refused", "Antigravity returned inconsistent Google Cloud projects.");
+        }
+        if (secondProject) projectId = secondProject;
+        paidTier = extractTierId(second, ["paidTier", "paid_tier"]) || undefined;
       }
 
       return {
         ...current,
-        subject,
-        identity,
+        subject: userId,
+        identity: email,
         meta: {
           ...current.meta,
           googleOauthClient: "unified",
-          ...(projectId ? { googleProjectId: projectId } : {}),
+          googleProjectId: projectId,
           ...(paidTier ? { googlePaidTier: paidTier } : {}),
         },
       };
@@ -719,132 +838,7 @@ export function googleAntigravity(overrides: {
   };
 }
 
-// --- 7. Google Gemini CLI (no PKCE + Cloud Code v1internal) ---
-
-export function googleGeminiCli(overrides: {
-  authOrigin?: string;
-  tokenOrigin?: string;
-  userinfoUrl?: string;
-  cloudcodeOrigin?: string;
-} = {}): VendorAdapter {
-  const authOrigin = overrides.authOrigin ?? "https://accounts.google.com";
-  const tokenOrigin = overrides.tokenOrigin ?? "https://oauth2.googleapis.com";
-  const userinfoUrl = overrides.userinfoUrl ?? "https://www.googleapis.com/oauth2/v1/userinfo";
-  const cloudcodeOrigin = overrides.cloudcodeOrigin ?? "https://cloudcode-pa.googleapis.com";
-
-  return {
-    info: {
-      id: "google-gemini-cli",
-      name: "Google Gemini CLI",
-      summary: "Sign in with the legacy Gemini CLI OAuth client (authorization code without PKCE + loadCodeAssist).",
-      capabilities: [
-        { area: "Authorization", state: "supported", detail: "Standard OAuth authorization code (no PKCE) via http://localhost:8085/oauth2callback." },
-        { area: "Inference", state: "supported", detail: "Cloud Code v1internal Gemini endpoints." },
-        { area: "Renewal and revocation", state: "supported", detail: "Standard Google OAuth refresh; no revocation endpoint." },
-        { area: "Quota", state: "supported", detail: "Reads per-model buckets from /v1internal:retrieveUserQuota." },
-      ],
-      alternative: "A Gemini API key on the Providers page.",
-      sources: [{ label: "Gemini CLI terms", url: "https://github.com/google-gemini/gemini-cli/blob/main/docs/resources/tos-privacy.md" }],
-    },
-    action: "Sign in with Gemini CLI",
-    confirmation: "I understand this connects my Google account via the Gemini CLI OAuth client.",
-    riskNotice: UNLICENSED_NOTICE,
-    manageUrl: null,
-    server: {
-      issuer: authOrigin,
-      authorization_endpoint: `${authOrigin}/o/oauth2/v2/auth`,
-      token_endpoint: `${tokenOrigin}/token`,
-    },
-    flows: ["paste", "callback"],
-    paste: "url",
-    client: {
-      kind: "public",
-      clientId: "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com",
-      clientSecret: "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",
-    },
-    loopback: false,
-    fixedRedirect: { host: "localhost", port: 8085, path: "/oauth2callback" },
-    pkce: false,
-    scope: "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile",
-    requiredScopes: ["https://www.googleapis.com/auth/cloud-platform"],
-    strictRenewal: false,
-    parameters: {},
-    authorizeParameters: { access_type: "offline", prompt: "consent" },
-    hostParameter: null,
-    openid: false,
-    tokenProtocol: "google-standard",
-    refreshLeadMs: 5 * 60_000,
-    extraEndpoints: [userinfoUrl, `${cloudcodeOrigin}/v1internal`],
-    verificationOrigins: [],
-    endedCodes: ["invalid_grant", "invalid_client", "unauthorized_client"],
-    postExchange: async (ctx, tokens) => {
-      const headers = { authorization: `Bearer ${tokens.accessToken}`, "content-type": "application/json" };
-      const userRes = await ctx.request({ url: `${userinfoUrl}?alt=json`, headers });
-      const user = isObject(userRes.json) ? userRes.json : null;
-      const subject = user && typeof user.id === "string" && user.id ? user.id : tokens.subject;
-      const identity = user && typeof user.email === "string" && user.email ? user.email : tokens.identity;
-
-      const loadRes = await ctx.request({
-        url: `${cloudcodeOrigin}/v1internal:loadCodeAssist`,
-        method: "POST",
-        headers,
-        body: JSON.stringify({ metadata: { ideType: 9, platform: 3, pluginType: 2 }, mode: 1 }),
-      });
-      const load = isObject(loadRes.json) ? loadRes.json : {};
-      let projectId = extractProjectId(load.cloudaicompanionProject);
-      if (!projectId) {
-        const onboardRes = await ctx.request({
-          url: `${cloudcodeOrigin}/v1internal:onboardUser`,
-          method: "POST",
-          headers,
-          body: JSON.stringify({ tier_id: "free-tier", metadata: { ideType: 9, platform: 3, pluginType: 2 } }),
-        });
-        const op = isObject(onboardRes.json) ? onboardRes.json : {};
-        const resp = isObject(op.response) ? op.response : {};
-        projectId = extractProjectId(resp.cloudaicompanionProject);
-      }
-      return {
-        ...tokens,
-        subject,
-        identity,
-        meta: { ...tokens.meta, ...(projectId ? { googleProjectId: projectId } : {}) },
-      };
-    },
-    inference: { format: "openai-chat", baseUrl: cloudcodeOrigin, route: "google-gemini-cli" },
-    quota: {
-      url: `${cloudcodeOrigin}/v1internal:retrieveUserQuota`,
-      method: "POST",
-      freshMs: 3 * 60_000,
-      buildRequest: ({ meta }) => ({
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ project: meta?.googleProjectId ?? "" }),
-      }),
-      parse(body): QuotaItem[] {
-        const items: QuotaItem[] = [];
-        const buckets = Array.isArray(body.buckets) ? body.buckets : [];
-        for (const bucket of buckets) {
-          if (!isObject(bucket)) continue;
-          const frac = typeof bucket.remainingFraction === "number" ? bucket.remainingFraction : null;
-          const remaining = frac !== null ? plainNumber(Math.round(Math.max(0, Math.min(1, frac)) * 10000) / 100) : null;
-          const used = remaining !== null ? plainNumber(Math.round((100 - Number(remaining)) * 100) / 100) : null;
-          items.push({
-            name: typeof bucket.modelId === "string" && bucket.modelId ? bucket.modelId.slice(0, 100) : "Quota",
-            window: null,
-            unit: "%",
-            limit: "100",
-            used,
-            remaining,
-            resetsAt: resetTimestamp(bucket.resetTime),
-          });
-        }
-        return items;
-      },
-    },
-  };
-}
-
-// --- 8. xAI / Grok ---
+// --- 7. xAI / Grok ---
 
 export function xaiGrok(overrides: { issuer?: string; apiOrigin?: string; discoverySuffixes?: readonly string[] } = {}): VendorAdapter {
   const issuer = overrides.issuer ?? "https://auth.x.ai";
@@ -895,35 +889,8 @@ export function xaiGrok(overrides: { issuer?: string; apiOrigin?: string; discov
     sendNonce: true,
     tokenProtocol: "xai-oidc",
     refreshLeadMs: 5 * 60_000,
-    extraEndpoints: [`${apiOrigin}/v1/user`],
     verificationOrigins: overrides.issuer ? [overrides.issuer] : ["https://auth.x.ai", "https://accounts.x.ai", "https://x.ai"],
     endedCodes: ["invalid_grant", "token_revoked", "expired_token"],
-    postExchange: async (ctx, tokens) => {
-      try {
-        const res = await ctx.request({
-          url: `${apiOrigin}/v1/user`,
-          headers: {
-            authorization: `Bearer ${tokens.accessToken}`,
-            "user-agent": `xai-grok-workspace/${GROK_CLI_VERSION}`,
-            "x-xai-token-auth": "xai-grok-cli",
-            "x-grok-client-version": GROK_CLI_VERSION,
-          },
-        });
-        if (res.status === 200 && isObject(res.json)) {
-          const userId = typeof res.json.userId === "string" && res.json.userId ? res.json.userId : typeof res.json.principalId === "string" && res.json.principalId ? res.json.principalId : undefined;
-          const email = typeof res.json.email === "string" && res.json.email ? res.json.email : null;
-          return {
-            ...tokens,
-            subject: tokens.subject ?? userId ?? null,
-            identity: tokens.identity ?? email,
-            meta: { ...tokens.meta, ...(userId ? { xaiUserId: userId } : {}) },
-          };
-        }
-      } catch {
-        // Best-effort profile enrichment only.
-      }
-      return tokens;
-    },
     inference: { format: "openai-responses", baseUrl: `${apiOrigin}/v1`, route: "xai-grok" },
     quota: {
       url: `${apiOrigin}/v1/billing?format=credits`,
@@ -957,7 +924,7 @@ export function xaiGrok(overrides: { issuer?: string; apiOrigin?: string; discov
   };
 }
 
-/** All 8 production OAuth vendor adapters wired by default in createTingServer(). */
+/** All 7 production OAuth vendor adapters wired by default in createTingServer(). */
 export const PRODUCTION_VENDORS: readonly VendorAdapter[] = [
   chatgptSiwc(),
   openaiCodex(),
@@ -965,6 +932,5 @@ export const PRODUCTION_VENDORS: readonly VendorAdapter[] = [
   claudeCode(),
   googleAiUltra(),
   googleAntigravity(),
-  googleGeminiCli(),
   xaiGrok(),
 ];

@@ -224,7 +224,7 @@ test("in the browser: sign in with ChatGPT, use the plan, disconnect and remove,
   }
 });
 
-test("in the browser: default server renders all 8 OAuth vendors and opens paste/device dialog under a BasePath", async () => {
+test("in the browser: default server renders all 7 OAuth vendors and opens paste/device dialog under a BasePath", async () => {
   const injected = ting;
   ting = await startTing({ renderer });
   try {
@@ -236,7 +236,6 @@ test("in the browser: default server renders all 8 OAuth vendors and opens paste
       "Claude (Claude Code)",
       "Google AI Ultra",
       "Google Antigravity",
-      "Google Gemini CLI",
       "xAI / Grok",
     ]) {
       await page.getByRole("list", { name: "OAuth Providers" }).getByRole("link", { name, exact: true }).waitFor();

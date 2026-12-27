@@ -1,6 +1,6 @@
 # Accounts and quotas
 
-ting-router includes OAuth account sign-in adapters for 8 vendor routes, matching the wire protocols used by `CLIProxyAPI` and `9router`. API-key providers remain available in the **Custom Providers** section of the Providers page.
+ting-router includes OAuth account sign-in adapters for 7 vendor routes, matching the wire protocols used by `9router` and `CLIProxyAPI`. API-key providers remain available in the **Custom Providers** section of the Providers page.
 
 The **OAuth Providers** section of the same page has one entry for each vendor that this release can sign in to. It opens the page of that vendor (`providers?vendor=<vendor ID>`) with its accounts, the sign-in, and everything to manage them. Several accounts of one vendor can be signed in side by side, up to 50 accounts in total. If accounts have the same name, the page adds the first 8 characters of their ID. Accounts of a vendor that this release does not know keep a page under the same address, where they can be disconnected and removed. Old links to `/accounts` lead to this section.
 
@@ -16,20 +16,19 @@ The page and the sign-in of Google AI Ultra do not show it. That is a decision a
 
 1. **Device code / copy-code first** whenever the vendor supports it (`codex`, `github-copilot`, `xai`).
 2. **Localhost redirect + URL paste** otherwise: open the vendor sign-in page in your browser, let it redirect to the vendor's fixed `localhost` / `127.0.0.1` URL (the page does not need to load), and paste the full redirect URL (or `code#state` where supported) back into the authorization dialog. The server parses the URL locally, never fetches it, and completes token exchange and encrypted storage.
-3. **Avoid `BasePath` callbacks**: none of the 8 built-in vendor adapters rely on `<public URL>/oauth-callback`, so runtime `PublicUrl` / `BasePath` changes and remote HTTPS reverse-proxy setups do not break OAuth. Automatic localhost listeners (`flow: "callback"`) bind only to `127.0.0.1` on demand when you explicitly select that option while running locally.
+3. **Avoid `BasePath` callbacks**: none of the 7 built-in vendor adapters rely on `<public URL>/oauth-callback`, so runtime `PublicUrl` / `BasePath` changes and remote HTTPS reverse-proxy setups do not break OAuth. Automatic localhost listeners (`flow: "callback"`) bind only to `127.0.0.1` on demand when you explicitly select that option while running locally.
 
 ## Supported OAuth vendors
 
 | Vendor ID | Name | Flows (priority order) | Redirect / Device target | Token exchange / Renewal | Inference route | Quota endpoint |
 | --- | --- | --- | --- | --- | --- | --- |
-| `chatgpt` | ChatGPT (SIWC Plan) | `paste`, `callback` | `http://127.0.0.1:1455/auth/callback` | Dynamic `oaiapp_*` + PKCE + nonce; honors `earliest_refresh_at`; revocable | `api.openai.com/v1/responses` (preview limitations) | Not documented |
-| `codex` | ChatGPT (Codex CLI) | `device`, `paste`, `callback` | Device code or `http://localhost:1455/auth/callback` | Form exchange/refresh (`scope=openid profile email`), 8-day proactive rotation | `chatgpt.com/backend-api/codex/responses` | `chatgpt.com/backend-api/wham/usage` |
+| `chatgpt` | ChatGPT (SIWC Plan) | `paste`, `callback` | `http://127.0.0.1:1456/auth/callback` | Dynamic `oaiapp_*` + PKCE + nonce; retains issued `oaiapp_*` in memory across `invalid_grant` retries (omitting `agent_name_hint`) and clears it on success or `invalid_client` / `unauthorized_client`; honors `earliest_refresh_at`; revocable | `api.openai.com/v1/responses` (preview limitations) | Not documented |
+| `codex` | ChatGPT (Codex CLI) | `device`, `paste`, `callback` | Device code or `http://localhost:1455/auth/callback` | Form exchange + JSON refresh (preserves unrotated refresh token), 8-day proactive rotation | `chatgpt.com/backend-api/codex/responses` | `chatgpt.com/backend-api/wham/usage` |
 | `github-copilot` | GitHub Copilot | `device` | RFC 8628 `github.com/login/device` | Device poll (handles HTTP 200 errors) + `/copilot_internal/v2/token` | Trusted Copilot origin (`api.individual.githubcopilot.com` default) | `api.github.com/copilot_internal/user` |
 | `claude` | Claude (Claude Code) | `paste`, `callback` | `http://localhost:54545/callback` (URL or `code#state`) | JSON body on `platform.claude.com/v1/oauth/token`, profile + roles replay, 429 backoff | `api.anthropic.com/v1/messages?beta=true` (Bearer, billing header + CCH) | `api.anthropic.com/api/oauth/usage` |
-| `google-ai-ultra` | Google AI Ultra | `paste`, `callback` | `http://127.0.0.1:8787/oauth2callback` (ephemeral fallback) | RFC 9449 ES256 DPoP (`jti=SHA-256(code)` on exchange, nonce/clock-skew retry on refresh); revocable without DPoP; optional custom client override | `generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota` (billing fence) | `v1alpha:getUsagePerUserQuota` |
-| `google-antigravity` | Google Antigravity | `paste`, `callback` | `http://localhost:51121/oauth-callback` | Unified `flexible-api` -> broad refresh -> `userinfo` -> `loadCodeAssist` / `onboardUser` | `daily-cloudcode-pa.googleapis.com/v1internal` (`X-Aicode-Account-Track: consumer`) | `:retrieveUserQuotaSummary` |
-| `google-gemini-cli` | Google Gemini CLI | `paste`, `callback` | `http://localhost:8085/oauth2callback` | Authorization code (no PKCE) -> `userinfo` -> `loadCodeAssist` | `cloudcode-pa.googleapis.com/v1internal` | `:retrieveUserQuota` |
-| `xai` | xAI / Grok | `device`, `paste`, `callback` | OIDC discovery + device code or `http://127.0.0.1:56121/callback` | Form exchange/refresh against discovered `x.ai` token endpoint + `/v1/user` | `cli-chat-proxy.grok.com/v1/responses` | `cli-chat-proxy.grok.com/v1/billing?format=credits` |
+| `google-ai-ultra` | Google AI Ultra | `paste`, `callback` | `http://127.0.0.1:8787/oauth2callback` (ephemeral fallback) | RFC 9449 ES256 DPoP (`jti=SHA-256(code)` on exchange, immediate post-exchange DPoP refresh check, automatic reconsent on missing refresh token/scope, nonce/clock-skew retry); revocable without DPoP; optional custom client override | `generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota` (billing fence) | `v1alpha:getUsagePerUserQuota` |
+| `google-antigravity` | Google Antigravity | `paste`, `callback` | `http://localhost:51121/oauth-callback` | Unified `flexible-api` -> broad refresh -> `userinfo` -> `daily-cloudcode-pa` `loadCodeAssist` (eligibility checks + 2-pass `paidTier`) / `onboardUser` | `daily-cloudcode-pa.googleapis.com/v1internal` (`X-Aicode-Account-Track: consumer`) | `:retrieveUserQuotaSummary` |
+| `xai` | xAI / Grok | `device`, `paste`, `callback` | OIDC discovery + device code (`verification_uri_complete` supported) or `http://127.0.0.1:56121/callback` | Form exchange/refresh against discovered `x.ai` token endpoint (JWT identity claims only) | `cli-chat-proxy.grok.com/v1/responses` | `cli-chat-proxy.grok.com/v1/billing?format=credits` |
 
 ## Refresh Models
 
@@ -61,7 +60,7 @@ The page and the sign-in of Google AI Ultra do not show it. That is a decision a
 | Result | Vendors |
 | --- | --- |
 | List of the vendor | `chatgpt`, `codex`, `github-copilot`, `claude`, `google-antigravity`, `xai` |
-| Built-in names of this release, because no list is read | `google-ai-ultra`, `google-gemini-cli`, and `claude` if the endpoint of its list does not exist (status 404, 405, or 501) |
+| Built-in names of this release, because no list is read | `google-ai-ultra`, and `claude` if the endpoint of its list does not exist (status 404, 405, or 501) |
 
 How the lists are read:
 
@@ -87,3 +86,11 @@ Built-in names are marked as such. Whether an account can use each of them is no
 ## Quota tracker
 
 Quotas are read only on demand via Refresh, cached in memory, rate-limited to at most once per minute per account (with exponential backoff on failure), and displayed exactly as reported without estimating missing values.
+
+## Diagnostic logging
+
+- **Structured `[oauth]` process logs**: emitted to stdout/stderr across all OAuth sign-in flows, loopback listeners, callbacks, URL/code pastes, token exchanges, refreshes, revocations, OIDC discovery, post-exchange control calls, model refreshes, and quota fetches.
+- **Credential safety**: tokens, authorization codes, PKCE verifiers, client secrets, states, nonces, DPoP proofs/nonces, URL userinfo/query strings, and echoed secrets are never logged or are scrubbed via `Redactor` before output. Client IDs are masked to prefix + length (except `dynamic_agent_client`). Non-secret diagnostics include HTTP status, request IDs, `serverDate`, parameter key lists, `codeLen`, `verifierLen`, and sanitized upstream error codes/descriptions (including nested error keys and descriptions).
+- **Environment control**: enabled by default in production. Set `TING_OAUTH_LOG=off` (`0` / `false`) to disable `[oauth]` process logs, or `TING_OAUTH_LOG=on` (`1` / `true`) to force them on. Logs are quiet by default when `NODE_TEST_CONTEXT` is set under `node:test`.
+- **Console log events**: fixed-code `oauth.*` lifecycle entries (`oauth.started`, `oauth.completed`, `oauth.failed`, `oauth.ended`, `oauth.refreshed`, `oauth.refresh_failed`, `oauth.disconnected`, `oauth.quota_failed`) are also written to `history.db` under source `oauth` without free-form text or credentials.
+- **Log rotation**: `sop.sh` rotates `data/log/server.log` on start/restart. For long-running production deployments, use `systemd` / `journald` or external `logrotate` (for example with `copytruncate`).

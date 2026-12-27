@@ -5,7 +5,7 @@ import { StreamState, WorkBudget } from "./inference/budget.ts";
 import { collectResponse, planBody, planModels } from "./inference/chatgpt-plan.ts";
 import { CLAUDE_OAUTH_MODELS, claudeOAuthBody } from "./inference/claude-oauth.ts";
 import { DEFAULT_LIMITS, DIALECTS } from "./inference/gateway.ts";
-import { CLOUDCODE_GENERATE_ENDPOINT, CLOUDCODE_MODELS_ENDPOINT, cloudCodeTestBody, decodeCloudCodeResult, extractCloudCodeModels, GEMINI_CLI_MODELS } from "./inference/google-cloudcode.ts";
+import { CLOUDCODE_GENERATE_ENDPOINT, CLOUDCODE_MODELS_ENDPOINT, cloudCodeTestBody, decodeCloudCodeResult, extractCloudCodeModels } from "./inference/google-cloudcode.ts";
 import { collectInteractionsResult, GOOGLE_ULTRA_MODELS, INTERACTIONS_ENDPOINT, interactionsTestBody } from "./inference/google-interactions.ts";
 import { assertJsonLimits, isObject, parseJson, parseJsonObject } from "./inference/json.ts";
 import { closeBody } from "./inference/sse.ts";
@@ -58,7 +58,6 @@ export async function discoverModels(egress: Egress, target: ProviderTarget, can
   const incomplete = (reason: string) => result(models.size > 0 ? "partial" : "failed", models.size > 0 ? `The list is incomplete. ${reason}` : reason);
 
   if (target.route === "google-ai-ultra") return { outcome: "complete", models: [...GOOGLE_ULTRA_MODELS].sort(), message: null, builtIn: true };
-  if (target.route === "google-gemini-cli") return { outcome: "complete", models: [...GEMINI_CLI_MODELS].sort(), message: null, builtIn: true };
 
   let cursor: string | null = null;
   for (let page = 0; page < MAX_PAGES; page++) {
@@ -339,10 +338,10 @@ export async function testModel(egress: Egress, target: ProviderTarget, model: s
         ? result("incomplete", status, "The provider accepted the request, but the answer was cut off.")
         : result("passed", status, "The model answered.");
     }
-    if (route === "google-antigravity" || route === "google-gemini-cli") {
+    if (route === "google-antigravity") {
       response = await callProvider(egress, target, {
         endpoint: CLOUDCODE_GENERATE_ENDPOINT,
-        body: JSON.stringify(cloudCodeTestBody(model, { projectId: target.account?.meta?.googleProjectId, antigravity: route === "google-antigravity" })),
+        body: JSON.stringify(cloudCodeTestBody(model, { projectId: target.account?.meta?.googleProjectId, antigravity: true })),
         stream: false,
         signal,
         headersTimeoutMs: TEST_TIMEOUT_MS,

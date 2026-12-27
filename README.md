@@ -7,7 +7,7 @@ It runs as a single Node.js process backed by SQLite, exposing OpenAI- and Anthr
 ## Features
 
 - **Unified OpenAI and Anthropic endpoints**: Exposes `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, and `POST /v1/messages` with same-protocol passthrough and explicit cross-protocol translation for text and function tools. Unsupported options are refused with clear errors rather than silently dropped.
-- **API providers and OAuth accounts**: Connect API-key providers with model discovery, manual model entry, live model tests, and custom header rules. Sign in to 8 OAuth vendor routes via device code or `localhost`-redirect URL paste (most unofficial subscription routes show a risk notice), refresh the models of each account, and check on-demand limits in the Quota tracker.
+- **API providers and OAuth accounts**: Connect API-key providers with model discovery, manual model entry, live model tests, and custom header rules. Sign in to 7 OAuth vendor routes via device code or `localhost`-redirect URL paste (most unofficial subscription routes show a risk notice), refresh the models of each account, and check on-demand limits in the Quota tracker.
 - **Ordered Combos and session-pinned Context Modifiers**: Alias an ordered fallback list of models under one public name; once output starts, a Combo never switches models. Context Modifier profiles, immutable revisions, and per-session pinning are active (built-in compression rules are not included in this release).
 - **Runtime public URL and path prefix**: Serve the same build at `/`, `/ting`, or another prefix, and switch at runtime from `/setup`, Settings, or the CLI. `/setup` stays reachable at the server root for recovery.
 - **Usage, pricing, and bounded logs**: Tracks requests and individual Combo attempts separately, estimates costs from versioned USD prices you enter (reporting unknown counts and prices as unknown, never zero), records a structured Console log, and stores opt-in redacted Detail logs in a separate `history.db`.
@@ -363,7 +363,7 @@ for (const block of message.content) if (block.type === "text") process.stdout.w
 Cross-protocol translation supports text and function tools; features that cannot be translated exactly are refused with an error. For full details:
 
 - [Providers and inference](docs/providers.md) — protocol matrix, outgoing proxy, address rules, credential storage, and limits.
-- [Accounts and quotas](docs/accounts.md) — the 8 OAuth vendor routes, authorization flows (device code and `localhost` URL paste), risk notice, and Quota tracker.
+- [Accounts and quotas](docs/accounts.md) — the 7 OAuth vendor routes, authorization flows (device code and `localhost` URL paste), risk notice, and Quota tracker.
 - [Combos and context modifiers](docs/combos.md) — fallback rules, account-bound input refusal, revisions, and session recognition.
 
 ## Usage, prices, and logs

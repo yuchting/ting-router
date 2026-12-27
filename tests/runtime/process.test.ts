@@ -214,11 +214,11 @@ test("the production process has no fixture routes at root or under a prefix", a
       assert.match(response.json.error.message, /model "fixture" does not exist/);
     }
     assert.deepEqual((await client.send("GET", "/v1/models", undefined, { "x-api-key": secret })).json.data, []);
-    // Production wires all 8 OAuth vendor adapters by default.
+    // Production wires all 7 OAuth vendor adapters by default.
     const { vendors, accounts } = (await client.send("GET", "/api/accounts")).json;
     assert.deepEqual(
       vendors.map(({ id }: any) => id),
-      ["chatgpt", "codex", "github-copilot", "claude", "google-ai-ultra", "google-antigravity", "google-gemini-cli", "xai"],
+      ["chatgpt", "codex", "github-copilot", "claude", "google-ai-ultra", "google-antigravity", "xai"],
     );
     assert.deepEqual([accounts, (await client.send("GET", "/api/quota")).json.reports], [[], []]);
     assert.equal((await client.send("POST", "/api/accounts/authorizations", { vendor: "synthetic", flow: "callback", label: "x", confirmed: true })).json.error.code, "unsupported_vendor");

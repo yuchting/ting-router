@@ -50,7 +50,7 @@ export async function routeAccounts(services: Services, { req, res, path }: Requ
 
   switch (`${method} ${path}`) {
     case "GET /api/accounts": {
-      const hasGoogle = ["google-ai-ultra", "google-antigravity", "google-gemini-cli"].some((id) => vendors.has(id));
+      const hasGoogle = ["google-ai-ultra", "google-antigravity"].some((id) => vendors.has(id));
       const unavailable = UNAVAILABLE_VENDORS.filter(({ id }) => !vendors.has(id) && !(id === "google-ai" && hasGoogle)).map((info) => ({ ...info, signIn: null }));
       return send({ keyState: secrets.state(), vendors: [...[...vendors.values()].map(describe), ...unavailable], accounts: accounts.list(), unusedApps: accounts.unusedApps() });
     }

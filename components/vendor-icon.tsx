@@ -30,11 +30,6 @@ const SHAPES: Readonly<Record<string, ReactNode>> = {
     </>
   ),
   "google-antigravity": <path d="M12 4 5 16.5M12 4l7 12.5M8.5 14 12 10.5l3.5 3.5M5 20.5h14" />,
-  "google-gemini-cli": (
-    <>
-      <path d="M12 4c.8 5.5 2.5 7.2 8 8-5.5.8-7.2 2.5-8 8-.8-5.5-2.5-7.2-8-8 5.5-.8 7.2-2.5 8-8z" />
-    </>
-  ),
   xai: <path d="m5 4.5 14 15M19 4.5l-5 5.5M10 14l-5 5.5" />,
 };
 

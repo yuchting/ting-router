@@ -202,7 +202,7 @@ test("a corrected address is saved and linked, a refused one keeps the form, and
   try {
     const page = await context.newPage();
     await page.goto(ting.origin);
-    await page.waitForFunction("document.querySelector('[name=publicUrl]')?.value");
+    await page.waitForFunction(() => Boolean((document.querySelector("[name=publicUrl]") as HTMLInputElement | null)?.value));
     assert.equal(await page.getByLabel("Public base URL").inputValue(), ting.origin);
     const publicUrl = `${other.origin.replace("127.0.0.1", HOST)}/tools/ting`;
     await page.getByLabel("First login password").fill(INITIAL_PASSWORD);
@@ -220,7 +220,9 @@ test("a corrected address is saved and linked, a refused one keeps the form, and
     await page.waitForURL(`${publicUrl}/management`);
     // The browser leaves SameSite=Strict cookies out of the first request after a link from elsewhere.
     await page.goto(`${ting.origin}/setup`);
-    await page.evaluate(`document.body.innerHTML = '<a href="${publicUrl}/">link</a>'`);
+    await page.evaluate((href) => {
+      document.body.innerHTML = `<a href="${href}/">link</a>`;
+    }, publicUrl);
     await page.getByRole("link", { name: "link" }).click();
     await page.waitForURL(`${publicUrl}/management`);
   } finally {

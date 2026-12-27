@@ -306,14 +306,15 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
   };
 
   return async ({ req, res, path, search }: RequestContext, transport: Transport): Promise<void> => {
-    const dialect = ROUTES[path] ?? (req.headers["anthropic-version"] === undefined ? openaiChat : anthropicMessages);
+    const routePath = normalizeInferencePath(path);
+    const dialect = ROUTES[routePath] ?? (req.headers["anthropic-version"] === undefined ? openaiChat : anthropicMessages);
     const canceled = new AbortController();
     res.once("close", () => {
       if (!res.writableFinished) canceled.abort();
     });
     let counted = false;
     // The model list uses no model, and other paths and methods are no requests for one.
-    const isInference = path in ROUTES && req.method === "POST";
+    const isInference = routePath in ROUTES && req.method === "POST";
     const started = performance.now();
     const record: RequestRecord = {
       traceId: randomUUID(), startedAt: Date.now(), protocol: dialect.protocol, stream: false, keyId: null, route: null, alias: null, session: null, modifier: null, attempts: 0, outcome: "failed", status: null, code: null, durationMs: 0,
@@ -323,9 +324,9 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
       if (!transport.trusted) {
         throw new GatewayError(403, "insecure_transport", "This port is for a TLS proxy only. The proxy must state that the client used HTTPS, and an HTTPS public URL must be configured.", { headers: NO_RETRY });
       }
-      assertRoute(path, req, res);
+      assertRoute(routePath, req, res);
       record.keyId = authenticate(keys, req).id;
-      if (path === "/v1/models") return sendModels(res, providers, req, search);
+      if (routePath === "/v1/models") return sendModels(res, providers, req, search);
       const beta = assertProtocolOptions(dialect, req, search);
 
       if (active >= limits.maxActive) throw busy();
@@ -807,6 +808,15 @@ function renameModel(value: JsonObject, model: string): boolean {
     }
   }
   return changed;
+}
+
+/**
+ * Collapses one redundant /v1 prefix (for example /v1/v1/messages -> /v1/messages)
+ * so clients configured with <public URL>/v1 work whether their SDK appends
+ * /chat/completions, /responses, /models, /v1/messages, or /v1/models.
+ */
+function normalizeInferencePath(path: string): string {
+  return path.startsWith("/v1/v1/") ? path.slice(3) : path;
 }
 
 function assertRoute(path: string, req: IncomingMessage, res: ServerResponse): void {

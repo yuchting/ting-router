@@ -494,6 +494,68 @@ test("only the documented beta query reaches an Anthropic provider", async () =>
   assert.equal(setup.upstream.requests[0]!.url, "/api/v1/messages?beta=true");
 });
 
+test("one redundant /v1 prefix is collapsed for inference and model listing", async () => {
+  setup = await startInference();
+  const { ting, secret, upstream } = setup;
+  const send = (path: string, method: string, body?: unknown, headers: Record<string, string> = {}) =>
+    fetch(ting.origin + path, {
+      method,
+      headers: {
+        authorization: `Bearer ${secret}`,
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        ...headers,
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+
+  // POST /v1/v1/messages with both Anthropic versions and ?beta=true
+  for (const version of ["2023-06-01", "2026-10-21"]) {
+    upstream.reply = json(TOOL_ANSWER["anthropic-messages"].body);
+    const res = await send("/v1/v1/messages?beta=true", "POST", minimal("anthropic-messages"), { "anthropic-version": version });
+    assert.equal(res.status, 200, version);
+    assert.equal(upstream.requests.at(-1)!.url, "/api/v1/messages?beta=true");
+    assert.equal(upstream.requests.at(-1)!.headers["anthropic-version"], version);
+  }
+  const missingVersion = await send("/v1/v1/messages", "POST", minimal("anthropic-messages"));
+  const missingErr = await errorOf(missingVersion);
+  assert.deepEqual([missingErr.status, missingErr.envelope, missingErr.type], [400, "error", "invalid_request_error"]);
+
+  // POST /v1/v1/chat/completions and /v1/v1/responses
+  upstream.reply = json(TOOL_ANSWER["openai-chat"].body);
+  assert.equal((await send("/v1/v1/chat/completions", "POST", minimal("openai-chat"))).status, 200);
+  assert.equal(upstream.requests.at(-1)!.url, "/api/v1/chat/completions");
+  upstream.reply = json(TOOL_ANSWER["openai-responses"].body);
+  assert.equal((await send("/v1/v1/responses", "POST", minimal("openai-responses"))).status, 200);
+  assert.equal(upstream.requests.at(-1)!.url, "/api/v1/responses");
+
+  // GET /v1/v1/models adapts by anthropic-version header
+  const openaiModels = (await (await send("/v1/v1/models", "GET")).json()) as any;
+  assert.equal(openaiModels.object, "list");
+  assert.deepEqual(openaiModels.data.map((m: any) => m.id), ["via-anthropic-messages", "via-openai-chat", "via-openai-responses"]);
+  const anthropicModels = (await (await send("/v1/v1/models?limit=1", "GET", undefined, { "anthropic-version": "2023-06-01" })).json()) as any;
+  assert.deepEqual([anthropicModels.data.length, anthropicModels.has_more, anthropicModels.first_id, anthropicModels.last_id], [1, true, "via-anthropic-messages", "via-anthropic-messages"]);
+
+  // Method mismatches preserve Allow headers
+  const getMsg = await send("/v1/v1/messages", "GET");
+  assert.deepEqual([getMsg.status, getMsg.headers.get("allow")], [405, "POST"]);
+  const postModels = await send("/v1/v1/models", "POST", {});
+  assert.deepEqual([postModels.status, postModels.headers.get("allow")], [405, "GET"]);
+
+  // Only one redundant /v1 is collapsed
+  const countBefore = upstream.requests.length;
+  for (const [method, path] of [
+    ["POST", "/v1/v1/v1/messages"],
+    ["GET", "/v1/v1/v1/models"],
+    ["POST", "/v1/v1/messages/count_tokens"],
+    ["POST", "/v1/v1/embeddings"],
+    ["GET", "/v1/v1"],
+    ["POST", "/v1/v1"],
+  ] as const) {
+    assert.equal((await send(path, method, method === "POST" ? {} : undefined)).status, 404, `${method} ${path}`);
+  }
+  assert.equal(upstream.requests.length, countBefore);
+});
+
 test("keys, prompts and provider errors never reach process output", async (t) => {
   const lines: string[] = [];
   for (const method of ["log", "warn", "error", "info"] as const) t.mock.method(console, method, (...args: unknown[]) => void lines.push(args.join(" ")));

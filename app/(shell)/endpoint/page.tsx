@@ -14,7 +14,7 @@ export default async function EndpointPage({ searchParams }: { searchParams: Pro
     <PageSection width="wide">
       <PageHeader
         title="Endpoint"
-        description="Client base URLs, SDK quickstart snippets, and scoped inference API keys."
+        description="Client base URL, SDK quickstart snippets, and scoped inference API keys."
       />
       <EndpointUrls effectiveUrl={publicUrl.effective} configured={publicUrl.configured !== null} />
       <PageSections>

@@ -95,12 +95,14 @@ Provider API keys, header values, the proxy credential, and the tokens of [accou
 
 | Endpoint | Client base URL |
 | --- | --- |
-| `GET /v1/models` | both |
+| `GET /v1/models` | `<public URL>/v1` (also `<public URL>`) |
 | `POST /v1/chat/completions` | `<public URL>/v1` |
 | `POST /v1/responses` | `<public URL>/v1` |
-| `POST /v1/messages` | `<public URL>` |
+| `POST /v1/messages` | `<public URL>/v1` (also `<public URL>`) |
 
 Send an API key from the console as `Authorization: Bearer` or `X-API-Key`. Two different credentials in one request are refused, and so is a repeated `Authorization` or `X-API-Key` header, even with the same value. Keys are accepted at every address that reaches the server, also over plain HTTP. There, everyone on the network between can read the key; see [Network access and encryption](../README.md#network-access-and-encryption). Only the optional listener for TLS proxies answers with status 403 if the proxy does not say that the client used HTTPS.
+
+One redundant `/v1` prefix is collapsed on inference routes, so `/v1/v1/messages`, `/v1/v1/models`, `/v1/v1/chat/completions`, and `/v1/v1/responses` route identically to `/v1/...`. This lets OpenAI- and Anthropic-compatible SDKs share `<public URL>/v1`, while keeping `<public URL>` (without `/v1`) working for existing Anthropic clients. Only one extra `/v1` is collapsed; `/v1/v1/v1/...` and `/v1/v1` return `404`.
 
 `/v1/messages` accepts `anthropic-version` `2023-06-01` and `2026-10-21`. `/v1/models` answers in the Anthropic format when that header is present.
 

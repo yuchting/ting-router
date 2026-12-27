@@ -122,8 +122,8 @@ test("one build: merged pages, their order, relative links and the old addresses
     await nav.getByRole("link", { name: "Endpoint" }).click();
     await page.waitForURL(`${base}/endpoint`);
     await page.getByRole("cell", { name: "desk", exact: true }).waitFor();
-    assert.ok(inOrder(await headings(page), ["Endpoint", "Client base URLs", "API Keys", "Existing keys"]));
-    assert.equal(await page.getByTestId("openai-base").textContent(), `${base}/v1`);
+    assert.ok(inOrder(await headings(page), ["Endpoint", "Client base URL", "API Keys", "Existing keys"]));
+    assert.equal(await page.getByTestId("api-base").textContent(), `${base}/v1`);
     await page.getByRole("link", { name: "Revoked", exact: true }).click();
     await page.waitForURL(`${base}/endpoint?status=revoked#api-keys`);
     await page.getByRole("cell", { name: "gone", exact: true }).waitFor();

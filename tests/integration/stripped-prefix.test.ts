@@ -128,13 +128,17 @@ test("inference requests are never redirected and keep needing an API key", asyn
   await start();
   for (const configured of [null, PUBLIC_URL]) {
     ting.publicUrl.set(configured);
-    for (const path of ["/v1/messages", "/v1/chat/completions", "/v1/responses"]) {
+    for (const path of ["/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/v1/messages", "/v1/v1/chat/completions", "/v1/v1/responses"]) {
       const { status, location } = await arrive(path, {}, "POST");
       assert.deepEqual([status, location], [401, undefined], path);
     }
-    assert.equal(code(await arrive("/v1/models")), "invalid_api_key");
-    const slash = await arrive("/v1/messages/", {}, "POST");
-    assert.deepEqual([slash.status, slash.location], [404, undefined]);
+    for (const path of ["/v1/models", "/v1/v1/models"]) {
+      assert.equal(code(await arrive(path)), "invalid_api_key", path);
+    }
+    for (const path of ["/v1/messages/", "/v1/v1/messages/"]) {
+      const slash = await arrive(path, {}, "POST");
+      assert.deepEqual([slash.status, slash.location], [404, undefined], path);
+    }
   }
 });
 

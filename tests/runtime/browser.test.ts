@@ -141,8 +141,8 @@ test("one build serves root, /ting, /tools/ting and root again", async () => {
     if (shots) await page.screenshot({ path: `${shots}/keys-${round}.png` });
 
     await page.goto(`${publicUrl}/endpoint`);
-    assert.equal(await page.getByTestId("openai-base").textContent(), `${publicUrl}/v1`);
-    assert.equal(await page.getByTestId("anthropic-base").textContent(), publicUrl);
+    assert.equal(await page.getByTestId("api-base").textContent(), `${publicUrl}/v1`);
+    assert.equal(await page.getByTestId("anthropic-base").count(), 0);
 
     await page.getByRole("button", { name: "Sign out" }).click();
     await page.waitForURL(`${publicUrl}/login`);
@@ -176,6 +176,11 @@ test("official SDKs and streaming work with a managed key on the same server", a
     assert.equal(text, "Hello");
     const anthropic = new Anthropic({ apiKey: secret, baseURL: publicUrl, maxRetries: 0 });
     assert.equal(await anthropic.messages.stream({ model: "public-model", max_tokens: 8, messages: [{ role: "user", content: "hi" }] }).finalText(), "Hello");
+    const anthropicV1 = new Anthropic({ apiKey: secret, baseURL: `${publicUrl}/v1`, maxRetries: 0 });
+    assert.equal(await anthropicV1.messages.stream({ model: "public-model", max_tokens: 8, messages: [{ role: "user", content: "hi" }] }).finalText(), "Hello");
+    const listed = [];
+    for await (const model of anthropicV1.models.list()) listed.push(model.id);
+    assert.deepEqual(listed, ["public-model"]);
 
     const echo = await fetch(`${publicUrl}/fixture/echo?q=1`, { method: "PUT", body: "payload", headers: { "content-type": "text/plain" } });
     assert.deepEqual(await echo.json(), { method: "PUT", search: "?q=1", body: "payload", type: "text/plain" });

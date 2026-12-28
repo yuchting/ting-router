@@ -129,7 +129,7 @@ Any of the three client protocols works with any of the three provider formats, 
 | Function tools, tool choice, parallel tool setting, `strict` | yes |
 | Tool calls and text results, with streamed arguments | yes, when calls arrive one after another |
 | Readable thinking and reasoning output (`thinking` blocks, `reasoning_content` / `reasoning` alias, Responses `reasoning` summary/text) | yes, in single responses and streams; signatures and encrypted blobs stay provider-bound |
-| Reasoning settings (`reasoning_effort`, Responses `reasoning`, Anthropic `thinking` / `output_config.effort`) | yes; Anthropic `max_tokens` is raised above `budget_tokens` when needed |
+| Reasoning settings (`reasoning_effort`, Responses `reasoning`, Anthropic `thinking` / `output_config.effort`) | yes; explicit Anthropic `max_tokens` is never inflated, `display: "omitted"` hides thinking in JSON/SSE, Claude 4.7+ uses `thinking: { type: "adaptive" }` + `output_config.effort` (rejecting fixed `budget_tokens`), and DeepSeek Messages uses `thinking: { type: "enabled" }` + `output_config.effort` |
 | Output limit, `temperature`, `top_p` | yes; `temperature` above 1 is refused for Anthropic providers |
 | Stop sequences | yes, except to Responses providers |
 | Finish reasons and token usage (including reasoning tokens) | yes; see below |
@@ -143,9 +143,9 @@ Any of the three client protocols works with any of the three provider formats, 
 
 "Refused" means status 400 that names the field, or status 502 if the provider's answer cannot be expressed. Nothing is left out silently, with these documented exceptions:
 
-- Thinking and reasoning blocks **without readable text** are skipped, and readable reasoning blocks in **outbound cross-protocol assistant history** are omitted so target APIs never reject foreign or unsigned thinking state.
+- Thinking and reasoning blocks **without readable text** are skipped, and readable reasoning blocks in **outbound cross-protocol assistant history** are omitted by default so target APIs never reject foreign or unsigned thinking state. For OpenAI Chat custom providers that require echoed `reasoning_content` on multi-turn tool loops (such as DeepSeek, Kimi/Moonshot, GLM, and MiniMax), enable **Thinking history compatibility** (`thinkingCompat`) on the provider; the console auto-enables it when matching those vendors' names or hosts.
 - Cross-protocol `OpenAI -> Anthropic` requests deterministically attach standard 5-minute `cache_control: { type: "ephemeral" }` breakpoints at the end of `system`, the end of `tools`, and the last non-empty block of the penultimate history message (at most 3 breakpoints). Same-protocol `Anthropic -> Anthropic` requests keep the client's `cache_control` markers untouched.
-- A Chat Completions or Responses client that sets no output limit gets `max_tokens: 8192` from an Anthropic provider, which requires one. A cut-off answer is reported as such.
+- A Chat Completions or Responses client that sets no output limit gets `max_tokens: 8192` from an Anthropic provider, which requires one (raised above `budget_tokens` only when no explicit output limit was sent). Explicit `max_tokens` / `max_completion_tokens` caps are never inflated: for budget-based Anthropic targets, level/auto budgets shrink to `max_tokens - 1` when `max_tokens > 1024`, while explicit `budget_tokens >= max_tokens` or `max_tokens <= 1024` are refused with status 400. A cut-off answer is reported as such.
 - The stop sequence that ended an answer is not reported to Messages clients.
 - To Responses providers, `store: false` is always sent, and tools are non-strict unless the client says otherwise. In the other direction, a Responses client that leaves out `strict` does not get the schema enforcement that OpenAI applies by default; send `strict: true` to ask for it.
 - A tool call that the output limit or a filter cut off is left out of a non-streamed Messages answer, because its input is not valid JSON. The stop reason tells the client. In streams, and for the other clients, its partial arguments are passed on with the finish reason `length` or `content_filter`, or the status `incomplete`.

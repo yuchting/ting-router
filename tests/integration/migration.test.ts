@@ -14,7 +14,7 @@ import { openDatabase, LATEST_VERSION, RESTORED_TABLES } from "../../server/data
 import { Pricing } from "../../server/pricing.ts";
 import { PublicUrlSetting } from "../../server/public-url.ts";
 import { SecretStore } from "../../server/secret-store.ts";
-import { createPhase1Database, PHASE_1, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5, SCHEMA_6, SCHEMA_7 } from "../support/phase1-database.ts";
+import { createPhase1Database, PHASE_1, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5, SCHEMA_6, SCHEMA_7, SCHEMA_8 } from "../support/phase1-database.ts";
 import { tempDir } from "../support/temp.ts";
 
 const ACCEPT = { acceptCredentialRollback: true };
@@ -40,7 +40,7 @@ const [M1, M2, C, P, R] = ["1", "2", "c", "a", "9"].map((digit) => `${digit.repe
 const SEALED = `x'01${"00".repeat(40)}'`;
 
 const addProvider = (db: DatabaseSync, secret: Uint8Array | null = null) => {
-  db.prepare("INSERT INTO providers VALUES ('p1', 'one', 1, 'openai-chat', 'https://api.example.com/v1', ?, NULL, 1, 1)").run(secret);
+  db.prepare("INSERT INTO providers (id, name, enabled, format, base_url, secret, headers, created_at, updated_at) VALUES ('p1', 'one', 1, 'openai-chat', 'https://api.example.com/v1', ?, NULL, 1, 1)").run(secret);
   db.exec(`INSERT INTO provider_models VALUES ('${M1}', 'fast', 'p1', 'model-a', 1), ('${M2}', 'slow', 'p1', 'model-b', 1)`);
 };
 
@@ -473,6 +473,44 @@ test("a schema 7 database upgrades to schema 8: combos default prefer_matching_p
     assert.equal(db.prepare("SELECT prefer_matching_protocol FROM combos WHERE id = ?").get(C)?.prefer_matching_protocol, 0);
     await restoreDatabase(saved, file, ACCEPT);
     assert.equal(db.prepare("SELECT prefer_matching_protocol FROM combos WHERE id = ?").get(C)?.prefer_matching_protocol, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test("a schema 8 database upgrades to schema 9: providers default thinking_compat to 0, backups preserve 1, and account-backed providers cannot set 1", async () => {
+  const schema8 = join(dir.path, "schema8-base.db");
+  await createPhase2Database(schema8);
+  const raw = new DatabaseSync(schema8);
+  raw.exec(SCHEMA_4);
+  raw.exec(SCHEMA_5);
+  raw.exec(SCHEMA_6);
+  raw.exec(SCHEMA_7);
+  raw.exec(SCHEMA_8);
+  raw.exec(`INSERT INTO providers VALUES ('p-acct', 'acct-provider', 1, 'openai-chat', 'https://api.openai.com/v1', NULL, NULL, 2, 2);
+    INSERT INTO accounts VALUES ('${M2}', 'codex', 'acct', 'client', NULL, 'user-1', 'a@example.com', 'authentication_required', NULL, NULL, 0, NULL, NULL, 0, 1, 1, 1);
+    INSERT INTO provider_accounts VALUES ('p-acct', '${M2}');
+    PRAGMA user_version = 8;`);
+  raw.close();
+  copyFileSync(schema8, file);
+  const db = openDatabase(file);
+  try {
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, LATEST_VERSION);
+    assert.equal(db.prepare("SELECT thinking_compat FROM providers WHERE id = 'p1'").get()?.thinking_compat, 0);
+    db.prepare("UPDATE providers SET thinking_compat = 1 WHERE id = 'p1'").run();
+    const saved = join(dir.path, "schema9.db");
+    await backupDatabase(file, saved);
+    await restoreDatabase(schema8, file, ACCEPT);
+    assert.equal(db.prepare("SELECT thinking_compat FROM providers WHERE id = 'p1'").get()?.thinking_compat, 0);
+    await restoreDatabase(saved, file, ACCEPT);
+    assert.equal(db.prepare("SELECT thinking_compat FROM providers WHERE id = 'p1'").get()?.thinking_compat, 1);
+
+    const damagedPath = join(dir.path, "damaged-v9.db");
+    copyFileSync(saved, damagedPath);
+    const damaged = new DatabaseSync(damagedPath);
+    damaged.exec("UPDATE providers SET thinking_compat = 1 WHERE id = 'p-acct'");
+    damaged.close();
+    await assert.rejects(restoreDatabase(damagedPath, file, ACCEPT), /content is invalid/);
   } finally {
     db.close();
   }

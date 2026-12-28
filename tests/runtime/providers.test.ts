@@ -240,6 +240,7 @@ test("in the browser: add, discover, select all, rename, test, edit, disable and
       format: "openai-chat",
       baseUrl: "https://third.example/v1",
       enabled: true,
+      thinkingCompat: false,
       connections: [{ id: original.connections[0].id, apiKey: "new-host-key" }],
       headers: [],
     });
@@ -266,6 +267,37 @@ test("in the browser: add, discover, select all, rename, test, edit, disable and
     assert.deepEqual(problems.filter((problem) => !/status of 422/.test(problem)), []);
     await page.context().close();
   }
+});
+
+test("in the browser: DeepSeek OpenAI Chat auto-enables thinking compatibility and persists edits", async () => {
+  await use("");
+  const { page, problems } = await openPage("/providers");
+  await page.getByRole("button", { name: "Add OpenAI Compatible" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Name", { exact: true }).fill("Relay");
+  await dialog.getByLabel("API format").selectOption("openai-chat");
+  const toggle = dialog.getByRole("switch", { name: "Thinking history compatibility" });
+  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+  await dialog.getByLabel("API URL").fill("https://api.deepseek.com/v1");
+  assert.equal(await toggle.getAttribute("aria-checked"), "true");
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await page.waitForURL(/\/providers\?id=/);
+  await page.getByText("Thinking compat", { exact: true }).waitFor();
+
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const editDialog = page.getByRole("dialog");
+  const editToggle = editDialog.getByRole("switch", { name: "Thinking history compatibility" });
+  assert.equal(await editToggle.getAttribute("aria-checked"), "true");
+  await editToggle.click();
+  await editDialog.getByRole("button", { name: "Save changes" }).click();
+  await editDialog.waitFor({ state: "detached" });
+  assert.equal(await page.getByText("Thinking compat", { exact: true }).count(), 0);
+
+  page.once("dialog", (prompt) => void prompt.accept());
+  await page.getByRole("button", { name: "Delete", exact: true }).first().click();
+  await page.waitForURL(`${origin}/providers`);
+  assert.deepEqual(problems, []);
+  await page.context().close();
 });
 
 test("real SDKs work against the production handlers over HTTPS, at the root and under prefixes", async () => {

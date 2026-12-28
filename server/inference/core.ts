@@ -14,11 +14,23 @@ export type ToolResult = { type: "tool_result"; id: string; texts: string[] };
 
 export const REASONING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ReasoningLevel = (typeof REASONING_LEVELS)[number];
+export type ReasoningDisplay = "summarized" | "omitted";
 export type CoreReasoning =
-  | { mode: "none" }
-  | { mode: "auto" }
-  | { mode: "level"; level: ReasoningLevel }
-  | { mode: "budget"; budgetTokens: number };
+  | { mode: "none"; display?: ReasoningDisplay }
+  | { mode: "auto"; display?: ReasoningDisplay }
+  | { mode: "level"; level: ReasoningLevel; display?: ReasoningDisplay }
+  | { mode: "budget"; budgetTokens: number; display?: ReasoningDisplay };
+
+export interface EncodeOptions {
+  thinkingCompat?: boolean;
+}
+
+export function shouldOmitThinking(clientBody: JsonObject): boolean {
+  return (
+    (isObject(clientBody.thinking) && clientBody.thinking.display === "omitted") ||
+    (isObject(clientBody.reasoning) && clientBody.reasoning.summary === "none")
+  );
+}
 
 export const LEVEL_TO_BUDGET: Record<ReasoningLevel, number> = { minimal: 1024, low: 2048, medium: 8192, high: 16384, xhigh: 32768, max: 32768 };
 
@@ -157,7 +169,7 @@ export interface Dialect {
   createMonitor(state: StreamState): StreamMonitor;
   decodeRequest(body: JsonObject): CoreRequest;
   /** Tool arguments are JSON inside a string. Where a protocol needs them parsed, that is done through json. */
-  encodeRequest(request: CoreRequest, model: string, json: JsonWork): JsonObject;
+  encodeRequest(request: CoreRequest, model: string, json: JsonWork, options?: EncodeOptions): JsonObject;
   decodeResult(body: JsonObject, json: JsonWork): CoreResult;
   encodeResult(result: CoreResult, model: string, clientBody: JsonObject, json: JsonWork): JsonObject;
   createDecoder(state: StreamState): StreamDecoder;

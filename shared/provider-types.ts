@@ -79,6 +79,7 @@ export interface Provider {
   /** False when stored credentials cannot be decrypted; the provider is then unusable. */
   credentialsReadable: boolean;
   roundRobin: boolean;
+  thinkingCompat: boolean;
   connections: ProviderConnection[];
   /** Empty when the stored headers cannot be decrypted. */
   headers: ManagedHeader[];
@@ -163,4 +164,17 @@ export function isModelAlias(value: unknown): value is string {
 /** Names that providers give their models. */
 export function isUpstreamModel(value: string): boolean {
   return value.length >= 1 && value.length <= 256 && value === value.trim() && !/\p{Cc}/u.test(value);
+}
+
+const THINKING_COMPAT_HOST = /(?:^|\.)(?:deepseek\.com|moonshot\.(?:cn|ai)|kimi\.com|bigmodel\.cn|z\.ai|minimax\.io|minimaxi\.com)$/i;
+const THINKING_COMPAT_NAME = /\b(?:deepseek|kimi|moonshot|glm|zhipu|bigmodel|z\.ai|minimax)\b/i;
+
+/** Suggests thinking history compatibility for OpenAI-compatible vendors known to require reasoning_content on tool loops. */
+export function suggestsThinkingCompat(baseUrl: string, name = ""): boolean {
+  try {
+    if (URL.canParse(baseUrl) && THINKING_COMPAT_HOST.test(new URL(baseUrl).hostname)) return true;
+  } catch {
+    // Ignore malformed URLs while typing.
+  }
+  return THINKING_COMPAT_NAME.test(name);
 }

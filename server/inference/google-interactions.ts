@@ -1,7 +1,7 @@
 import type { ProviderResponse } from "../provider-client.ts";
 import { mediaType } from "../provider-client.ts";
 import type { StreamState } from "./budget.ts";
-import type { CoreEvent, CoreFinish, CoreRequest, CoreResult, CoreUsage, StreamMessage } from "./core.ts";
+import { reasoningToEffort, type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreUsage, type StreamMessage } from "./core.ts";
 import { incompleteStream, invalidResponse } from "./errors.ts";
 import { isObject, type JsonObject } from "./json.ts";
 import { isComment, readMessages, release } from "./sse.ts";
@@ -72,6 +72,19 @@ export function encodeInteractionsBody(request: CoreRequest, model: string): Jso
   if (request.temperature !== undefined) generationConfig.temperature = request.temperature;
   if (request.topP !== undefined) generationConfig.top_p = request.topP;
   if (request.stop && request.stop.length > 0) generationConfig.stop_sequences = [...request.stop];
+  if (request.reasoning !== undefined) {
+    if (request.reasoning.mode === "none") {
+      generationConfig.thinking_level = "minimal";
+      generationConfig.thinking_summaries = "none";
+    } else {
+      if (request.reasoning.mode === "level") {
+        generationConfig.thinking_level = request.reasoning.level === "max" ? "high" : request.reasoning.level;
+      } else if (request.reasoning.mode === "budget") {
+        generationConfig.thinking_level = reasoningToEffort(request.reasoning);
+      }
+      generationConfig.thinking_summaries = request.reasoning.display === "omitted" ? "none" : "auto";
+    }
+  }
   if (tools.length > 0 && request.toolChoice !== undefined) {
     if (request.toolChoice === "none") generationConfig.tool_choice = "none";
     else if (request.toolChoice === "required") generationConfig.tool_choice = "any";
@@ -103,9 +116,20 @@ export function interactionsTestBody(model: string): JsonObject {
 }
 
 interface OpenStep {
-  kind: "text" | "call" | "other";
+  kind: "text" | "call" | "thought" | "other";
   toolIndex: number;
   sawArgs: boolean;
+}
+
+function extractThoughtDeltaText(delta: JsonObject): string | null {
+  if (delta.type === "thought_summary") {
+    if (isObject(delta.content) && delta.content.type === "text" && typeof delta.content.text === "string") return delta.content.text;
+    if (typeof delta.text === "string") return delta.text;
+  } else if (delta.type === "thought") {
+    if (typeof delta.text === "string") return delta.text;
+    if (isObject(delta.content) && delta.content.type === "text" && typeof delta.content.text === "string") return delta.content.text;
+  }
+  return null;
 }
 
 /** Decodes Gemini Interactions SSE events into portable CoreEvents. */
@@ -119,9 +143,10 @@ export class InteractionsEventDecoder {
     if (!value || this.finished) return [];
     const events: CoreEvent[] = [];
     switch (value.event_type) {
-      case "step.start": {
+      case "step.start":
+      case "content.start": {
         const index = typeof value.index === "number" ? value.index : undefined;
-        const stepObj = isObject(value.step) ? value.step : null;
+        const stepObj = isObject(value.step) ? value.step : isObject(value.content) ? value.content : null;
         if (index === undefined || !stepObj || this.steps.has(index)) break;
         if (stepObj.type === "model_output") {
           this.steps.set(index, { kind: "text", toolIndex: -1, sawArgs: false });
@@ -141,21 +166,26 @@ export class InteractionsEventDecoder {
           this.steps.set(index, { kind: "call", toolIndex, sawArgs: hasArgs });
           events.push({ type: "tool_start", index: toolIndex, id, name });
           if (hasArgs) events.push({ type: "tool_arguments", index: toolIndex, text: JSON.stringify(stepObj.arguments) });
-        } else if (stepObj.type === "thought") {
-          this.steps.set(index, { kind: "other", toolIndex: -1, sawArgs: false });
-          if (Array.isArray(stepObj.content)) {
-            for (const part of stepObj.content) {
+        } else if (stepObj.type === "thought" || stepObj.type === "thought_summary") {
+          this.steps.set(index, { kind: "thought", toolIndex: -1, sawArgs: false });
+          for (const field of [stepObj.content, stepObj.summary]) {
+            if (!Array.isArray(field)) continue;
+            for (const part of field) {
               if (isObject(part) && typeof part.text === "string" && part.text.length > 0) {
                 events.push({ type: "thinking", text: part.text });
               }
             }
+          }
+          if (typeof stepObj.text === "string" && stepObj.text.length > 0) {
+            events.push({ type: "thinking", text: stepObj.text });
           }
         } else {
           this.steps.set(index, { kind: "other", toolIndex: -1, sawArgs: false });
         }
         break;
       }
-      case "step.delta": {
+      case "step.delta":
+      case "content.delta": {
         const index = typeof value.index === "number" ? value.index : undefined;
         const delta = isObject(value.delta) ? value.delta : null;
         if (index === undefined || !delta) break;
@@ -163,6 +193,9 @@ export class InteractionsEventDecoder {
         if (!open) {
           if (delta.type === "text") {
             open = { kind: "text", toolIndex: -1, sawArgs: false };
+            this.steps.set(index, open);
+          } else if (delta.type === "thought" || delta.type === "thought_summary" || delta.type === "thought_signature") {
+            open = { kind: "thought", toolIndex: -1, sawArgs: false };
             this.steps.set(index, open);
           } else if (delta.type === "arguments_delta") {
             const toolIndex = this.nextToolIndex++;
@@ -174,8 +207,10 @@ export class InteractionsEventDecoder {
             break;
           }
         }
-        if (delta.type === "thought" && typeof delta.text === "string" && delta.text.length > 0) {
-          events.push({ type: "thinking", text: delta.text });
+        if (delta.type === "thought_signature") break;
+        const thoughtText = extractThoughtDeltaText(delta);
+        if (thoughtText !== null) {
+          if (thoughtText.length > 0) events.push({ type: "thinking", text: thoughtText });
         } else if (delta.type === "text" && open.kind === "text" && typeof delta.text === "string" && delta.text.length > 0) {
           events.push({ type: "text", text: delta.text });
         } else if (delta.type === "arguments_delta" && open.kind === "call" && typeof delta.arguments === "string" && delta.arguments.length > 0) {
@@ -184,7 +219,8 @@ export class InteractionsEventDecoder {
         }
         break;
       }
-      case "step.stop": {
+      case "step.stop":
+      case "content.stop": {
         const index = typeof value.index === "number" ? value.index : undefined;
         if (index === undefined) break;
         const open = this.steps.get(index);
@@ -194,7 +230,8 @@ export class InteractionsEventDecoder {
         this.steps.delete(index);
         break;
       }
-      case "interaction.completed": {
+      case "interaction.completed":
+      case "interaction.complete": {
         for (const open of this.steps.values()) {
           if (open.kind === "call" && !open.sawArgs) events.push({ type: "tool_arguments", index: open.toolIndex, text: "{}" });
         }

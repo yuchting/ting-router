@@ -129,9 +129,9 @@ function hasBillingBlock(system: unknown): boolean {
   return false;
 }
 
-/** Computes a deterministic RFC 4122 v4 UUID from namespace, account ID, and session digest. */
-export function stableOAuthSessionId(namespace: string, accountId: string, sessionDigest: Buffer): string {
-  const bytes = Buffer.from(createHash("sha256").update(JSON.stringify([namespace, accountId])).update(sessionDigest).digest());
+/** Computes a deterministic RFC 4122 v4 UUID from namespace, account ID, API key ID, and session digest. */
+export function stableOAuthSessionId(namespace: string, accountId: string, keyId: string, sessionDigest: Buffer): string {
+  const bytes = Buffer.from(createHash("sha256").update(JSON.stringify([namespace, accountId, keyId])).update(sessionDigest).digest());
   bytes[6] = (bytes[6]! & 0x0f) | 0x40;
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
   const hex = bytes.subarray(0, 16).toString("hex");
@@ -150,11 +150,11 @@ export function stableClaudeDeviceId(accountId: string): string {
 export function claudeOAuthBody(
   body: JsonObject,
   meta?: GrantMeta,
-  options?: { accountId?: string | undefined; sessionDigest?: Buffer | undefined },
+  options?: { accountId?: string | undefined; keyId?: string | undefined; sessionDigest?: Buffer | undefined },
 ): { serialized: string; sessionId: string } {
   const sessionId =
-    options?.accountId && options?.sessionDigest
-      ? stableOAuthSessionId("claude-oauth", options.accountId, options.sessionDigest)
+    options?.accountId && options?.keyId && options?.sessionDigest
+      ? stableOAuthSessionId("claude-oauth", options.accountId, options.keyId, options.sessionDigest)
       : randomUUID();
   const deviceId =
     meta?.claudeDeviceId && /^[0-9a-f]{64}$/.test(meta.claudeDeviceId)

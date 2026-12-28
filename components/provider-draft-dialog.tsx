@@ -1,10 +1,10 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { PROVIDER_LIMITS, type DraftTestResult, type Protocol, type Provider } from "../shared/provider-types.ts";
+import { PROVIDER_LIMITS, suggestsThinkingCompat, type DraftTestResult, type Protocol, type Provider } from "../shared/provider-types.ts";
 import { Dialog } from "./dialog.tsx";
 import { BaseUrlHint, FormatSelect } from "./provider-fields.tsx";
-import { Button, ErrorText, Field } from "./ui.tsx";
+import { Button, ErrorText, Field, Switch } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
 
 export interface DraftKind {
@@ -33,14 +33,25 @@ export function ProviderDraftDialog({ kind, onClose }: { kind: DraftKind; onClos
   /** Counts changes, so that a late answer is not shown for values that it does not belong to. */
   const revision = useRef(0);
   const [result, setResult] = useState<DraftTestResult | null>(null);
+  const [name, setName] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [format, setFormat] = useState<Protocol>(kind.formats[0]!);
+  const [thinkingCompat, setThinkingCompat] = useState(false);
+  const thinkingCompatTouched = useRef(false);
   /** From the click until the server has refused it, or the page of the new provider opens. */
   const [saving, setSaving] = useState(false);
   const running = useRef<AbortController | null>(null);
   // A test changes nothing, so it ends with the dialog.
   useEffect(() => () => running.current?.abort(), []);
 
+  const syncSuggestion = (nextFormat: Protocol, nextBaseUrl: string, nextName: string) => {
+    if (nextFormat === "openai-chat" && !thinkingCompatTouched.current) {
+      setThinkingCompat(suggestsThinkingCompat(nextBaseUrl, nextName));
+    }
+  };
+
   const draft = (element: HTMLFormElement) => ({
-    format: kind.formats.length > 1 ? formValue(element, "format") : kind.formats[0],
+    format: kind.formats.length > 1 ? format : kind.formats[0],
     baseUrl: formValue(element, "baseUrl").trim(),
     apiKey: formValue(element, "apiKey") || null,
   });
@@ -75,7 +86,11 @@ export function ProviderDraftDialog({ kind, onClose }: { kind: DraftKind; onClos
           setSaving(true);
           void run(async () => {
             try {
-              const { provider } = await request<{ provider: Provider }>("POST", "providers", { name: formValue(element, "name"), ...draft(element) });
+              const { provider } = await request<{ provider: Provider }>("POST", "providers", {
+                name: formValue(element, "name"),
+                ...draft(element),
+                thinkingCompat: format === "openai-chat" ? thinkingCompat : false,
+              });
               window.location.assign(`./providers?id=${provider.id}`);
             } catch (cause) {
               setSaving(false);
@@ -84,12 +99,65 @@ export function ProviderDraftDialog({ kind, onClose }: { kind: DraftKind; onClos
           });
         }}
       >
-        <Field label="Name" name="name" maxLength={80} autoComplete="off" required />
-        {kind.formats.length > 1 && <FormatSelect formats={kind.formats} />}
+        <Field
+          label="Name"
+          name="name"
+          maxLength={80}
+          value={name}
+          onChange={(event) => {
+            const next = event.target.value;
+            setName(next);
+            syncSuggestion(format, baseUrl, next);
+          }}
+          autoComplete="off"
+          required
+        />
+        {kind.formats.length > 1 && (
+          <FormatSelect
+            value={format}
+            formats={kind.formats}
+            onChange={(next) => {
+              setFormat(next);
+              syncSuggestion(next, baseUrl, name);
+            }}
+          />
+        )}
         <div className="space-y-050">
-          <Field label="API URL" name="baseUrl" type="url" placeholder={kind.placeholder} autoComplete="off" required />
+          <Field
+            label="API URL"
+            name="baseUrl"
+            type="url"
+            placeholder={kind.placeholder}
+            value={baseUrl}
+            onChange={(event) => {
+              const next = event.target.value;
+              setBaseUrl(next);
+              syncSuggestion(format, next, name);
+            }}
+            autoComplete="off"
+            required
+          />
           <BaseUrlHint formats={kind.formats} />
         </div>
+        {format === "openai-chat" && (
+          <div className="space-y-050 rounded-md border border-line bg-surface-sunken px-150 py-100">
+            <div className="flex items-center justify-between gap-100">
+              <span className="text-body-md font-medium text-ink">Thinking history compatibility</span>
+              <Switch
+                ariaLabel="Thinking history compatibility"
+                checked={thinkingCompat}
+                disabled={busy || saving}
+                onChange={(next) => {
+                  thinkingCompatTouched.current = true;
+                  setThinkingCompat(next);
+                }}
+              />
+            </div>
+            <p className="text-body-sm text-ink-subtle">
+              Echo <code>reasoning_content</code> on assistant tool-call history during cross-protocol translation. Enabled automatically for DeepSeek, Kimi, GLM, and MiniMax; leave off for strict OpenAI endpoints.
+            </p>
+          </div>
+        )}
         <div className="space-y-050">
           <Field label="API Key" name="apiKey" type="password" autoComplete="new-password" maxLength={PROVIDER_LIMITS.secret} />
           <p className="text-body-sm text-ink-subtle">Leave it empty if the server needs none.</p>

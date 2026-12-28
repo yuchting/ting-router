@@ -255,6 +255,11 @@ const MIGRATIONS = [
   ALTER TABLE combos ADD COLUMN prefer_matching_protocol INTEGER NOT NULL DEFAULT 0
     CHECK (prefer_matching_protocol IN (0, 1));
   `,
+  // Optional thinking-history compatibility for OpenAI Chat custom providers (default off).
+  `
+  ALTER TABLE providers ADD COLUMN thinking_compat INTEGER NOT NULL DEFAULT 0
+    CHECK (thinking_compat IN (0, 1));
+  `,
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length;

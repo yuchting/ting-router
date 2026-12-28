@@ -5,7 +5,7 @@ import { AppError } from "./errors.ts";
 import { purgeArchived } from "./modifiers.ts";
 import { accountUnavailable, type Providers, type ResolvedModel } from "./providers.ts";
 import { COMBO_LIMITS, type CandidateView, type Combo, type SelectableModel } from "../shared/combo-types.ts";
-import { isModelAlias } from "../shared/provider-types.ts";
+import { isModelAlias, type Protocol } from "../shared/provider-types.ts";
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -13,6 +13,8 @@ export interface ComboCandidate {
   modelId: string;
   /** Null when the model was removed. */
   providerId: string | null;
+  /** Null when the model was removed. */
+  format: Protocol | null;
   /** False when the model was removed, its provider is disabled, or this release cannot use the account of its provider. */
   usable: boolean;
   /** Decrypts the credentials, only when the candidate's turn has come. */
@@ -22,6 +24,7 @@ export interface ComboCandidate {
 /** Everything about a Combo that one request needs, read in one statement. */
 export interface ComboRoute {
   id: string;
+  preferMatchingProtocol: boolean;
   candidates: ComboCandidate[];
 }
 
@@ -48,18 +51,19 @@ export class Combos {
   selectable(): SelectableModel[] {
     return this.db
       .prepare(
-        `SELECT m.id, m.alias, m.provider_id, p.name AS provider, p.enabled, a.label AS account FROM provider_models m JOIN providers p ON p.id = m.provider_id
+        `SELECT m.id, m.alias, m.provider_id, p.name AS provider, p.format, p.enabled, a.label AS account FROM provider_models m JOIN providers p ON p.id = m.provider_id
           LEFT JOIN provider_accounts l ON l.provider_id = p.id LEFT JOIN accounts a ON a.id = l.account_id ORDER BY m.alias`,
       )
       .all()
       .filter((row) => this.providers.isAvailable(String(row.provider_id)))
-      .map((row) => ({ id: String(row.id), alias: String(row.alias), provider: String(row.provider), account: row.account as string | null, enabled: row.enabled === 1 }));
+      .map((row) => ({ id: String(row.id), alias: String(row.alias), provider: String(row.provider), format: String(row.format) as Protocol, account: row.account as string | null, enabled: row.enabled === 1 }));
   }
 
   create(input: Record<string, unknown>): Combo {
     const id = randomUUID();
     const alias = parseAlias(input.alias);
-    const enabled = parseEnabled(input.enabled ?? true);
+    const enabled = parseBoolean(input.enabled ?? true, "enabled");
+    const preferMatchingProtocol = parseBoolean(input.preferMatchingProtocol ?? false, "preferMatchingProtocol");
     const candidates = parseCandidates(input.candidates);
     const now = this.now();
     return transaction(this.db, () => {
@@ -68,7 +72,7 @@ export class Combos {
       }
       this.assertAliasFree(alias, id);
       const profileId = this.parseProfile(input.profileId ?? null, null);
-      this.db.prepare("INSERT INTO combos (id, alias, enabled, profile_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)").run(id, alias, enabled, profileId, now, now);
+      this.db.prepare("INSERT INTO combos (id, alias, enabled, prefer_matching_protocol, profile_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(id, alias, enabled, preferMatchingProtocol, profileId, now, now);
       this.storeCandidates(id, candidates);
       return this.get(id);
     });
@@ -79,10 +83,11 @@ export class Combos {
     return transaction(this.db, () => {
       const row = this.row(id);
       const alias = input.alias === undefined ? String(row.alias) : parseAlias(input.alias);
-      const enabled = input.enabled === undefined ? Number(row.enabled) : parseEnabled(input.enabled);
+      const enabled = input.enabled === undefined ? Number(row.enabled) : parseBoolean(input.enabled, "enabled");
+      const preferMatchingProtocol = input.preferMatchingProtocol === undefined ? Number(row.prefer_matching_protocol) : parseBoolean(input.preferMatchingProtocol, "preferMatchingProtocol");
       const profileId = input.profileId === undefined ? (row.profile_id as string | null) : this.parseProfile(input.profileId, row.profile_id as string | null);
       this.assertAliasFree(alias, id);
-      this.db.prepare("UPDATE combos SET alias = ?, enabled = ?, profile_id = ?, updated_at = ? WHERE id = ?").run(alias, enabled, profileId, this.now(), id);
+      this.db.prepare("UPDATE combos SET alias = ?, enabled = ?, prefer_matching_protocol = ?, profile_id = ?, updated_at = ? WHERE id = ?").run(alias, enabled, preferMatchingProtocol, profileId, this.now(), id);
       if (input.candidates !== undefined) this.storeCandidates(id, parseCandidates(input.candidates));
       purgeArchived(this.db);
       return this.get(id);
@@ -100,7 +105,7 @@ export class Combos {
   resolve(alias: string): ComboRoute | null {
     const rows = this.db
       .prepare(
-        `SELECT p.*, c.id AS combo_id, x.model_id, m.upstream_model FROM combos c
+        `SELECT p.*, c.id AS combo_id, c.prefer_matching_protocol, x.model_id, m.upstream_model FROM combos c
           JOIN combo_candidates x ON x.combo_id = c.id
           LEFT JOIN provider_models m ON m.id = x.model_id
           LEFT JOIN providers p ON p.id = m.provider_id
@@ -110,9 +115,11 @@ export class Combos {
     if (rows.length === 0) return null;
     return {
       id: String(rows[0]!.combo_id),
+      preferMatchingProtocol: rows[0]!.prefer_matching_protocol === 1,
       candidates: rows.map((row) => ({
         modelId: String(row.model_id),
         providerId: row.id === null ? null : String(row.id),
+        format: row.format === null ? null : (String(row.format) as Protocol),
         usable: row.enabled === 1 && this.providers.isAvailable(String(row.id)),
         open: () => this.providers.openModel(row),
       })),
@@ -141,7 +148,7 @@ export class Combos {
     const id = String(row.id);
     const candidates = this.db
       .prepare(
-        `SELECT x.model_id, m.alias, m.provider_id, p.name, p.enabled FROM combo_candidates x
+        `SELECT x.model_id, m.alias, m.provider_id, p.name, p.format, p.enabled FROM combo_candidates x
           LEFT JOIN provider_models m ON m.id = x.model_id LEFT JOIN providers p ON p.id = m.provider_id
           WHERE x.combo_id = ? ORDER BY x.position`,
       )
@@ -150,12 +157,14 @@ export class Combos {
         modelId: String(candidate.model_id),
         alias: candidate.alias as string | null,
         provider: candidate.name as string | null,
+        format: candidate.format === null ? null : (String(candidate.format) as Protocol),
         state: candidate.alias === null ? "removed" : !this.providers.isAvailable(String(candidate.provider_id)) ? "account_unavailable" : candidate.enabled === 1 ? "available" : "provider_disabled",
       }));
     return {
       id,
       alias: String(row.alias),
       enabled: row.enabled === 1,
+      preferMatchingProtocol: row.prefer_matching_protocol === 1,
       candidates,
       profileId: row.profile_id as string | null,
       sessions: Number(this.db.prepare("SELECT count(*) AS total FROM session_bindings WHERE combo_id = ?").get(id)?.total),
@@ -198,8 +207,8 @@ function parseAlias(value: unknown): string {
   return value;
 }
 
-function parseEnabled(value: unknown): number {
-  if (typeof value !== "boolean") throw new AppError(400, "invalid_field", '"enabled" must be a boolean.');
+function parseBoolean(value: unknown, field: string): number {
+  if (typeof value !== "boolean") throw new AppError(400, "invalid_field", `"${field}" must be a boolean.`);
   return value ? 1 : 0;
 }
 

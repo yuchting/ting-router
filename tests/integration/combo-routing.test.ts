@@ -463,3 +463,42 @@ test("both record levels describe order and outcome without content, and a broke
   ]);
   assert.doesNotMatch(JSON.stringify([attempts, requests]), /private|sk-synthetic|tr_/);
 });
+
+test("preferMatchingProtocol tries matching-protocol candidates first in order and falls back to others", async () => {
+  setup = await startCombo(["openai-chat", "anthropic-messages", "openai-responses"]);
+  const answer = (res: http.ServerResponse, req: Parameters<Reply>[1]) => {
+    const format = req.url.endsWith("/messages") ? "anthropic-messages" : req.url.endsWith("/responses") ? "openai-responses" : "openai-chat";
+    json(TOOL_ANSWER[format].body)(res, req);
+  };
+  Object.assign(setup.replies, { a: answer, b: answer, c: answer });
+
+  // Default off: strictly follows configured order (a first) for all protocols.
+  assert.equal((await setup.ask("anthropic-messages")).status, 200);
+  assert.deepEqual(setup.tried(), ["a"]);
+  setup.reset();
+
+  // Enabled: each client protocol hits its matching-protocol candidate first without round-robin.
+  setup.combos.update(setup.combo.id, { preferMatchingProtocol: true });
+  for (const [client, expected] of [["anthropic-messages", "b"], ["anthropic-messages", "b"], ["openai-chat", "a"], ["openai-responses", "c"]] as const) {
+    setup.reset();
+    assert.equal((await setup.ask(client)).status, 200);
+    assert.deepEqual(setup.tried(), [expected], client);
+  }
+
+  // Fallback keeps remaining candidates in configured relative order.
+  setup.reset();
+  setup.replies.b = failing(503);
+  assert.equal((await setup.ask("anthropic-messages")).status, 200);
+  assert.deepEqual(setup.tried(), ["b", "a"]);
+
+  // Multiple matching candidates preserve their relative configured order.
+  const { id: extraAnthropic } = setup.providers.create({ name: "d", format: "anthropic-messages", baseUrl: `${setup.upstream.origin}/d`, apiKey: keyOf("d") });
+  setup.providers.setModels(extraAnthropic, [{ upstreamModel: "real-d", alias: "direct-d" }]);
+  const modelD = setup.combos.selectable().find(({ alias }) => alias === "direct-d")!.id;
+  setup.combos.update(setup.combo.id, { candidates: [setup.modelId("a"), setup.modelId("b"), setup.modelId("c"), modelD] });
+  setup.replies.b = failing(503);
+  setup.replies.d = failing(503);
+  setup.reset();
+  assert.equal((await setup.ask("anthropic-messages")).status, 200);
+  assert.deepEqual(setup.tried(), ["b", "d", "a"]);
+});

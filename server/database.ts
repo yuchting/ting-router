@@ -250,6 +250,11 @@ const MIGRATIONS = [
     FROM providers p
     WHERE NOT EXISTS (SELECT 1 FROM provider_accounts pa WHERE pa.provider_id = p.id);
   `,
+  // Optional protocol-affinity ordering per Combo (default off: strict configured order).
+  `
+  ALTER TABLE combos ADD COLUMN prefer_matching_protocol INTEGER NOT NULL DEFAULT 0
+    CHECK (prefer_matching_protocol IN (0, 1));
+  `,
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length;

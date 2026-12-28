@@ -1,5 +1,19 @@
 import type { ComboCandidate, ComboRoute } from "../combos.ts";
+import type { Protocol } from "../../shared/provider-types.ts";
 import { GatewayError, providerUnavailable, unknownKey, unknownModel } from "./errors.ts";
+
+/**
+ * Stable protocol-affinity ordering: when enabled, candidates matching the
+ * client's protocol are tried first in their configured order, followed by the
+ * remaining candidates in their configured order. Never round-robins.
+ */
+export function orderCandidates(route: ComboRoute, clientProtocol: Protocol): ComboCandidate[] {
+  if (!route.preferMatchingProtocol) return route.candidates;
+  return [
+    ...route.candidates.filter((candidate) => candidate.format === clientProtocol),
+    ...route.candidates.filter((candidate) => candidate.format !== clientProtocol),
+  ];
+}
 
 export interface ComboLimits {
   /** Longest time until one candidate has a valid beginning of a stream, or a complete single response. */

@@ -19,10 +19,10 @@ import { anthropicMessages } from "./anthropic-messages.ts";
 import { BODY_COST, JsonWork, StreamState, WorkBudget, type Reservation, type StreamLimits } from "./budget.ts";
 import { accountReference } from "./account-state.ts";
 import { collectResponse, planBody } from "./chatgpt-plan.ts";
-import { claudeOAuthBody } from "./claude-oauth.ts";
-import { tryInOrder, type ComboLimits } from "./combo.ts";
+import { claudeOAuthBody, stableOAuthSessionId } from "./claude-oauth.ts";
+import { orderCandidates, tryInOrder, type ComboLimits } from "./combo.ts";
 import { errorIn, sseMessage, type CoreEvent, type CoreRequest, type CoreResult, type Dialect, type Ending, type StreamMessage, type StreamPhase } from "./core.ts";
-import { findSession } from "./downstream-session.ts";
+import { findSession, type DownstreamSession } from "./downstream-session.ts";
 import { accountBound, asCandidateProblem, busy, canceledByProvider, GatewayError, invalidParameter, invalidResponse, NO_RETRY, providerUnavailable, requestTooLarge, unknownKey, unknownModel, unsupportedParameter } from "./errors.ts";
 import { CLOUDCODE_GENERATE_ENDPOINT, CLOUDCODE_STREAM_ENDPOINT, CloudCodeEventDecoder, decodeCloudCodeResult, encodeCloudCodeBody } from "./google-cloudcode.ts";
 import { collectInteractionsResult, encodeInteractionsBody, INTERACTIONS_ENDPOINT, InteractionsEventDecoder } from "./google-interactions.ts";
@@ -103,11 +103,21 @@ export interface ClientRequest {
   headers: IncomingMessage["headers"];
   beta: boolean;
   signal: AbortSignal;
+  /** Recognized client session, used for cache-safe OAuth session stability. */
+  session?: DownstreamSession | null;
   /**
    * Set for Combos. All attempts share one decoded form, and an answer that
    * reports a failure, or no regular end, counts as a failed attempt.
    */
   combo?: { core(): CoreRequest };
+}
+
+function tryFindSession(rawHeaders: readonly string[], protocol: Protocol, body: JsonObject): DownstreamSession | null {
+  try {
+    return findSession(rawHeaders, protocol, body);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -245,8 +255,9 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
       assertPortable(dialect, body);
     }
 
-    const request: ClientRequest = { ...original, body, combo: { core: memoize(() => dialect.decodeRequest(body)) } };
-    return tryInOrder(route, model, limits, signal, {
+    const request: ClientRequest = { ...original, body, session, combo: { core: memoize(() => dialect.decodeRequest(body)) } };
+    const ordered: ComboRoute = { ...route, candidates: orderCandidates(route, dialect.protocol) };
+    return tryInOrder(ordered, model, limits, signal, {
       attempt: ({ modelId, providerId, open: openModel }, position, limited) => run(record, { position, modelId, providerId }, openModel, { ...request, signal: limited }, signal, capture),
       skipped: ({ modelId, providerId }, position, error) =>
         notify(() =>
@@ -291,7 +302,8 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
         const { modelId, target } = resolved;
         record.route = { kind: "model", id: modelId };
         record.alias = model;
-        return await run(record, { position: 0, modelId, providerId: target.id }, () => resolved, request, signal, capture);
+        const session = tryFindSession(req.rawHeaders, dialect.protocol, body);
+        return await run(record, { position: 0, modelId, providerId: target.id }, () => resolved, { ...request, session }, signal, capture);
       }
       const combo = combos.resolve(model);
       if (!combo) throw unknownModel(model);
@@ -456,10 +468,14 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
       body = JSON.stringify(planBody(encoded));
     } else if (route === "codex") {
       body = JSON.stringify(codexBody(encoded));
+      if (target.account?.id && request.session?.digest && !target.vendorHeaders?.session_id) {
+        const sessionId = stableOAuthSessionId("codex", target.account.id, request.session.digest);
+        effectiveTarget = { ...target, vendorHeaders: { ...target.vendorHeaders, session_id: sessionId } };
+      }
     } else if (route === "xai-grok") {
       body = JSON.stringify(xaiGrokBody(encoded));
     } else if (route === "claude-oauth") {
-      const claude = claudeOAuthBody(encoded, target.account?.meta);
+      const claude = claudeOAuthBody(encoded, target.account?.meta, { accountId: target.account?.id, sessionDigest: request.session?.digest });
       body = claude.serialized;
       effectiveTarget = { ...target, vendorHeaders: { ...target.vendorHeaders, "x-claude-code-session-id": claude.sessionId } };
     } else {

@@ -3,9 +3,10 @@
 import { GitBranch, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { COMBO_LIMITS, type CandidateState, type Combo, type ModifierProfile, type SelectableModel } from "../shared/combo-types.ts";
+import type { Protocol } from "../shared/provider-types.ts";
 import { Dialog } from "./dialog.tsx";
 import { usePanelLoading } from "./page-sections.tsx";
-import { Badge, Button, Card, DataTable, EmptyState, ErrorText, Field, LINK, SectionHeader, SectionTitle, Select, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
+import { Badge, Button, Card, DataTable, EmptyState, ErrorText, Field, LINK, SectionHeader, SectionTitle, Select, Switch, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
 
 interface ComboData {
@@ -15,6 +16,7 @@ interface ComboData {
 }
 
 const STATES: Record<CandidateState, string> = { available: "available", provider_disabled: "provider disabled, skipped", account_unavailable: "account unavailable in this release, skipped", removed: "removed, skipped" };
+const FORMAT_LABELS: Record<Protocol, string> = { "openai-chat": "OpenAI Chat", "openai-responses": "OpenAI Responses", "anthropic-messages": "Anthropic Messages" };
 
 export function CombosPanel({ selected }: { selected: string | null }) {
   const [data, setData] = useState<ComboData | null>(null);
@@ -100,6 +102,7 @@ function ComboForm({
 }) {
   const { busy, error, run } = useAction();
   const [order, setOrder] = useState<string[]>(() => combo?.candidates.map(({ modelId }) => modelId) ?? []);
+  const [preferMatchingProtocol, setPreferMatchingProtocol] = useState(combo?.preferMatchingProtocol ?? false);
   const [next, setNext] = useState("");
   const { models, profiles } = data;
   const known = new Map(models.map((model) => [model.id, model]));
@@ -128,7 +131,11 @@ function ComboForm({
         onSubmit={(event) => {
           event.preventDefault();
           const form = event.currentTarget;
-          const input = { alias: formValue(form, "alias").trim(), profileId: formValue(form, "profileId") || null };
+          const input = {
+            alias: formValue(form, "alias").trim(),
+            profileId: formValue(form, "profileId") || null,
+            ...(!combo || preferMatchingProtocol !== combo.preferMatchingProtocol ? { preferMatchingProtocol } : {}),
+          };
           // An unchanged list is not sent: it can contain removed models, which the server accepts in no new list.
           if (combo) void patch(reordered ? { ...input, candidates: order } : input);
           else void run(async () => onSaved((await request<{ combo: Combo }>("POST", "combos", { ...input, candidates: order })).combo));
@@ -145,7 +152,7 @@ function ComboForm({
                 <li key={id} className="flex flex-wrap items-center gap-100 rounded-md border border-line bg-surface-sunken p-100">
                   <span className="w-rank text-right text-body-sm font-medium text-ink-subtle tabular-nums">{position + 1}.</span>
                   <code className="break-all">{label}</code>
-                  <span className="min-w-0 flex-1 text-body-sm text-ink-subtle">{known.has(id) && `${sourceOf(known.get(id)!)}, `}{STATES[stateOf(id)]}</span>
+                  <span className="min-w-0 flex-1 text-body-sm text-ink-subtle">{known.has(id) && `${sourceOf(known.get(id)!)}, ${FORMAT_LABELS[known.get(id)!.format]}, `}{STATES[stateOf(id)]}</span>
                   <div className="flex flex-wrap gap-100">
                     <Button quiet size="sm" disabled={position === 0} aria-label={`Move ${label} up`} onClick={() => move(position, position - 1)}>Up</Button>
                     <Button quiet size="sm" disabled={position === order.length - 1} aria-label={`Move ${label} down`} onClick={() => move(position, position + 1)}>Down</Button>
@@ -179,6 +186,18 @@ function ComboForm({
             </div>
           )}
         </fieldset>
+        <div className="space-y-100 rounded-md border border-line bg-surface-sunken p-150">
+          <div className="flex flex-wrap items-center justify-between gap-100">
+            <span className="text-body-md font-medium text-ink">Prefer matching protocol</span>
+            <Switch checked={preferMatchingProtocol} onChange={setPreferMatchingProtocol} ariaLabel="Prefer matching protocol" />
+          </div>
+          <p className="text-body-sm text-ink-subtle">
+            Off by default: models are tried strictly from top to bottom. When enabled, models whose provider format matches the client endpoint (OpenAI Chat, OpenAI Responses, or Anthropic Messages) are tried first in their listed order, and cross-protocol models act as fallback. This never round-robins across models.
+          </p>
+          <p className="text-body-sm text-ink-subtle">
+            Useful when one upstream (such as DeepSeek) is configured under both OpenAI- and Anthropic-compatible providers inside the same Combo so Claude Code, Codex, and OpenAI SDK clients automatically use their native protocol without translation loss and with stable prompt caching. Note: this overrides top-to-bottom priority whenever a lower-listed model matches the client protocol.
+          </p>
+        </div>
         <Select label="Context modifier profile" name="profileId" defaultValue={combo?.profileId ?? ""}>
           <option value="">None</option>
           {profiles.filter(({ id, status }) => status !== "archived" || id === combo?.profileId).map(({ id }) => <option key={id} value={id}>{profileName(profiles, id)}</option>)}
@@ -230,7 +249,12 @@ function ComboList({ combos, profiles, onCreate }: { combos: Combo[]; profiles: 
               <td className={`${TABLE_CELL} font-medium whitespace-nowrap`}><a className={LINK} href={`./combos?id=${combo.id}`}>{combo.alias}</a></td>
               <td className={TABLE_CELL}>{combo.candidates.map(({ alias, state }) => (state === "available" ? alias : `${alias ?? "removed model"} (skipped)`)).join(", ")}</td>
               <td className={`${TABLE_CELL} text-ink-subtle`}>{profileName(profiles, combo.profileId)}</td>
-              <td className={TABLE_CELL}><Badge tone={combo.enabled ? "success" : "neutral"}>{combo.enabled ? "enabled" : "disabled"}</Badge></td>
+              <td className={TABLE_CELL}>
+                <div className="flex flex-wrap gap-075">
+                  <Badge tone={combo.enabled ? "success" : "neutral"}>{combo.enabled ? "enabled" : "disabled"}</Badge>
+                  {combo.preferMatchingProtocol && <Badge tone="neutral" dot={false}>Protocol affinity</Badge>}
+                </div>
+              </td>
             </tr>
           ))}
         </DataTable>

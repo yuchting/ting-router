@@ -1,7 +1,7 @@
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import {
-  assertNotEmpty, checkContent, checkFunction, checkToolChoice, compactTexts, count, errorIn, finishCalls, readText, readTexts, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
-  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type StreamDecoder, type StreamMonitor,
+  assertNotEmpty, checkContent, checkFunction, checkToolChoice, compactTexts, count, errorIn, finishCalls, isReasoningLevel, readText, readTexts, reasoningToEffort, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
+  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type StreamDecoder, type StreamMonitor, type ThinkingBlock,
 } from "./core.ts";
 import type { JsonWork, StreamState } from "./budget.ts";
 import { incompleteStream, invalidParameter, invalidResponse, unsupportedOutput, unsupportedParameter } from "./errors.ts";
@@ -34,7 +34,11 @@ export const openaiResponses: Dialect = {
 
   encodeResult({ blocks, finish, truncated, usage }, model, clientBody) {
     const output = blocks.map((block, index) =>
-      block.type === "text" ? messageItem(block.text) : callItem(block.id, block.name, block.arguments, { status: truncated && index === blocks.length - 1 ? "incomplete" : "completed" }),
+      block.type === "thinking"
+        ? reasoningItem(block.text)
+        : block.type === "text"
+          ? messageItem(block.text)
+          : callItem(block.id, block.name, block.arguments, { status: truncated && index === blocks.length - 1 ? "incomplete" : "completed" }),
     );
     return finishResponse(responseBase(model, clientBody), output, finish, usage);
   },
@@ -80,6 +84,14 @@ function messageItem(text: string, id = newId("msg")): JsonObject {
 
 function callItem(callId: string, name: string, args: string, { id = newId("fc"), status = "completed" } = {}): JsonObject {
   return { id, type: "function_call", call_id: callId, name, arguments: args, status };
+}
+
+function summaryPart(text: string): JsonObject {
+  return { type: "summary_text", text };
+}
+
+function reasoningItem(text: string, id = newId("rs")): JsonObject {
+  return { id, type: "reasoning", status: "completed", summary: [summaryPart(text)] };
 }
 
 /** Repeats the client's own settings. Nothing is stored, whatever the client left unsaid. */
@@ -231,11 +243,25 @@ function decodeRequest(body: JsonObject): CoreRequest {
     if (format !== undefined && (!isObject(format) || format.type !== "text")) throw unsupportedParameter("text.format.type");
     options.finish();
   }
+  const reasoningSection = fields.section("reasoning");
+  if (reasoningSection) {
+    const effort = reasoningSection.optionalString("effort");
+    const summary = reasoningSection.optionalString("summary");
+    reasoningSection.optionalString("generate_summary");
+    reasoningSection.finish();
+    if (effort === "none") request.reasoning = { mode: "none" };
+    else if (effort !== undefined) {
+      if (!isReasoningLevel(effort)) throw invalidParameter("reasoning.effort", 'must be "none", "minimal", "low", "medium", "high", "xhigh", or "max"');
+      request.reasoning = { mode: "level", level: effort };
+    } else if (summary !== undefined && summary !== "none") {
+      request.reasoning = { mode: "auto" };
+    }
+  }
   fields.neutral("store", (value) => value === false);
   fields.neutral("background", (value) => value === false);
   fields.neutral("truncation", (value) => value === "disabled");
   fields.neutral("top_logprobs", (value) => value === 0);
-  for (const name of ["include", "metadata", "reasoning", "stream_options"]) fields.neutral(name, isEmpty);
+  for (const name of ["include", "metadata", "stream_options"]) fields.neutral(name, isEmpty);
   fields.finish();
   return request;
 }
@@ -263,6 +289,16 @@ function decodeInput(input: unknown): { system: string[]; turns: CoreTurn[] } {
         turns.push({ role, blocks });
       } else {
         throw item.unsupported("role");
+      }
+    } else if (type === "reasoning") {
+      if (item.take("encrypted_content") !== undefined) throw item.unsupported("encrypted_content");
+      const summaryTexts = readTexts(item, "summary", ["summary_text"]);
+      const contentTexts = readTexts(item, "content", ["reasoning_text"]);
+      const thinkingTexts = contentTexts.length > 0 ? contentTexts : summaryTexts;
+      const blocks: ThinkingBlock[] = thinkingTexts.map((text) => ({ type: "thinking", text }));
+      if (blocks.length > 0) {
+        if (last?.role === "assistant") last.blocks.push(...blocks);
+        else turns.push({ role: "assistant", blocks });
       }
     } else if (type === "function_call") {
       const call = { type: "tool_call" as const, id: item.string("call_id"), name: item.string("name"), arguments: item.string("arguments") };
@@ -299,8 +335,12 @@ function encodeRequest(request: CoreRequest, model: string): JsonObject {
   const input = request.turns.flatMap((turn): JsonObject[] => {
     if (turn.role === "tool") return turn.blocks.map(({ id, texts }) => ({ type: "function_call_output", call_id: id, output: compactTexts(texts, "input_text") }));
     if (turn.role === "user") return [message("user", compactTexts(turn.blocks.map((block) => block.text), "input_text"))];
-    return turn.blocks.map((block) =>
-      block.type === "text" ? message("assistant", block.text) : { type: "function_call", call_id: block.id, name: block.name, arguments: block.arguments || "{}" },
+    return turn.blocks.flatMap((block): JsonObject[] =>
+      block.type === "thinking"
+        ? []
+        : block.type === "text"
+          ? [message("assistant", block.text)]
+          : [{ type: "function_call", call_id: block.id, name: block.name, arguments: block.arguments || "{}" }],
     );
   });
   const { toolChoice } = request;
@@ -313,6 +353,11 @@ function encodeRequest(request: CoreRequest, model: string): JsonObject {
     ...(request.tools.length > 0 ? { tools: request.tools.map((tool) => ({ type: "function", ...tool, strict: tool.strict ?? false })) } : {}),
     ...(toolChoice === undefined ? {} : { tool_choice: typeof toolChoice === "string" ? toolChoice : { type: "function", ...toolChoice } }),
     ...(request.parallelTools === undefined ? {} : { parallel_tool_calls: request.parallelTools }),
+    ...(request.reasoning === undefined
+      ? {}
+      : request.reasoning.mode === "none"
+        ? { reasoning: { effort: "none" } }
+        : { reasoning: { effort: reasoningToEffort(request.reasoning), summary: "auto" } }),
     ...(request.maxTokens === undefined ? {} : { max_output_tokens: request.maxTokens }),
     ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
     ...(request.topP === undefined ? {} : { top_p: request.topP }),
@@ -341,6 +386,7 @@ interface Part {
 /** An output item in the form that both a finished answer and a stream contain. Missing content is null. */
 type OutputItem =
   | { type: "message"; parts: Part[] | null; unfinished: boolean }
+  | { type: "reasoning"; summary: string[] | null; content: string[] | null; unfinished: boolean }
   | { type: "function_call"; id: string; name: string; arguments: string | null; unfinished: boolean };
 
 /** Refuses whatever has no equivalent, such as annotations. Returns null for an item without content. */
@@ -354,6 +400,20 @@ function readItem(entry: unknown, path: string): OutputItem | null {
     const content = item.take("content");
     if (content !== undefined && !Array.isArray(content)) throw item.invalid("content", "must be a list");
     return { type, parts: content?.map((part, index) => readPart(part, `${path}.content[${index}]`)) ?? null, unfinished };
+  }
+  if (type === "reasoning") {
+    item.take("encrypted_content");
+    item.skip("id");
+    const summary = item.take("summary");
+    const content = item.take("content");
+    if (summary !== undefined && !Array.isArray(summary)) throw item.invalid("summary", "must be a list");
+    if (content !== undefined && !Array.isArray(content)) throw item.invalid("content", "must be a list");
+    return {
+      type,
+      summary: summary?.map((part, index) => readText(new Fields(part, `${path}.summary[${index}]`, "output"), ["summary_text"])) ?? null,
+      content: content?.map((part, index) => readText(new Fields(part, `${path}.content[${index}]`, "output"), ["reasoning_text"])) ?? null,
+      unfinished,
+    };
   }
   if (type !== "function_call") throw unsupportedOutput(String(type));
   const args = item.take("arguments");
@@ -381,6 +441,10 @@ function decodeResult(body: JsonObject, json: JsonWork): CoreResult {
     if (item.type === "function_call") {
       if (item.arguments === null) throw unsupportedOutput(`output[${index}].arguments`);
       blocks.push({ type: "tool_call", id: item.id, name: item.name, arguments: item.arguments });
+    } else if (item.type === "reasoning") {
+      for (const text of [...(item.summary ?? []), ...(item.content ?? [])]) {
+        if (text !== "") blocks.push({ type: "thinking", text });
+      }
     } else {
       refused ||= item.parts?.some((part) => part.kind === "refusal") ?? false;
       blocks.push(...textBlocks((item.parts ?? []).map((part) => part.text).filter((text) => text !== "")));
@@ -423,8 +487,8 @@ interface StreamedItem {
   type: OutputItem["type"];
   id: string;
   name: string;
-  /** Text parts by content index. A call has its arguments at 0. */
-  parts: Map<unknown, { kind: Part["kind"] | "arguments"; text: StreamedText }>;
+  /** Text parts by content index (or `s:i`/`c:i` for reasoning). A call has its arguments at 0. */
+  parts: Map<unknown, { kind: Part["kind"] | "thinking" | "arguments"; text: StreamedText }>;
   /** The only part that can still grow. */
   last: StreamedText | null;
   done: boolean;
@@ -482,6 +546,35 @@ class ResponsesDecoder implements StreamDecoder {
       }
       case "response.output_text.annotation.added":
         throw unsupportedOutput("annotations");
+      case "response.reasoning_summary_part.added": {
+        const part = value.part;
+        if (isObject(part) && part.type === "summary_text" && typeof part.text === "string" && part.text !== "") {
+          const item = this.reasoning(index);
+          this.part(item, `s:${String(value.summary_index ?? 0)}`, "thinking");
+          item.announced = true;
+        }
+        return [];
+      }
+      case "response.reasoning_summary_text.delta":
+        if (typeof value.delta !== "string") throw invalidResponse();
+        if (value.delta === "") return [];
+        return this.append(this.reasoning(index), `s:${String(value.summary_index ?? 0)}`, "thinking", value.delta);
+      case "response.reasoning_summary_text.done":
+        if (value.text === "" && !this.items.has(index)) return [];
+        return this.finishPart(this.reasoning(index), `s:${String(value.summary_index ?? 0)}`, "thinking", value.text);
+      case "response.reasoning_summary_part.done": {
+        const part = value.part;
+        if (!isObject(part) || part.type !== "summary_text" || typeof part.text !== "string") return [];
+        if (part.text === "" && !this.items.has(index)) return [];
+        return this.finishPart(this.reasoning(index), `s:${String(value.summary_index ?? 0)}`, "thinking", part.text);
+      }
+      case "response.reasoning_text.delta":
+        if (typeof value.delta !== "string") throw invalidResponse();
+        if (value.delta === "") return [];
+        return this.append(this.reasoning(index), `c:${String(value.content_index ?? 0)}`, "thinking", value.delta);
+      case "response.reasoning_text.done":
+        if (value.text === "" && !this.items.has(index)) return [];
+        return this.finishPart(this.reasoning(index), `c:${String(value.content_index ?? 0)}`, "thinking", value.text);
       case "response.function_call_arguments.delta":
         if (typeof value.delta !== "string") throw invalidResponse();
         return this.append(this.call(index), 0, "arguments", value.delta);
@@ -509,7 +602,12 @@ class ResponsesDecoder implements StreamDecoder {
     if (!item) return [];
     if (index !== undefined && this.items.has(index)) throw invalidResponse();
     const events = this.open(index, item);
-    this.order.at(-1)!.announced = item.type === "message" ? (item.parts ?? []).some((part) => part.text !== "") : Boolean(item.arguments);
+    this.order.at(-1)!.announced =
+      item.type === "message"
+        ? (item.parts ?? []).some((part) => part.text !== "")
+        : item.type === "reasoning"
+          ? [...(item.summary ?? []), ...(item.content ?? [])].some((text) => text !== "")
+          : Boolean(item.arguments);
     return events;
   }
 
@@ -546,13 +644,21 @@ class ResponsesDecoder implements StreamDecoder {
     return item;
   }
 
+  /** Lazy open keeps blank reasoning items out of this.order. */
+  private reasoning(index: unknown): StreamedItem {
+    if (!this.items.has(index)) this.open(index, { type: "reasoning", summary: null, content: null, unfinished: false });
+    const item = this.items.get(index)!;
+    if (item.type !== "reasoning") throw invalidResponse();
+    return item;
+  }
+
   private call(index: unknown): StreamedItem {
     const item = this.items.get(index);
     if (item?.type !== "function_call") throw unsupportedOutput("arguments without a tool call");
     return item;
   }
 
-  private part(item: StreamedItem, position: unknown, kind: Part["kind"] | "arguments"): StreamedText {
+  private part(item: StreamedItem, position: unknown, kind: Part["kind"] | "thinking" | "arguments"): StreamedText {
     const known = item.parts.get(position);
     if (known && known.kind !== kind) throw invalidResponse(CONTRADICTION);
     if (known) return known.text;
@@ -565,17 +671,18 @@ class ResponsesDecoder implements StreamDecoder {
     return text;
   }
 
-  private append(item: StreamedItem, position: unknown, kind: Part["kind"] | "arguments", text: string): CoreEvent[] {
+  private append(item: StreamedItem, position: unknown, kind: Part["kind"] | "thinking" | "arguments", text: string): CoreEvent[] {
     const streamed = this.part(item, position, kind);
     if (text === "") return [];
     // Closed parts are finished or were followed by other content, which cannot be reordered.
     if (streamed.closed || item !== this.order.at(-1)) throw unsupportedOutput("interleaved output items");
     streamed.append(text);
-    return kind === "arguments" ? this.tools.arguments(this.tools.current, text) : this.tools.text(text);
+    if (kind === "arguments") return this.tools.arguments(this.tools.current, text);
+    return kind === "thinking" ? this.tools.thinking(text) : this.tools.text(text);
   }
 
   /** Compares a final text with the deltas. Some servers send it only here. */
-  private finishPart(item: StreamedItem, position: unknown, kind: Part["kind"] | "arguments", final: unknown): CoreEvent[] {
+  private finishPart(item: StreamedItem, position: unknown, kind: Part["kind"] | "thinking" | "arguments", final: unknown): CoreEvent[] {
     if (typeof final !== "string") throw invalidResponse();
     const streamed = this.part(item, position, kind);
     const events = this.append(item, position, kind, streamed.missingFrom(final));
@@ -603,6 +710,12 @@ class ResponsesDecoder implements StreamDecoder {
       return final.arguments === null ? [] : this.finishPart(item, 0, "arguments", final.arguments);
     }
     if (item.type !== final.type) throw invalidResponse(CONTRADICTION);
+    if (final.type === "reasoning") {
+      return [
+        ...(final.summary ?? []).flatMap((text, position) => this.finishPart(item, `s:${position}`, "thinking", text)),
+        ...(final.content ?? []).flatMap((text, position) => this.finishPart(item, `c:${position}`, "thinking", text)),
+      ];
+    }
     if (final.parts === null) return [];
     const { length } = final.parts;
     for (const [position, { text }] of item.parts) if (text.length > 0 && !(Number(position) < length)) throw invalidResponse(CONTRADICTION);
@@ -643,7 +756,11 @@ function createEncoder(model: string, clientBody: JsonObject, state: StreamState
   state.keep(JSON.stringify(base));
   const output: JsonObject[] = [];
   let sequence = 0;
-  let open: { kind: "text"; id: string; text: string } | { kind: "call"; id: string; callId: string; name: string; text: string } | null = null;
+  let open:
+    | { kind: "thinking"; id: string; text: string }
+    | { kind: "text"; id: string; text: string }
+    | { kind: "call"; id: string; callId: string; name: string; text: string }
+    | null = null;
 
   const send = (type: string, fields: JsonObject) => sseMessage({ type, ...fields, sequence_number: sequence++ }, type);
   const place = () => ({ output_index: output.length, item_id: open!.id });
@@ -657,12 +774,19 @@ function createEncoder(model: string, clientBody: JsonObject, state: StreamState
     if (!open) return "";
     const { kind, id, text } = open;
     const at = place();
-    const item = open.kind === "text" ? messageItem(text, id) : callItem(open.callId, open.name, text, { id, status: truncated ? "incomplete" : "completed" });
+    const item =
+      open.kind === "thinking"
+        ? reasoningItem(text, id)
+        : open.kind === "text"
+          ? messageItem(text, id)
+          : callItem(open.callId, open.name, text, { id, status: truncated ? "incomplete" : "completed" });
     // Arguments that were cut off are never announced as done.
     const done =
-      truncated ? "" : kind === "text"
-        ? send("response.output_text.done", { ...at, content_index: 0, text, logprobs: [] }) + send("response.content_part.done", { ...at, content_index: 0, part: textPart(text) })
-        : send("response.function_call_arguments.done", { ...at, arguments: text });
+      truncated ? "" : kind === "thinking"
+        ? send("response.reasoning_summary_text.done", { ...at, summary_index: 0, text }) + send("response.reasoning_summary_part.done", { ...at, summary_index: 0, part: summaryPart(text) })
+        : kind === "text"
+          ? send("response.output_text.done", { ...at, content_index: 0, text, logprobs: [] }) + send("response.content_part.done", { ...at, content_index: 0, part: textPart(text) })
+          : send("response.function_call_arguments.done", { ...at, arguments: text });
     const result = done + send("response.output_item.done", { output_index: output.length, item });
     output.push(item);
     open = null;
@@ -671,6 +795,18 @@ function createEncoder(model: string, clientBody: JsonObject, state: StreamState
 
   return (event) => {
     switch (event.type) {
+      case "thinking": {
+        let before = "";
+        if (open?.kind !== "thinking") {
+          before = start() + close();
+          state.entry();
+          open = { kind: "thinking", id: newId("rs"), text: "" };
+          before += send("response.output_item.added", { output_index: output.length, item: { id: open.id, type: "reasoning", status: "in_progress", summary: [] } });
+          before += send("response.reasoning_summary_part.added", { ...place(), summary_index: 0, part: summaryPart("") });
+        }
+        collect(event.text);
+        return before + send("response.reasoning_summary_text.delta", { ...place(), summary_index: 0, delta: event.text });
+      }
       case "text": {
         let before = "";
         if (open?.kind !== "text") {

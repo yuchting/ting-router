@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
-  assertNotEmpty, checkContent, checkFunction, checkToolChoice, compactTexts, count, errorIn, finishCalls, readTexts, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
-  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreToolChoice, type CoreTurn, type CoreUsage, type Dialect, type Ending, type StreamDecoder, type StreamMonitor,
+  assertNotEmpty, checkContent, checkFunction, checkToolChoice, compactTexts, count, errorIn, finishCalls, isReasoningLevel, readTexts, reasoningToEffort, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
+  type CoreEvent, type CoreFinish, type CoreReasoning, type CoreRequest, type CoreResult, type CoreTool, type CoreToolChoice, type CoreTurn, type CoreUsage, type Dialect, type Ending, type StreamDecoder, type StreamMonitor,
 } from "./core.ts";
 import type { JsonWork, StreamState } from "./budget.ts";
 import { incompleteStream, invalidParameter, invalidResponse, unsupportedOutput, unsupportedParameter, type GatewayError } from "./errors.ts";
@@ -28,6 +28,7 @@ export const openaiChat: Dialect = {
   decodeResult,
 
   encodeResult({ blocks, finish, usage }, model) {
+    const reasoning = blocks.map((block) => (block.type === "thinking" ? block.text : "")).join("");
     const calls = blocks.flatMap((block) => (block.type === "tool_call" ? [toolCall(block.id, block.name, block.arguments)] : []));
     const text = blocks.map((block) => (block.type === "text" ? block.text : "")).join("");
     return {
@@ -37,7 +38,7 @@ export const openaiChat: Dialect = {
       model,
       choices: [{
         index: 0,
-        message: { role: "assistant", content: text || null, refusal: null, ...(calls.length > 0 ? { tool_calls: calls } : {}) },
+        message: { role: "assistant", content: text || null, refusal: null, ...(reasoning ? { reasoning_content: reasoning } : {}), ...(calls.length > 0 ? { tool_calls: calls } : {}) },
         logprobs: null,
         finish_reason: FINISH_OUT[finish],
       }],
@@ -58,6 +59,8 @@ export const openaiChat: Dialect = {
     };
     return (event) => {
       switch (event.type) {
+        case "thinking":
+          return chunk({ reasoning_content: event.text });
         case "text":
           return chunk({ content: event.text });
         case "tool_start":
@@ -216,8 +219,16 @@ function checkInput(body: JsonObject): void {
   for (const name of ["frequency_penalty", "presence_penalty"]) fields.number(name, { min: -2, max: 2 });
   fields.number("n", { min: 1, max: 1_000, integer: true });
   for (const name of ["parallel_tool_calls", "logprobs", "store"]) fields.boolean(name);
+  fields.optionalString("reasoning_effort");
   fields.section("response_format");
   fields.section("stream_options")?.boolean("include_usage");
+}
+
+function readReasoningField(owner: Fields): string {
+  const primary = owner.optionalString("reasoning_content");
+  const alias = owner.take("reasoning");
+  if (alias !== undefined && typeof alias !== "string") throw owner.unsupported("reasoning");
+  return primary || alias || "";
 }
 
 function decodeRequest(body: JsonObject): CoreRequest {
@@ -234,6 +245,13 @@ function decodeRequest(body: JsonObject): CoreRequest {
   const newLimit = fields.number("max_completion_tokens", MAX_TOKENS);
   const oldLimit = fields.number("max_tokens", MAX_TOKENS);
   if (newLimit !== undefined && oldLimit !== undefined && newLimit !== oldLimit) throw invalidParameter("max_tokens", "contradicts max_completion_tokens");
+  const effort = fields.optionalString("reasoning_effort");
+  let reasoning: CoreReasoning | undefined;
+  if (effort === "none") reasoning = { mode: "none" };
+  else if (effort !== undefined) {
+    if (!isReasoningLevel(effort)) throw fields.invalid("reasoning_effort", 'must be "none", "minimal", "low", "medium", "high", "xhigh", or "max"');
+    reasoning = { mode: "level", level: effort };
+  }
   const request: CoreRequest = {
     stream,
     ...decodeMessages(fields.list("messages")),
@@ -244,6 +262,7 @@ function decodeRequest(body: JsonObject): CoreRequest {
     temperature: fields.number("temperature", { min: 0, max: 2 }),
     topP: fields.number("top_p", { min: 0, max: 1 }),
     stop: decodeStop(fields),
+    ...(reasoning ? { reasoning } : {}),
   };
   fields.neutral("n", (value) => value === 1);
   fields.neutral("store", (value) => value === false);
@@ -287,7 +306,8 @@ function decodeMessages(messages: unknown[]): { system: string[]; turns: CoreTur
           call.finish();
           return block;
         });
-        const blocks = [...textBlocks(readTexts(message, "content", ["text"])), ...calls];
+        const reasoning = readReasoningField(message);
+        const blocks = [...(reasoning ? [{ type: "thinking" as const, text: reasoning }] : []), ...textBlocks(readTexts(message, "content", ["text"])), ...calls];
         assertNotEmpty(blocks, message);
         for (const name of ["annotations", "refusal"]) message.neutral(name, isEmpty);
         turns.push({ role, blocks });
@@ -355,10 +375,12 @@ function encodeRequest(request: CoreRequest, model: string): JsonObject {
     const texts: string[] = [];
     const calls: JsonObject[] = [];
     for (const block of turn.blocks) {
+      if (block.type === "thinking") continue;
       if (block.type === "tool_call") calls.push(toolCall(block.id, block.name, block.arguments || "{}"));
       else if (calls.length > 0) throw unsupportedParameter("assistant text after a tool call");
       else texts.push(block.text);
     }
+    if (texts.length === 0 && calls.length === 0) continue;
     messages.push({ role: turn.role, content: texts.length > 0 ? compactTexts(texts, "text") : null, ...(calls.length > 0 ? { tool_calls: calls } : {}) });
   }
   const { toolChoice } = request;
@@ -368,6 +390,7 @@ function encodeRequest(request: CoreRequest, model: string): JsonObject {
     ...(request.tools.length > 0 ? { tools: request.tools.map((tool) => ({ type: "function", function: tool })) } : {}),
     ...(toolChoice === undefined ? {} : { tool_choice: typeof toolChoice === "string" ? toolChoice : { type: "function", function: toolChoice } }),
     ...(request.parallelTools === undefined ? {} : { parallel_tool_calls: request.parallelTools }),
+    ...(request.reasoning === undefined ? {} : { reasoning_effort: reasoningToEffort(request.reasoning) }),
     // The older name: servers that do not know it are rare, and those that dropped it refuse it openly.
     ...(request.maxTokens === undefined ? {} : { max_tokens: request.maxTokens }),
     ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
@@ -389,8 +412,9 @@ function decodeResult(body: JsonObject, json: JsonWork): CoreResult {
   const choice = new Fields(choices[0], "choices[0]", "output");
   const message = new Fields(choice.take("message"), "message", "output");
   message.skip("role");
+  const reasoning = readReasoningField(message);
   const refusal = readTexts(message, "refusal", [], "output");
-  const blocks: CoreResult["blocks"] = textBlocks([...readTexts(message, "content", ["text"], "output"), ...refusal]);
+  const blocks: CoreResult["blocks"] = [...(reasoning ? [{ type: "thinking" as const, text: reasoning }] : []), ...textBlocks([...readTexts(message, "content", ["text"], "output"), ...refusal])];
   for (const [index, entry] of message.list("tool_calls").entries()) {
     const call = isObject(entry) && isObject(entry.function) ? entry.function : {};
     const id = isObject(entry) ? entry.id : undefined;
@@ -438,9 +462,10 @@ class ChatDecoder implements StreamDecoder {
 
   private delta(delta: Fields): CoreEvent[] {
     delta.skip("role");
+    const reasoning = readReasoningField(delta);
     const refusal = readTexts(delta, "refusal", [], "output");
     this.refused ||= refusal.length > 0;
-    const events = [...readTexts(delta, "content", ["text"], "output"), ...refusal].flatMap((text) => this.tools.text(text));
+    const events = [...this.tools.thinking(reasoning), ...[...readTexts(delta, "content", ["text"], "output"), ...refusal].flatMap((text) => this.tools.text(text))];
     for (const entry of delta.list("tool_calls")) {
       if (!isObject(entry)) throw unsupportedOutput("tool_calls");
       const call = isObject(entry.function) ? entry.function : {};

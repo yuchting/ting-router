@@ -4,7 +4,9 @@
 
 A Combo is a public model name that stands for an ordered list of direct models. Clients use it like any other model, on every endpoint and in every protocol. The first model that begins a valid answer serves the request.
 
-Create Combos on the Combo Models page, which also lists all public models of providers and accounts. Models of an OAuth account can be chosen after [Refresh Models](accounts.md#refresh-models). The order in the editor is the order in which models are tried. There is no load balancing, no random choice, and no parallel request. A Combo cannot contain another Combo.
+Create Combos on the Combo Models page, which also lists all public models of providers and accounts. Models of an OAuth account can be chosen after [Refresh Models](accounts.md#refresh-models). The order in the editor is the order in which models are tried by default. There is no load balancing, no random choice, no round-robin across models, and no parallel request. A Combo cannot contain another Combo.
+
+**Prefer matching protocol (off by default).** Each Combo has an optional `preferMatchingProtocol` switch. When turned on, candidates whose provider API format matches the client's request endpoint (`openai-chat`, `openai-responses`, or `anthropic-messages`) are tried first in their listed order, and remaining cross-protocol candidates act as fallback in their listed order. This is useful when the same upstream (such as DeepSeek) is configured under both OpenAI- and Anthropic-compatible providers inside one Combo so clients like Claude Code, Codex, and OpenAI SDKs automatically use their native protocol without translation loss and with stable prompt caching. Because matching candidates jump ahead of higher-listed cross-protocol candidates, leave it off if strict top-to-bottom cost or quality priority matters more.
 
 | Limit | Value |
 | --- | --- |

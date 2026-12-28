@@ -14,7 +14,7 @@ import { openDatabase, LATEST_VERSION, RESTORED_TABLES } from "../../server/data
 import { Pricing } from "../../server/pricing.ts";
 import { PublicUrlSetting } from "../../server/public-url.ts";
 import { SecretStore } from "../../server/secret-store.ts";
-import { createPhase1Database, PHASE_1, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5, SCHEMA_6 } from "../support/phase1-database.ts";
+import { createPhase1Database, PHASE_1, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5, SCHEMA_6, SCHEMA_7 } from "../support/phase1-database.ts";
 import { tempDir } from "../support/temp.ts";
 
 const ACCEPT = { acceptCredentialRollback: true };
@@ -257,7 +257,7 @@ test("a backup in which a model and a Combo share a name is refused", async () =
   await backupDatabase(file, path);
   const raw = new DatabaseSync(path);
   const trigger = String(raw.prepare("SELECT sql FROM sqlite_schema WHERE name = 'combo_alias_added'").get()?.sql);
-  raw.exec(`DROP TRIGGER combo_alias_added; INSERT INTO combos VALUES ('${C}', 'fast', 1, NULL, 1, 1); INSERT INTO combo_candidates VALUES ('${C}', 0, '${M1}'); ${trigger}`);
+  raw.exec(`DROP TRIGGER combo_alias_added; INSERT INTO combos (id, alias, enabled, profile_id, created_at, updated_at) VALUES ('${C}', 'fast', 1, NULL, 1, 1); INSERT INTO combo_candidates VALUES ('${C}', 0, '${M1}'); ${trigger}`);
   raw.close();
   await assert.rejects(restoreDatabase(path, file, ACCEPT), /public name used twice/);
 });
@@ -268,7 +268,7 @@ test("damaged Combos, profiles and sessions are refused at startup, by backup an
   const db = openDatabase(live);
   addProvider(db);
   const rules = `'[{"type":"from-a-later-release","version":3,"options":{}}]'`;
-  const combo = (id = C, alias = "best", profile = `'${P}'`) => `INSERT INTO combos VALUES ('${id}', '${alias}', 1, ${profile}, 1, 1);`;
+  const combo = (id = C, alias = "best", profile = `'${P}'`) => `INSERT INTO combos (id, alias, enabled, profile_id, created_at, updated_at) VALUES ('${id}', '${alias}', 1, ${profile}, 1, 1);`;
   const profile = (id = P, name = "P") => `INSERT INTO modifier_profiles VALUES ('${id}', '${name}', 'active', 1, 1);`;
   const revision = (number: number, text = rules, id = P) => `INSERT INTO modifier_revisions VALUES ('${id}', ${number}, ${text}, 1);`;
   const candidate = (position: number, model = M1, id = C) => `INSERT INTO combo_candidates VALUES ('${id}', ${position}, '${model}');`;
@@ -288,7 +288,7 @@ test("damaged Combos, profiles and sessions are refused at startup, by backup an
 
   const damage: [string, RegExp][] = [
     [`UPDATE provider_models SET id = 'm1' WHERE alias = 'slow'`, /model ID/], [combo("c", "other") + candidate(0, M1, "c"), /Combo ID/], [combo(R, "bad alias") + candidate(0, M1, R), /Combo name/], [combo(R, "empty"), /Combo candidates/],
-    [candidate(3, M2), /Combo candidates/], [candidate(2, "../x"), /candidate ID/], [`${numbers(2, 16)} INSERT INTO combo_candidates SELECT '${C}', i, ${uuid} FROM n`, /Combo candidates/], [`${numbers(1, 200)} INSERT INTO combos SELECT ${uuid}, 'c' || i, 1, NULL, 1, 1 FROM n`, /number of Combos/],
+    [candidate(3, M2), /Combo candidates/], [candidate(2, "../x"), /candidate ID/], [`${numbers(2, 16)} INSERT INTO combo_candidates SELECT '${C}', i, ${uuid} FROM n`, /Combo candidates/], [`${numbers(1, 200)} INSERT INTO combos (id, alias, enabled, profile_id, created_at, updated_at) SELECT ${uuid}, 'c' || i, 1, NULL, 1, 1 FROM n`, /number of Combos/],
     [profile("p", "Q") + revision(1, "'[]'", "p"), /profile ID/], [profile(R, " Q") + revision(1, "'[]'", R), /profile name/], [profile(R, "") + revision(1, "'[]'", R), /profile name/], [profile(R, "x".repeat(81)) + revision(1, "'[]'", R), /profile name/],
     [profile(R, "Q"), /revisions/], [profile(R, "Q") + revision(2, "'[]'", R), /revisions/], [revision(4), /revisions/], [`${numbers(3, 501)} INSERT INTO modifier_revisions SELECT '${P}', i, '[]', 1 FROM n`, /revisions/],
     [`${numbers(1, 200)} INSERT INTO modifier_profiles SELECT ${uuid}, 'p' || i, 'active', 1, 1 FROM n`, /number of context modifier profiles/],
@@ -320,7 +320,7 @@ test("a phase 3 database gets prices and keeps everything; its backups restore, 
   const raw = new DatabaseSync(phase3);
   raw.exec(SCHEMA_4);
   raw.exec("PRAGMA user_version = 4");
-  raw.exec(`INSERT INTO combos VALUES ('${C}', 'best', 1, NULL, 1, 1); INSERT INTO combo_candidates SELECT '${C}', 0, id FROM provider_models WHERE alias = 'fast'; INSERT INTO session_bindings VALUES ('k1', '${C}', randomblob(32), 'ting', NULL, NULL, 1, 1)`);
+  raw.exec(`INSERT INTO combos (id, alias, enabled, profile_id, created_at, updated_at) VALUES ('${C}', 'best', 1, NULL, 1, 1); INSERT INTO combo_candidates SELECT '${C}', 0, id FROM provider_models WHERE alias = 'fast'; INSERT INTO session_bindings VALUES ('k1', '${C}', randomblob(32), 'ting', NULL, NULL, 1, 1)`);
   raw.close();
   copyFileSync(phase3, file);
   const db = openDatabase(file);
@@ -444,6 +444,35 @@ test("a schema 6 database upgrades to schema 7: custom providers get a default c
       damaged.close();
       await assert.rejects(restoreDatabase(path, file, ACCEPT), /content is invalid/, sql);
     }
+  } finally {
+    db.close();
+  }
+});
+
+test("a schema 7 database upgrades to schema 8: combos default prefer_matching_protocol to 0 and backups preserve 1", async () => {
+  const schema7 = join(dir.path, "schema7-base.db");
+  await createPhase2Database(schema7);
+  const raw = new DatabaseSync(schema7);
+  raw.exec(SCHEMA_4);
+  raw.exec(SCHEMA_5);
+  raw.exec(SCHEMA_6);
+  raw.exec(SCHEMA_7);
+  raw.exec("PRAGMA user_version = 7");
+  raw.exec(`INSERT INTO combos (id, alias, enabled, profile_id, created_at, updated_at) VALUES ('${C}', 'best', 1, NULL, 1, 1);
+    INSERT INTO combo_candidates SELECT '${C}', 0, id FROM provider_models WHERE alias = 'fast'`);
+  raw.close();
+  copyFileSync(schema7, file);
+  const db = openDatabase(file);
+  try {
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, LATEST_VERSION);
+    assert.equal(db.prepare("SELECT prefer_matching_protocol FROM combos WHERE id = ?").get(C)?.prefer_matching_protocol, 0);
+    db.prepare("UPDATE combos SET prefer_matching_protocol = 1 WHERE id = ?").run(C);
+    const saved = join(dir.path, "schema8.db");
+    await backupDatabase(file, saved);
+    await restoreDatabase(schema7, file, ACCEPT);
+    assert.equal(db.prepare("SELECT prefer_matching_protocol FROM combos WHERE id = ?").get(C)?.prefer_matching_protocol, 0);
+    await restoreDatabase(saved, file, ACCEPT);
+    assert.equal(db.prepare("SELECT prefer_matching_protocol FROM combos WHERE id = ?").get(C)?.prefer_matching_protocol, 1);
   } finally {
     db.close();
   }

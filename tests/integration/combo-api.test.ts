@@ -58,11 +58,11 @@ test("a Combo can be created, reordered, renamed, disabled and deleted", async (
   assert.equal(created.status, 201);
   const { id } = created.json.combo;
   assert.match(id, /^[0-9a-f-]{36}$/);
-  assert.deepEqual([order(created.json.combo), created.json.combo.enabled, created.json.combo.profileId], [["m2", "m1"], true, null]);
+  assert.deepEqual([order(created.json.combo), created.json.combo.enabled, created.json.combo.preferMatchingProtocol, created.json.combo.profileId], [["m2", "m1"], true, false, null]);
   const patch = async (input: object) => (await admin.send("PATCH", `/api/combos/${id}`, input)).json;
   assert.deepEqual(order((await patch({ candidates: models("m1", "m3", "m2") })).combo), ["m1", "m3", "m2"]);
-  const renamed = (await patch({ alias: "better", enabled: false })).combo;
-  assert.deepEqual([renamed.id, renamed.alias, renamed.enabled, order(renamed)], [id, "better", false, ["m1", "m3", "m2"]]);
+  const renamed = (await patch({ alias: "better", enabled: false, preferMatchingProtocol: true })).combo;
+  assert.deepEqual([renamed.id, renamed.alias, renamed.enabled, renamed.preferMatchingProtocol, order(renamed)], [id, "better", false, true, ["m1", "m3", "m2"]]);
   // The model behind a candidate is meant, not its name.
   providers.setModels(providerId, [{ upstreamModel: "m1", alias: "m3" }, { upstreamModel: "m3", alias: "m1" }, { upstreamModel: "m2", alias: "renamed" }]);
   assert.deepEqual(order((await admin.send("GET", "/api/combos")).json.combos[0]), ["m3", "m1", "renamed"]);
@@ -75,7 +75,7 @@ test("a Combo can be created, reordered, renamed, disabled and deleted", async (
 test("invalid Combo input is refused and changes nothing", async () => {
   const first = (await create({ alias: "best", candidates: models("m1") })).json.combo;
   const cases: [object, string][] = [
-    [{ alias: "" }, "invalid_alias"], [{ alias: "a b" }, "invalid_alias"], [{ alias: "x".repeat(129) }, "invalid_alias"], [{ alias: 5 }, "invalid_alias"], [{ enabled: 1 }, "invalid_field"],
+    [{ alias: "" }, "invalid_alias"], [{ alias: "a b" }, "invalid_alias"], [{ alias: "x".repeat(129) }, "invalid_alias"], [{ alias: 5 }, "invalid_alias"], [{ enabled: 1 }, "invalid_field"], [{ preferMatchingProtocol: 1 }, "invalid_field"],
     [{ candidates: [] }, "invalid_candidates"], [{ candidates: "m1" }, "invalid_candidates"], [{ candidates: [5] }, "invalid_candidates"], [{ candidates: models("m1", "m1") }, "invalid_candidates"],
     [{ candidates: Array.from({ length: COMBO_LIMITS.candidates + 1 }, (_, index) => `m${index}`) }, "invalid_candidates"],
     [{ candidates: ["m1"] }, "unknown_candidate"], [{ candidates: [first.id] }, "unknown_candidate"], [{ profileId: "none" }, "unknown_profile"], [{ profileId: 5 }, "unknown_profile"],
@@ -85,7 +85,7 @@ test("invalid Combo input is refused and changes nothing", async () => {
     assert.equal((await admin.send("PATCH", `/api/combos/${first.id}`, change)).json.error.code, expected, JSON.stringify(change));
   }
   assert.deepEqual(combos.list(), [first]);
-  const insert = ting.db.prepare("INSERT INTO combos VALUES (?, ?, 1, NULL, 1, 1)");
+  const insert = ting.db.prepare("INSERT INTO combos (id, alias, enabled, profile_id, created_at, updated_at) VALUES (?, ?, 1, NULL, 1, 1)");
   for (let index = 1; index < COMBO_LIMITS.combos; index++) insert.run(`c${index}`, `combo-${index}`);
   assert.equal((await create({ alias: "one-more", candidates: models("m1") })).json.error.code, "too_many_combos");
 });
@@ -115,7 +115,7 @@ test("the database itself refuses a shared name, for processes that write at the
     combos.create({ alias: "best", candidates: models("m1") });
     assert.throws(() => other.exec(`INSERT INTO provider_models VALUES ('x', 'best', '${providerId}', 'x', 1)`), refused);
     assert.throws(() => other.exec("UPDATE provider_models SET alias = 'best' WHERE alias = 'm1'"), refused);
-    assert.throws(() => other.exec("INSERT INTO combos VALUES ('x', 'm1', 1, NULL, 1, 1)"), refused);
+    assert.throws(() => other.exec("INSERT INTO combos (id, alias, enabled, profile_id, created_at, updated_at) VALUES ('x', 'm1', 1, NULL, 1, 1)"), refused);
     assert.throws(() => other.exec("UPDATE combos SET alias = 'm1'"), refused);
     assert.throws(() => other.exec("UPDATE modifier_revisions SET rules = '[]'; INSERT INTO modifier_revisions VALUES ('none', 1, '[]', 1)"), /FOREIGN KEY/);
   } finally {

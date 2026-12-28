@@ -220,6 +220,38 @@ export const SCHEMA_6 = `
   CREATE INDEX provider_accounts_by_account ON provider_accounts (account_id);
   `;
 
+/** Added in schema version 7, frozen before schema version 8. */
+export const SCHEMA_7 = `
+  CREATE TABLE provider_connections (
+    id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    secret BLOB,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (provider_id, position)
+  ) STRICT;
+  CREATE INDEX provider_connections_by_provider ON provider_connections (provider_id);
+  CREATE TABLE provider_routing (
+    provider_id TEXT PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
+    round_robin INTEGER NOT NULL CHECK (round_robin IN (0, 1)),
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE vendor_headers (
+    vendor TEXT PRIMARY KEY,
+    headers TEXT NOT NULL CHECK (json_valid(headers)),
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  INSERT INTO provider_connections (id, provider_id, name, enabled, position, secret, created_at, updated_at)
+    SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-'
+      || substr('89ab', 1 + abs(random() % 4), 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+      p.id, 'default', 1, 0, p.secret, p.created_at, p.updated_at
+    FROM providers p
+    WHERE NOT EXISTS (SELECT 1 FROM provider_accounts pa WHERE pa.provider_id = p.id);
+  `;
+
 export const PHASE_1 = { password: "synthetic-password-1", key: "tr_synthetic-phase-1-key", revokedKey: "tr_synthetic-phase-1-revoked", session: "p".repeat(43), publicUrl: "https://example.com/ting" };
 
 export async function createPhase1Database(path: string): Promise<void> {

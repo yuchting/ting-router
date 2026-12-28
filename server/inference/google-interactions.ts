@@ -31,6 +31,7 @@ export function encodeInteractionsBody(request: CoreRequest, model: string): Jso
       if (content.length > 0) input.push({ type: "user_input", content });
     } else if (turn.role === "assistant") {
       for (const block of turn.blocks) {
+        if (block.type === "thinking") continue;
         if (block.type === "text") {
           const last = input.at(-1);
           if (last?.type === "model_output" && Array.isArray(last.content)) {
@@ -140,6 +141,15 @@ export class InteractionsEventDecoder {
           this.steps.set(index, { kind: "call", toolIndex, sawArgs: hasArgs });
           events.push({ type: "tool_start", index: toolIndex, id, name });
           if (hasArgs) events.push({ type: "tool_arguments", index: toolIndex, text: JSON.stringify(stepObj.arguments) });
+        } else if (stepObj.type === "thought") {
+          this.steps.set(index, { kind: "other", toolIndex: -1, sawArgs: false });
+          if (Array.isArray(stepObj.content)) {
+            for (const part of stepObj.content) {
+              if (isObject(part) && typeof part.text === "string" && part.text.length > 0) {
+                events.push({ type: "thinking", text: part.text });
+              }
+            }
+          }
         } else {
           this.steps.set(index, { kind: "other", toolIndex: -1, sawArgs: false });
         }
@@ -164,7 +174,9 @@ export class InteractionsEventDecoder {
             break;
           }
         }
-        if (delta.type === "text" && open.kind === "text" && typeof delta.text === "string" && delta.text.length > 0) {
+        if (delta.type === "thought" && typeof delta.text === "string" && delta.text.length > 0) {
+          events.push({ type: "thinking", text: delta.text });
+        } else if (delta.type === "text" && open.kind === "text" && typeof delta.text === "string" && delta.text.length > 0) {
           events.push({ type: "text", text: delta.text });
         } else if (delta.type === "arguments_delta" && open.kind === "call" && typeof delta.arguments === "string" && delta.arguments.length > 0) {
           open.sawArgs = true;
@@ -224,7 +236,11 @@ export async function collectInteractionsResult(response: ProviderResponse, stat
 
   const consume = (events: CoreEvent[]) => {
     for (const event of events) {
-      if (event.type === "text") {
+      if (event.type === "thinking") {
+        const last = blocks.at(-1);
+        if (last?.type === "thinking") last.text += event.text;
+        else blocks.push({ type: "thinking", text: event.text });
+      } else if (event.type === "text") {
         const last = blocks.at(-1);
         if (last?.type === "text") last.text += event.text;
         else blocks.push({ type: "text", text: event.text });

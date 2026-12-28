@@ -4,6 +4,9 @@ import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import type { Protocol } from "../../shared/provider-types.ts";
 import { anthropicMessages } from "../../server/inference/anthropic-messages.ts";
+import { encodeCloudCodeBody } from "../../server/inference/google-cloudcode.ts";
+import { encodeInteractionsBody } from "../../server/inference/google-interactions.ts";
+import { openaiResponses } from "../../server/inference/openai-responses.ts";
 import { JsonWork, WorkBudget } from "../../server/inference/budget.ts";
 import { DEFAULT_LIMITS } from "../../server/inference/gateway.ts";
 import { providerBase, PROVIDER_KEY } from "../support/inference.ts";
@@ -378,8 +381,8 @@ test("readable thinking and reasoning translate bidirectionally across all cross
         assert.equal(text, "Hello!", label);
       } else {
         const response = stream
-          ? await openai.responses.stream({ model: `via-${format}`, input: "hi" }).finalResponse()
-          : await openai.responses.create({ model: `via-${format}`, input: "hi" });
+          ? await openai.responses.stream({ model: `via-${format}`, input: "hi", reasoning: { summary: "auto" } }).finalResponse()
+          : await openai.responses.create({ model: `via-${format}`, input: "hi", reasoning: { summary: "auto" } });
         const thinking = response.output.flatMap((item) => (item.type === "reasoning" ? item.summary.map((s) => s.text) : [])).join("");
         assert.equal(thinking, "step 1", label);
         assert.equal(response.output_text, "Hello!", label);
@@ -516,6 +519,76 @@ test("thinking display omitted is honored in JSON, SSE, and outbound Responses r
   assert.equal(nullSummaryRes.status, 200);
   const nullSummaryBody = (await nullSummaryRes.json()) as { output: { type: string }[] };
   assert.deepEqual(nullSummaryBody.output.map((item) => item.type), ["message"]);
+});
+
+test("Responses reasoning summaries are opt-in and summary: null preserves display omitted independently of effort", async () => {
+  setup.upstream.reply = json({
+    id: "chatcmpl-optin",
+    object: "chat.completion",
+    created: 1,
+    model: "real-model",
+    choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", reasoning_content: "internal chain", content: "Answer." } }],
+    usage: { prompt_tokens: 4, completion_tokens: 10, total_tokens: 14, completion_tokens_details: { reasoning_tokens: 6 } },
+  });
+  for (const extra of [{}, { reasoning: { effort: "low" } }]) {
+    const res = await setup.post("openai-responses", minimal("openai-responses", "openai-chat", extra));
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { output: { type: string }[]; usage: { output_tokens_details: { reasoning_tokens: number } } };
+    assert.deepEqual(body.output.map((item) => item.type), ["message"]);
+    assert.equal(body.usage.output_tokens_details.reasoning_tokens, 6);
+  }
+
+  setup.upstream.reply = sse([
+    chatChunk({ reasoning_content: "internal chain" }),
+    chatChunk({ content: "Streamed answer." }),
+    chatChunk({}, "stop", { usage: { prompt_tokens: 4, completion_tokens: 10, total_tokens: 14, completion_tokens_details: { reasoning_tokens: 6 } } }),
+    data("[DONE]"),
+  ]);
+  for (const extra of [{ stream: true }, { stream: true, reasoning: { effort: "low" } }]) {
+    const text = await (await setup.post("openai-responses", minimal("openai-responses", "openai-chat", extra))).text();
+    assert.doesNotMatch(text, /reasoning_summary|internal chain/);
+    assert.match(text, /Streamed answer\./);
+    assert.match(text, /"reasoning_tokens":6/);
+  }
+
+  setup.upstream.reply = sse([
+    chatChunk({ reasoning_content: "visible summary" }),
+    chatChunk({ content: "Streamed answer." }),
+    chatChunk({}, "stop", { usage: { prompt_tokens: 4, completion_tokens: 10, total_tokens: 14, completion_tokens_details: { reasoning_tokens: 6 } } }),
+    data("[DONE]"),
+  ]);
+  const summaryText = await (await setup.post("openai-responses", minimal("openai-responses", "openai-chat", { stream: true, reasoning: { effort: "low", summary: "auto" } }))).text();
+  assert.match(summaryText, /response\.reasoning_summary_text\.delta/);
+  assert.match(summaryText, /visible summary/);
+
+  // Explicit summary: null without effort keeps reasoning undefined and forwards display omitted to Google encoders.
+  const decodedNullOnly = openaiResponses.decodeRequest({ input: "hi", reasoning: { summary: null } });
+  assert.equal(decodedNullOnly.reasoning, undefined);
+  assert.equal(decodedNullOnly.reasoningDisplay, "omitted");
+  assert.deepEqual(encodeInteractionsBody(decodedNullOnly, "models/gemini-4-hydrogen").generation_config, { thinking_summaries: "none" });
+  assert.deepEqual(
+    (encodeCloudCodeBody(decodedNullOnly, "gemini-2.5-flash-lite", { projectId: "p", antigravity: false }).request as { generationConfig?: object }).generationConfig,
+    { thinkingConfig: { includeThoughts: false } },
+  );
+
+  // Effort without summary sets reasoningDisplay: "omitted" so downstream thinking summaries stay off.
+  const decodedEffortOnly = openaiResponses.decodeRequest({ input: "hi", reasoning: { effort: "low" } });
+  assert.deepEqual(decodedEffortOnly.reasoning, { mode: "level", level: "low" });
+  assert.equal(decodedEffortOnly.reasoningDisplay, "omitted");
+  assert.deepEqual(encodeInteractionsBody(decodedEffortOnly, "models/gemini-4-hydrogen").generation_config, {
+    thinking_level: "low",
+    thinking_summaries: "none",
+  });
+  assert.deepEqual(
+    (encodeCloudCodeBody(decodedEffortOnly, "gemini-3-flash-preview", { projectId: "p", antigravity: false }).request as { generationConfig?: object }).generationConfig,
+    { thinkingConfig: { thinkingLevel: "LOW", includeThoughts: false } },
+  );
+
+  // Summary without effort sets reasoningDisplay: "summarized" without forcing thinking_level.
+  const decodedSummaryOnly = openaiResponses.decodeRequest({ input: "hi", reasoning: { summary: "auto" } });
+  assert.equal(decodedSummaryOnly.reasoning, undefined);
+  assert.equal(decodedSummaryOnly.reasoningDisplay, "summarized");
+  assert.deepEqual(encodeInteractionsBody(decodedSummaryOnly, "models/gemini-4-hydrogen").generation_config, { thinking_summaries: "auto" });
 });
 
 test("Responses SSE content_part.added and content_part.done with non-empty reasoning_text decode once", async () => {

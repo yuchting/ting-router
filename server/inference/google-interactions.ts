@@ -81,7 +81,13 @@ export function encodeInteractionsBody(request: CoreRequest, model: string): Jso
     }
     const level = resolveGeminiThinkingLevel(request.reasoning, cleanModel, profile.levels);
     if (level !== undefined) generationConfig.thinking_level = level;
-    generationConfig.thinking_summaries = request.reasoning.mode === "none" || request.reasoning.display === "omitted" ? "none" : "auto";
+    generationConfig.thinking_summaries = request.reasoning.mode === "none" || request.reasoningDisplay === "omitted" ? "none" : "auto";
+  } else if (request.reasoningDisplay !== undefined) {
+    const cleanModel = model.replace(/^models\//, "");
+    const profile = classifyGeminiThinking(cleanModel);
+    if (profile.kind === "level") {
+      generationConfig.thinking_summaries = request.reasoningDisplay === "omitted" ? "none" : "auto";
+    }
   }
   if (tools.length > 0 && request.toolChoice !== undefined) {
     if (request.toolChoice === "none") generationConfig.tool_choice = "none";

@@ -16,20 +16,17 @@ export const REASONING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "m
 export type ReasoningLevel = (typeof REASONING_LEVELS)[number];
 export type ReasoningDisplay = "summarized" | "omitted";
 export type CoreReasoning =
-  | { mode: "none"; display?: ReasoningDisplay }
-  | { mode: "auto"; display?: ReasoningDisplay }
-  | { mode: "level"; level: ReasoningLevel; display?: ReasoningDisplay }
-  | { mode: "budget"; budgetTokens: number; display?: ReasoningDisplay };
+  | { mode: "none" }
+  | { mode: "auto" }
+  | { mode: "level"; level: ReasoningLevel }
+  | { mode: "budget"; budgetTokens: number };
 
 export interface EncodeOptions {
   thinkingCompat?: boolean;
 }
 
 export function shouldOmitThinking(clientBody: JsonObject): boolean {
-  return (
-    (isObject(clientBody.thinking) && clientBody.thinking.display === "omitted") ||
-    (isObject(clientBody.reasoning) && clientBody.reasoning.summary === null)
-  );
+  return isObject(clientBody.thinking) && clientBody.thinking.display === "omitted";
 }
 
 export const LEVEL_TO_BUDGET: Record<ReasoningLevel, number> = { minimal: 1024, low: 2048, medium: 8192, high: 16384, xhigh: 32768, max: 32768 };
@@ -87,6 +84,7 @@ export interface CoreRequest {
   topP?: number | undefined;
   stop?: string[] | undefined;
   reasoning?: CoreReasoning | undefined;
+  reasoningDisplay?: ReasoningDisplay | undefined;
 }
 
 export type CoreFinish = "stop" | "length" | "tool_calls" | "refusal";

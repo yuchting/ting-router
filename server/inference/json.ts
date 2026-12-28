@@ -110,6 +110,12 @@ export class Fields {
     return this.object[name] ?? undefined;
   }
 
+  /** Like take(), but preserves explicit JSON null instead of normalizing it to undefined. */
+  takeRaw(name: string): unknown {
+    this.unread.delete(name);
+    return this.object[name];
+  }
+
   string(name: string): string {
     const value = this.take(name);
     if (typeof value !== "string") throw this.invalid(name, "must be a string");

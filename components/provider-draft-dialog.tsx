@@ -154,7 +154,7 @@ export function ProviderDraftDialog({ kind, onClose }: { kind: DraftKind; onClos
               />
             </div>
             <p className="text-body-sm text-ink-subtle">
-              Echo <code>reasoning_content</code> on assistant tool-call history during cross-protocol translation. Enabled automatically for DeepSeek, Kimi, GLM, and MiniMax; leave off for strict OpenAI endpoints.
+              Echo assistant <code>reasoning_content</code> history during cross-protocol translation and require it on tool loops when thinking is not disabled. Enabled automatically for DeepSeek, Kimi, GLM, and MiniMax; leave off for strict OpenAI endpoints.
             </p>
           </div>
         )}

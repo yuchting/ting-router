@@ -28,7 +28,7 @@ export interface EncodeOptions {
 export function shouldOmitThinking(clientBody: JsonObject): boolean {
   return (
     (isObject(clientBody.thinking) && clientBody.thinking.display === "omitted") ||
-    (isObject(clientBody.reasoning) && clientBody.reasoning.summary === "none")
+    (isObject(clientBody.reasoning) && clientBody.reasoning.summary === null)
   );
 }
 

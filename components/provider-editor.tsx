@@ -349,7 +349,7 @@ function EditProviderDialog({ provider, onChange, onClose }: EditorProps & { onC
           value={format}
           onChange={(next) => {
             if (next === "openai-chat" && format !== "openai-chat" && !thinkingCompatTouched.current) {
-              setThinkingCompat(suggestsThinkingCompat(baseUrl, name));
+              setThinkingCompat(provider.format === "openai-chat" ? provider.thinkingCompat : suggestsThinkingCompat(baseUrl, name));
             }
             setFormat(next);
           }}
@@ -373,7 +373,7 @@ function EditProviderDialog({ provider, onChange, onClose }: EditorProps & { onC
               />
             </div>
             <p className="text-body-sm text-ink-subtle">
-              Echo <code>reasoning_content</code> on assistant tool-call history during cross-protocol translation. Enabled automatically for DeepSeek, Kimi, GLM, and MiniMax; leave off for strict OpenAI endpoints.
+              Echo assistant <code>reasoning_content</code> history during cross-protocol translation and require it on tool loops when thinking is not disabled. Enabled automatically for DeepSeek, Kimi, GLM, and MiniMax; leave off for strict OpenAI endpoints.
             </p>
           </div>
         )}

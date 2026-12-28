@@ -494,7 +494,28 @@ test("thinking display omitted is honored in JSON, SSE, and outbound Responses r
     thinking: { type: "adaptive", display: "omitted" },
     output_config: { effort: "high" },
   }))).status, 200);
-  assert.deepEqual(setup.upstream.requests.at(-1)!.body.reasoning, { effort: "high", summary: "none" });
+  const omittedResponsesReq = setup.upstream.requests.at(-1)!.body.reasoning as Record<string, unknown>;
+  assert.deepEqual(omittedResponsesReq, { effort: "high" });
+  assert.equal("summary" in omittedResponsesReq, false, "Responses API does not accept summary: none");
+
+  // Responses input refuses invalid summary: "none", while summary: null omits downstream reasoning.
+  assert.equal((await setup.post("openai-responses", minimal("openai-responses", "openai-chat", {
+    reasoning: { effort: "low", summary: "none" },
+  }))).status, 400);
+  setup.upstream.reply = json({
+    id: "chatcmpl-omit-resp",
+    object: "chat.completion",
+    created: 1,
+    model: "real-model",
+    choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", reasoning_content: "secret", content: "Answer." } }],
+    usage: { prompt_tokens: 4, completion_tokens: 6, total_tokens: 10 },
+  });
+  const nullSummaryRes = await setup.post("openai-responses", minimal("openai-responses", "openai-chat", {
+    reasoning: { effort: "low", summary: null },
+  }));
+  assert.equal(nullSummaryRes.status, 200);
+  const nullSummaryBody = (await nullSummaryRes.json()) as { output: { type: string }[] };
+  assert.deepEqual(nullSummaryBody.output.map((item) => item.type), ["message"]);
 });
 
 test("Responses SSE content_part.added and content_part.done with non-empty reasoning_text decode once", async () => {
@@ -544,22 +565,34 @@ test("Anthropic outbound thinking adapts for Claude 4.7+ and DeepSeek Messages",
   try {
     setup.providers.setModels(created.id, [
       { upstreamModel: "claude-opus-4-7", alias: "opus-47" },
+      { upstreamModel: "claude-fable-5-2", alias: "fable-52" },
       { upstreamModel: "deepseek-flash", alias: "ds-msg" },
     ]);
     setup.upstream.reply = json(TOOL_ANSWER["anthropic-messages"].body);
 
-    // Claude 4.7+ uses adaptive + output_config.effort and keeps explicit max_tokens.
+    // Claude 4.7+ uses adaptive + output_config.effort (preserving xhigh) and keeps explicit max_tokens.
     assert.equal((await setup.post("openai-chat", { model: "opus-47", max_completion_tokens: 512, reasoning_effort: "high", messages: [{ role: "user", content: "hi" }] })).status, 200);
     assert.equal(setup.upstream.requests.at(-1)!.body.max_tokens, 512);
     assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "adaptive" });
     assert.deepEqual(setup.upstream.requests.at(-1)!.body.output_config, { effort: "high" });
 
-    // Fixed budget_tokens is rejected pre-outbound for adaptive-only Claude 4.7+.
+    assert.equal((await setup.post("openai-chat", { model: "opus-47", max_completion_tokens: 512, reasoning_effort: "xhigh", messages: [{ role: "user", content: "hi" }] })).status, 200);
+    assert.deepEqual(setup.upstream.requests.at(-1)!.body.output_config, { effort: "xhigh" });
+
+    // Claude Fable 5.2 is adaptive-only and cannot disable thinking.
+    assert.equal((await setup.post("openai-chat", { model: "fable-52", max_completion_tokens: 512, reasoning_effort: "high", messages: [{ role: "user", content: "hi" }] })).status, 200);
+    assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "adaptive" });
+    assert.deepEqual(setup.upstream.requests.at(-1)!.body.output_config, { effort: "high" });
+    assert.equal((await setup.post("openai-chat", { model: "fable-52", reasoning_effort: "none", messages: [{ role: "user", content: "hi" }] })).status, 400);
+
+    // Fixed budget_tokens is rejected pre-outbound for adaptive-only Claude 4.7+ and Fable 5.2.
     const jsonWork = new JsonWork(DEFAULT_LIMITS, new WorkBudget(DEFAULT_LIMITS.maxWorkBytes), "request");
-    assert.throws(
-      () => anthropicMessages.encodeRequest({ stream: false, system: [], turns: [{ role: "user", blocks: [{ type: "text", text: "hi" }] }], tools: [], reasoning: { mode: "budget", budgetTokens: 2048 } }, "claude-opus-4-7", jsonWork),
-      (error: { status?: number; message?: string }) => error.status === 400 && /budget_tokens/.test(error.message ?? ""),
-    );
+    for (const modelName of ["claude-opus-4-7", "claude-fable-5-2"]) {
+      assert.throws(
+        () => anthropicMessages.encodeRequest({ stream: false, system: [], turns: [{ role: "user", blocks: [{ type: "text", text: "hi" }] }], tools: [], reasoning: { mode: "budget", budgetTokens: 2048 } }, modelName, jsonWork),
+        (error: { status?: number; message?: string }) => error.status === 400 && /budget_tokens/.test(error.message ?? ""),
+      );
+    }
     jsonWork.release();
 
     // DeepSeek Messages uses enabled + output_config.effort without budget_tokens and keeps explicit max_tokens.
@@ -572,7 +605,7 @@ test("Anthropic outbound thinking adapts for Claude 4.7+ and DeepSeek Messages",
   }
 });
 
-test("OpenAI Chat thinkingCompat echoes reasoning_content and placeholders only when enabled", async () => {
+test("OpenAI Chat thinkingCompat echoes real reasoning_content and refuses missing history on tool turns without placeholders", async () => {
   const compatProvider = setup.providers.create({
     name: "deepseek-chat-compat",
     format: "openai-chat",
@@ -584,6 +617,7 @@ test("OpenAI Chat thinkingCompat echoes reasoning_content and placeholders only 
     setup.providers.setModels(compatProvider.id, [{ upstreamModel: "deepseek-flash", alias: "ds-chat" }]);
     setup.upstream.reply = json(TOOL_ANSWER["openai-chat"].body);
 
+    const tools = [{ name: "get_weather", input_schema: SCHEMA }];
     const toolHistory = [
       { role: "user", content: "Check weather" },
       {
@@ -597,33 +631,46 @@ test("OpenAI Chat thinkingCompat echoes reasoning_content and placeholders only 
     ];
 
     // Default (thinkingCompat: false) omits reasoning_content.
-    assert.equal((await setup.post("anthropic-messages", { model: "via-openai-chat", max_tokens: 64, thinking: { type: "enabled", budget_tokens: 2048 }, messages: toolHistory })).status, 200);
+    assert.equal((await setup.post("anthropic-messages", { model: "via-openai-chat", max_tokens: 64, tools, thinking: { type: "enabled", budget_tokens: 2048 }, messages: toolHistory })).status, 200);
     assert.equal(setup.upstream.requests.at(-1)!.body.messages[1].reasoning_content, undefined);
 
-    // Enabled (thinkingCompat: true) echoes thinking text as reasoning_content without signature.
-    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, thinking: { type: "enabled", budget_tokens: 2048 }, messages: toolHistory })).status, 200);
+    // Enabled (thinkingCompat: true) echoes real thinking text both when thinking is explicit and omitted (default-on mode).
+    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, tools, thinking: { type: "enabled", budget_tokens: 2048 }, messages: toolHistory })).status, 200);
     assert.equal(setup.upstream.requests.at(-1)!.body.messages[1].reasoning_content, "calling tool");
 
-    // Enabled with thinking active + tool_calls turn lacking thinking text injects a single space placeholder.
+    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, tools, messages: toolHistory })).status, 200);
+    assert.equal(setup.upstream.requests.at(-1)!.body.messages[1].reasoning_content, "calling tool");
+
+    // Non-tool assistant turn with real thinking in a tool-bearing request also echoes reasoning_content.
+    const textWithThinking = [
+      { role: "user", content: "Hi" },
+      { role: "assistant", content: [{ type: "thinking", thinking: "plain reply thought", signature: "s" }, { type: "text", text: "Hello" }] },
+      { role: "user", content: "More" },
+    ];
+    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, tools, messages: textWithThinking })).status, 200);
+    assert.equal(setup.upstream.requests.at(-1)!.body.messages[1].reasoning_content, "plain reply thought");
+
+    // Missing thinking on tool_calls turn OR plain-text assistant turn when tools are present is refused (no fabricated " ").
     const toolWithoutThinking = [
       { role: "user", content: "Check weather" },
       { role: "assistant", content: [{ type: "tool_use", id: "call_1", name: "get_weather", input: { city: "Paris" } }] },
       { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: "18C" }] },
     ];
-    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, thinking: { type: "enabled", budget_tokens: 2048 }, messages: toolWithoutThinking })).status, 200);
-    assert.equal(setup.upstream.requests.at(-1)!.body.messages[1].reasoning_content, " ");
-
-    // Thinking disabled does NOT inject a placeholder.
-    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, thinking: { type: "disabled" }, messages: toolWithoutThinking })).status, 200);
-    assert.equal(setup.upstream.requests.at(-1)!.body.messages[1].reasoning_content, undefined);
-
-    // Plain text assistant turn without thinking text does NOT inject a placeholder even when thinking is enabled.
     const textOnlyHistory = [
       { role: "user", content: "Hi" },
       { role: "assistant", content: [{ type: "text", text: "Hello" }] },
       { role: "user", content: "More" },
     ];
-    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, thinking: { type: "enabled", budget_tokens: 2048 }, messages: textOnlyHistory })).status, 200);
+    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, tools, thinking: { type: "enabled", budget_tokens: 2048 }, messages: toolWithoutThinking })).status, 400);
+    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, tools, messages: toolWithoutThinking })).status, 400);
+    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, tools, messages: textOnlyHistory })).status, 400);
+
+    // Explicitly disabled thinking with tools and missing history succeeds without reasoning_content.
+    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, tools, thinking: { type: "disabled" }, messages: toolWithoutThinking })).status, 200);
+    assert.equal(setup.upstream.requests.at(-1)!.body.messages[1].reasoning_content, undefined);
+
+    // Plain chat without tools and missing history succeeds without reasoning_content.
+    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, messages: textOnlyHistory })).status, 200);
     assert.equal(setup.upstream.requests.at(-1)!.body.messages[1].reasoning_content, undefined);
   } finally {
     setup.providers.remove(compatProvider.id);

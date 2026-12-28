@@ -401,11 +401,16 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
     const { stream, signal } = request;
     const route = target.route ?? null;
     if (route === "google-ai-ultra" || route === "google-antigravity") {
-      const core = request.combo ? request.combo.core() : request.dialect.decodeRequest(request.body);
       const isUltra = route === "google-ai-ultra";
-      const encoded = isUltra
-        ? encodeInteractionsBody(core, upstreamModel)
-        : encodeCloudCodeBody(core, upstreamModel, { projectId: target.account?.meta?.googleProjectId, antigravity: true });
+      let encoded: JsonObject;
+      try {
+        const core = request.combo ? request.combo.core() : request.dialect.decodeRequest(request.body);
+        encoded = isUltra
+          ? encodeInteractionsBody(core, upstreamModel)
+          : encodeCloudCodeBody(core, upstreamModel, { projectId: target.account?.meta?.googleProjectId, antigravity: true });
+      } catch (error) {
+        throw request.combo ? asCandidateProblem(error) : error;
+      }
       const endpoint = isUltra ? INTERACTIONS_ENDPOINT : stream ? CLOUDCODE_STREAM_ENDPOINT : CLOUDCODE_GENERATE_ENDPOINT;
       const search = !isUltra && stream ? "?alt=sse" : undefined;
       parsedArguments.release();

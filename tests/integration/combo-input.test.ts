@@ -216,6 +216,69 @@ test("after a cross-protocol fallback emits unsigned thinking, a recovered nativ
   assert.deepEqual(setup.tried(), ["b"]);
 });
 
+test("manual-thinking tool continuation skips native Anthropic when unsigned fallback thinking was stripped", async () => {
+  setup = await startCombo([MESSAGES, CHAT]);
+  const anthropic = new Anthropic({ apiKey: setup.secret, baseURL: setup.ting.origin, maxRetries: 0 });
+  const tools = [{ name: "get_weather", input_schema: { type: "object" as const, properties: { city: { type: "string" } } } }];
+  const user = (content: string) => ({ role: "user" as const, content });
+
+  // Turn 1: A is down (503); B returns reasoning_content + tool_calls -> client gets unsigned thinking + tool_use.
+  setup.replies.a = json({ error: { type: "overloaded_error", message: "down" } }, 503);
+  setup.replies.b = json(TOOL_ANSWER[CHAT].body);
+  const first = await anthropic.messages.create({
+    model: "best",
+    max_tokens: 4096,
+    tools,
+    thinking: { type: "enabled", budget_tokens: 2048 },
+    messages: [user("Weather in Rome?")],
+  });
+  const toolUse = first.content.find((block) => block.type === "tool_use")!;
+  assert.ok(toolUse);
+
+  // Turn 2: A recovers, but manual thinking requires a signed thinking block on the active tool-use assistant turn.
+  // Combo must skip A pre-outbound and continue on B instead of sending a 400-inducing turn to A.
+  setup.reset();
+  setup.replies.a = json({ ...TOOL_ANSWER[MESSAGES].body, content: [{ type: "text", text: "Should not be called" }], stop_reason: "end_turn" });
+  setup.replies.b = json({
+    id: "chatcmpl-2",
+    object: "chat.completion",
+    created: 2,
+    model: "real-b",
+    choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", reasoning_content: "done", content: "Sunny in Rome" } }],
+    usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 },
+  });
+  const second = await anthropic.messages.create({
+    model: "best",
+    max_tokens: 4096,
+    tools,
+    thinking: { type: "enabled", budget_tokens: 2048 },
+    messages: [
+      user("Weather in Rome?"),
+      { role: "assistant", content: [{ type: "thinking", thinking: "fallback thought", signature: "" }, toolUse] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: toolUse.id, content: "Sunny" }] },
+    ],
+  });
+  assert.deepEqual(setup.tried(), ["b"]);
+  assert.equal(second.content.some((block) => block.type === "text" && block.text === "Sunny in Rome"), true);
+
+  // Without manual thinking (e.g. adaptive), A recovers cleanly after stripping unsigned thinking.
+  setup.reset();
+  setup.replies.a = json({ ...TOOL_ANSWER[MESSAGES].body, content: [{ type: "text", text: "Recovered adaptive" }], stop_reason: "end_turn" });
+  const third = await anthropic.messages.create({
+    model: "best",
+    max_tokens: 4096,
+    tools,
+    thinking: { type: "adaptive" },
+    messages: [
+      user("Weather in Rome?"),
+      { role: "assistant", content: [{ type: "thinking", thinking: "fallback thought", signature: "" }, toolUse] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: toolUse.id, content: "Sunny" }] },
+    ],
+  });
+  assert.deepEqual(setup.tried(), ["a"]);
+  assert.equal((third.content[0] as { text: string }).text, "Recovered adaptive");
+});
+
 const MALFORMED: [Protocol, object][] = [
   ...PROTOCOLS.flatMap((protocol): [Protocol, object][] => [
     [protocol, { temperature: "hot" }], [protocol, { temperature: 99 }], [protocol, { top_p: -1 }], [protocol, { top_p: [1] }], [protocol, { tools: {} }], [protocol, { tools: ["f"] }], [protocol, { tool_choice: 5 }], [protocol, { stream: "yes" }],

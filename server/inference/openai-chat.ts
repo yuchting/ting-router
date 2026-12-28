@@ -4,7 +4,7 @@ import {
   type CoreEvent, type CoreFinish, type CoreReasoning, type CoreRequest, type CoreResult, type CoreTool, type CoreToolChoice, type CoreTurn, type CoreUsage, type Dialect, type EncodeOptions, type Ending, type StreamDecoder, type StreamMonitor,
 } from "./core.ts";
 import type { JsonWork, StreamState } from "./budget.ts";
-import { incompleteStream, invalidParameter, invalidResponse, unsupportedOutput, unsupportedParameter, type GatewayError } from "./errors.ts";
+import { incompleteStream, invalidForProvider, invalidParameter, invalidResponse, unsupportedOutput, unsupportedParameter, type GatewayError } from "./errors.ts";
 import { Fields, isEmpty, isObject, type JsonObject } from "./json.ts";
 import { providerFailure } from "../provider-client.ts";
 
@@ -366,7 +366,8 @@ function decodeStop(fields: Fields): string[] | undefined {
 
 function encodeRequest(request: CoreRequest, model: string, _json: JsonWork, options?: EncodeOptions): JsonObject {
   const thinkingCompat = options?.thinkingCompat === true;
-  const reasoningActive = request.reasoning !== undefined && request.reasoning.mode !== "none";
+  const thinkingMayBeActive = request.reasoning?.mode !== "none";
+  const hasTools = request.tools.length > 0;
   const messages: JsonObject[] = [];
   if (request.system.length > 0) messages.push({ role: "system", content: compactTexts(request.system, "text") });
   for (const turn of request.turns) {
@@ -387,19 +388,21 @@ function encodeRequest(request: CoreRequest, model: string, _json: JsonWork, opt
       else texts.push(block.text);
     }
     const reasoningContent = thinkingParts.join("\n\n");
+    if (thinkingCompat && turn.role === "assistant" && thinkingMayBeActive && hasTools && reasoningContent === "") {
+      throw invalidForProvider(
+        "messages",
+        "thinking-compatible OpenAI Chat provider requires assistant reasoning_content history when tools are present and thinking is not disabled",
+      );
+    }
     if (texts.length === 0 && calls.length === 0) {
-      if (thinkingCompat && turn.role === "assistant" && reasoningContent !== "") {
+      if (thinkingCompat && turn.role === "assistant" && thinkingMayBeActive && reasoningContent !== "") {
         messages.push({ role: "assistant", content: "", reasoning_content: reasoningContent });
       }
       continue;
     }
     const reasoningField =
-      thinkingCompat && turn.role === "assistant"
-        ? reasoningContent !== ""
-          ? { reasoning_content: reasoningContent }
-          : calls.length > 0 && reasoningActive
-            ? { reasoning_content: " " }
-            : {}
+      thinkingCompat && turn.role === "assistant" && thinkingMayBeActive && reasoningContent !== ""
+        ? { reasoning_content: reasoningContent }
         : {};
     messages.push({
       role: turn.role,

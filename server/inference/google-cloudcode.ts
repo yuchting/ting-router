@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { reasoningToBudget, type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreUsage, type StreamMessage } from "./core.ts";
-import { incompleteStream, invalidResponse } from "./errors.ts";
+import { incompleteStream, invalidForProvider, invalidResponse } from "./errors.ts";
+import { classifyGeminiThinking, resolveGeminiThinkingLevel } from "./google-thinking.ts";
 import { isObject, type JsonObject } from "./json.ts";
 
 export const CLOUDCODE_STREAM_ENDPOINT = "/v1internal:streamGenerateContent";
@@ -80,10 +81,28 @@ export function encodeCloudCodeBody(request: CoreRequest, model: string, options
   if (request.topP !== undefined) generationConfig.topP = request.topP;
   if (request.stop && request.stop.length > 0) generationConfig.stopSequences = [...request.stop];
   if (request.reasoning !== undefined) {
-    generationConfig.thinkingConfig =
-      request.reasoning.mode === "none"
-        ? { thinkingBudget: 0, includeThoughts: false }
-        : { thinkingBudget: reasoningToBudget(request.reasoning) ?? -1, includeThoughts: request.reasoning.display !== "omitted" };
+    const profile = classifyGeminiThinking(model);
+    if (profile.kind === "level") {
+      const level = resolveGeminiThinkingLevel(request.reasoning, model, profile.levels);
+      generationConfig.thinkingConfig = {
+        ...(level !== undefined ? { thinkingLevel: level.toUpperCase() } : {}),
+        includeThoughts: request.reasoning.mode !== "none" && request.reasoning.display !== "omitted",
+      };
+    } else if (profile.kind === "budget") {
+      if (request.reasoning.mode === "none") {
+        if (!profile.canDisable) {
+          throw invalidForProvider("reasoning", `disabling thinking is not supported by ${model}`);
+        }
+        generationConfig.thinkingConfig = { thinkingBudget: 0, includeThoughts: false };
+      } else {
+        generationConfig.thinkingConfig = {
+          thinkingBudget: reasoningToBudget(request.reasoning) ?? -1,
+          includeThoughts: request.reasoning.display !== "omitted",
+        };
+      }
+    } else {
+      throw invalidForProvider("reasoning", `thinking configuration is not supported by ${model}`);
+    }
   }
   if (Object.keys(generationConfig).length > 0) inner.generationConfig = generationConfig;
 

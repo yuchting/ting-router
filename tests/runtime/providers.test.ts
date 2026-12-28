@@ -293,6 +293,15 @@ test("in the browser: DeepSeek OpenAI Chat auto-enables thinking compatibility a
   await editDialog.waitFor({ state: "detached" });
   assert.equal(await page.getByText("Thinking compat", { exact: true }).count(), 0);
 
+  // Switching format away and back without touching the switch must preserve the saved off value.
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const reopenDialog = page.getByRole("dialog");
+  await reopenDialog.getByLabel("API format").selectOption("openai-responses");
+  await reopenDialog.getByLabel("API format").selectOption("openai-chat");
+  assert.equal(await reopenDialog.getByRole("switch", { name: "Thinking history compatibility" }).getAttribute("aria-checked"), "false");
+  await reopenDialog.getByRole("button", { name: "Cancel" }).click();
+  await reopenDialog.waitFor({ state: "detached" });
+
   page.once("dialog", (prompt) => void prompt.accept());
   await page.getByRole("button", { name: "Delete", exact: true }).first().click();
   await page.waitForURL(`${origin}/providers`);

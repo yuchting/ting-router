@@ -370,32 +370,88 @@ function encodeRequest(request: CoreRequest, model: string, json: JsonWork): Jso
   };
 }
 
+function isToolResultMessage(entry: unknown): boolean {
+  return isObject(entry) && entry.role === "user" && Array.isArray(entry.content) && (entry.content as unknown[]).some((block) => isObject(block) && block.type === "tool_result");
+}
+
+function hasToolUseBlock(entry: unknown): boolean {
+  return isObject(entry) && entry.role === "assistant" && Array.isArray(entry.content) && (entry.content as unknown[]).some((block) => isObject(block) && block.type === "tool_use");
+}
+
+function startsWithSignedThinking(blocks: readonly unknown[]): boolean {
+  return (
+    blocks.length > 0 &&
+    isObject(blocks[0]) &&
+    ((blocks[0].type === "thinking" && typeof blocks[0].signature === "string" && blocks[0].signature !== "") || blocks[0].type === "redacted_thinking")
+  );
+}
+
 /**
  * Strips unsigned or empty-signature thinking blocks from assistant history
  * without mutating the request body. Used on Combo native Anthropic passthrough
- * after a cross-protocol fallback turn.
+ * after a cross-protocol fallback turn. In manual thinking mode, refuses an
+ * active tool-use continuation whose assistant turn lacks a leading signed
+ * thinking block so Combo skips the candidate instead of sending 400.
  */
 export function stripUnsignedThinkingBlocks(body: JsonObject): JsonObject {
   if (!Array.isArray(body.messages)) return body;
+  const rawMessages = body.messages as unknown[];
+  const manualThinking = isObject(body.thinking) && body.thinking.type === "enabled";
+  let activeToolLoopStart = -1;
+  if (manualThinking && rawMessages.length > 0 && (isToolResultMessage(rawMessages.at(-1)) || hasToolUseBlock(rawMessages.at(-1)))) {
+    activeToolLoopStart = rawMessages.length - 1;
+    while (activeToolLoopStart > 0) {
+      const prev = rawMessages[activeToolLoopStart - 1];
+      if ((isObject(prev) && prev.role === "assistant") || isToolResultMessage(prev)) {
+        activeToolLoopStart -= 1;
+      } else {
+        break;
+      }
+    }
+  }
   let changed = false;
-  const messages = (body.messages as unknown[]).map((entry) => {
-    if (!isObject(entry) || entry.role !== "assistant" || !Array.isArray(entry.content)) return entry;
+  const messages = rawMessages.map((entry, idx) => {
+    const inActiveToolLoop = manualThinking && activeToolLoopStart !== -1 && idx >= activeToolLoopStart;
+    if (!isObject(entry) || entry.role !== "assistant") return entry;
+    if (!Array.isArray(entry.content)) {
+      if (inActiveToolLoop) {
+        throw invalidForProvider("messages", "manual thinking requires a signed thinking block on the active tool-use assistant turn");
+      }
+      return entry;
+    }
     const filtered = (entry.content as unknown[]).filter(
       (block) => !(isObject(block) && block.type === "thinking" && (typeof block.signature !== "string" || block.signature === "")),
     );
-    if (filtered.length === entry.content.length) return entry;
     if (filtered.length === 0) throw invalidForProvider("messages", "assistant turn contains only unsigned thinking blocks");
+    if (inActiveToolLoop && !startsWithSignedThinking(filtered)) {
+      throw invalidForProvider("messages", "manual thinking requires a signed thinking block on the active tool-use assistant turn");
+    }
+    if (filtered.length === entry.content.length) return entry;
     changed = true;
     return { ...entry, content: filtered };
   });
   return changed ? { ...body, messages } : body;
 }
 
-function classifyAnthropicThinkingModel(model: string): "adaptive-only" | "effort-compat" | "budget" {
+type AnthropicThinkingModel =
+  | { kind: "adaptive-only"; canDisable: boolean }
+  | { kind: "effort-compat" }
+  | { kind: "budget" };
+
+function classifyAnthropicThinkingModel(model: string): AnthropicThinkingModel {
   const leaf = model.trim().toLowerCase().split("/").pop() ?? "";
-  if (/^claude-(?:opus|sonnet|haiku)-(?:4-[7-9]|4-\d{2,}|[5-9](?:-\d+)?)(?:$|-)/.test(leaf)) return "adaptive-only";
-  if (/^deepseek(?:$|-)/.test(leaf)) return "effort-compat";
-  return "budget";
+  if (/^claude-(?:opus|sonnet|haiku|fable|mythos)-(?:4[.-](?:[7-9]|\d{2,})|[5-9](?:[.-]\d+)?)(?:$|-|\.)/.test(leaf)) {
+    const cannotDisable =
+      /^claude-(?:fable|mythos)-/.test(leaf) ||
+      /^claude-(?:opus|sonnet)-5[.-](?:[5-9]|\d{2,})(?:$|-|\.)/.test(leaf);
+    return { kind: "adaptive-only", canDisable: !cannotDisable };
+  }
+  if (/^deepseek(?:$|-)/.test(leaf)) return { kind: "effort-compat" };
+  return { kind: "budget" };
+}
+
+function toAnthropicAdaptiveEffort(level: ReasoningLevel): "low" | "medium" | "high" | "xhigh" | "max" {
+  return level === "minimal" ? "low" : level;
 }
 
 function toAnthropicEffort(level: ReasoningLevel): "low" | "medium" | "high" | "max" {
@@ -411,18 +467,23 @@ function encodeReasoningFields(
 ): { maxTokens: number; thinking?: JsonObject; outputConfig?: JsonObject } {
   const defaultMax = explicitMaxTokens ?? DEFAULT_MAX_TOKENS;
   if (reasoning === undefined) return { maxTokens: defaultMax };
-  if (reasoning.mode === "none") return { maxTokens: defaultMax, thinking: { type: "disabled" } };
+  const modelInfo = classifyAnthropicThinkingModel(model);
+  if (reasoning.mode === "none") {
+    if (modelInfo.kind === "adaptive-only" && !modelInfo.canDisable) {
+      throw invalidForProvider("thinking", `disabling thinking is not supported by ${model}`);
+    }
+    return { maxTokens: defaultMax, thinking: { type: "disabled" } };
+  }
   const displayField = reasoning.display ? { display: reasoning.display } : {};
-  const kind = classifyAnthropicThinkingModel(model);
-  if (kind === "adaptive-only") {
+  if (modelInfo.kind === "adaptive-only") {
     if (reasoning.mode === "budget") throw invalidForProvider("thinking.budget_tokens", "is not supported by adaptive-only Claude models");
     return {
       maxTokens: defaultMax,
       thinking: { type: "adaptive", ...displayField },
-      ...(reasoning.mode === "level" ? { outputConfig: { effort: toAnthropicEffort(reasoning.level) } } : {}),
+      ...(reasoning.mode === "level" ? { outputConfig: { effort: toAnthropicAdaptiveEffort(reasoning.level) } } : {}),
     };
   }
-  if (kind === "effort-compat") {
+  if (modelInfo.kind === "effort-compat") {
     const effort =
       reasoning.mode === "level"
         ? toAnthropicEffort(reasoning.level)

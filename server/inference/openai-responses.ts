@@ -248,17 +248,19 @@ function decodeRequest(body: JsonObject): CoreRequest {
   const reasoningSection = fields.section("reasoning");
   if (reasoningSection) {
     const effort = reasoningSection.optionalString("effort");
-    const summary = reasoningSection.optionalString("summary");
+    const rawSummary = reasoningSection.take("summary");
     reasoningSection.optionalString("generate_summary");
     reasoningSection.finish();
-    const display: ReasoningDisplay | undefined =
-      summary === "none" ? "omitted" : summary === "auto" || summary === "concise" || summary === "detailed" ? "summarized" : undefined;
+    let display: ReasoningDisplay | undefined;
+    if (rawSummary === null) display = "omitted";
+    else if (rawSummary === "auto" || rawSummary === "concise" || rawSummary === "detailed") display = "summarized";
+    else if (rawSummary !== undefined) throw invalidParameter("reasoning.summary", 'must be "auto", "concise", "detailed", or null');
     if (effort === "none") request.reasoning = { mode: "none" };
     else if (effort !== undefined) {
       if (!isReasoningLevel(effort)) throw invalidParameter("reasoning.effort", 'must be "none", "minimal", "low", "medium", "high", "xhigh", or "max"');
       request.reasoning = { mode: "level", level: effort, ...(display ? { display } : {}) };
-    } else if (summary !== undefined && summary !== "none") {
-      request.reasoning = { mode: "auto", ...(display ? { display } : {}) };
+    } else if (display === "summarized") {
+      request.reasoning = { mode: "auto", display };
     }
   }
   fields.neutral("store", (value) => value === false);
@@ -361,7 +363,9 @@ function encodeRequest(request: CoreRequest, model: string): JsonObject {
       ? {}
       : request.reasoning.mode === "none"
         ? { reasoning: { effort: "none" } }
-        : { reasoning: { effort: reasoningToEffort(request.reasoning), summary: request.reasoning.display === "omitted" ? "none" : "auto" } }),
+        : request.reasoning.display === "omitted"
+          ? { reasoning: { effort: reasoningToEffort(request.reasoning) } }
+          : { reasoning: { effort: reasoningToEffort(request.reasoning), summary: "auto" } }),
     ...(request.maxTokens === undefined ? {} : { max_output_tokens: request.maxTokens }),
     ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
     ...(request.topP === undefined ? {} : { top_p: request.topP }),

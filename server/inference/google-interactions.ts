@@ -1,8 +1,9 @@
 import type { ProviderResponse } from "../provider-client.ts";
 import { mediaType } from "../provider-client.ts";
 import type { StreamState } from "./budget.ts";
-import { reasoningToEffort, type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreUsage, type StreamMessage } from "./core.ts";
-import { incompleteStream, invalidResponse } from "./errors.ts";
+import type { CoreEvent, CoreFinish, CoreRequest, CoreResult, CoreUsage, StreamMessage } from "./core.ts";
+import { incompleteStream, invalidForProvider, invalidResponse } from "./errors.ts";
+import { classifyGeminiThinking, resolveGeminiThinkingLevel } from "./google-thinking.ts";
 import { isObject, type JsonObject } from "./json.ts";
 import { isComment, readMessages, release } from "./sse.ts";
 
@@ -73,17 +74,14 @@ export function encodeInteractionsBody(request: CoreRequest, model: string): Jso
   if (request.topP !== undefined) generationConfig.top_p = request.topP;
   if (request.stop && request.stop.length > 0) generationConfig.stop_sequences = [...request.stop];
   if (request.reasoning !== undefined) {
-    if (request.reasoning.mode === "none") {
-      generationConfig.thinking_level = "minimal";
-      generationConfig.thinking_summaries = "none";
-    } else {
-      if (request.reasoning.mode === "level") {
-        generationConfig.thinking_level = request.reasoning.level === "max" ? "high" : request.reasoning.level;
-      } else if (request.reasoning.mode === "budget") {
-        generationConfig.thinking_level = reasoningToEffort(request.reasoning);
-      }
-      generationConfig.thinking_summaries = request.reasoning.display === "omitted" ? "none" : "auto";
+    const cleanModel = model.replace(/^models\//, "");
+    const profile = classifyGeminiThinking(cleanModel);
+    if (profile.kind !== "level") {
+      throw invalidForProvider("reasoning", `thinking configuration is not supported by ${cleanModel}`);
     }
+    const level = resolveGeminiThinkingLevel(request.reasoning, cleanModel, profile.levels);
+    if (level !== undefined) generationConfig.thinking_level = level;
+    generationConfig.thinking_summaries = request.reasoning.mode === "none" || request.reasoning.display === "omitted" ? "none" : "auto";
   }
   if (tools.length > 0 && request.toolChoice !== undefined) {
     if (request.toolChoice === "none") generationConfig.tool_choice = "none";

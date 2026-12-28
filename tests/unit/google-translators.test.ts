@@ -87,11 +87,30 @@ test("Google translators preserve thought parts as thinking and skip thinking bl
 
   const cloudEncoded = encodeCloudCodeBody(withThinking, "gemini-3-flash-preview", { projectId: "proj-1", antigravity: false });
   const cloudInner = cloudEncoded.request as { contents: { role: string; parts: object[] }[]; generationConfig: { thinkingConfig?: object } };
-  assert.deepEqual(cloudInner.generationConfig.thinkingConfig, { thinkingBudget: 2048, includeThoughts: true });
+  assert.deepEqual(cloudInner.generationConfig.thinkingConfig, { thinkingLevel: "LOW", includeThoughts: true });
   assert.deepEqual(cloudInner.contents[1]!.parts, [{ functionCall: { id: "c1", name: "get_weather", args: { city: "Paris" } } }]);
 
   const cloudNone = encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "none" } }, "gemini-3-flash-preview", { projectId: "proj-1", antigravity: false });
-  assert.deepEqual((cloudNone.request as { generationConfig: { thinkingConfig?: object } }).generationConfig.thinkingConfig, { thinkingBudget: 0, includeThoughts: false });
+  assert.deepEqual((cloudNone.request as { generationConfig: { thinkingConfig?: object } }).generationConfig.thinkingConfig, { thinkingLevel: "MINIMAL", includeThoughts: false });
+
+  const cloudHydrogenXHigh = encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "level", level: "xhigh" } }, "gemini-4-hydrogen", { projectId: "proj-1", antigravity: false });
+  assert.deepEqual((cloudHydrogenXHigh.request as { generationConfig: { thinkingConfig?: object } }).generationConfig.thinkingConfig, { thinkingLevel: "XHIGH", includeThoughts: true });
+  assert.throws(
+    () => encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "none" } }, "gemini-4-hydrogen", { projectId: "proj-1", antigravity: false }),
+    (error: { status?: number }) => error.status === 400,
+  );
+  assert.throws(
+    () => encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "level", level: "minimal" } }, "gemini-4-hydrogen", { projectId: "proj-1", antigravity: false }),
+    (error: { status?: number }) => error.status === 400,
+  );
+
+  // Gemini 2.5 keeps numeric thinkingBudget; 2.5 Pro refuses mode: "none".
+  const cloud25Flash = encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "none" } }, "gemini-2.5-flash", { projectId: "proj-1", antigravity: false });
+  assert.deepEqual((cloud25Flash.request as { generationConfig: { thinkingConfig?: object } }).generationConfig.thinkingConfig, { thinkingBudget: 0, includeThoughts: false });
+  assert.throws(
+    () => encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "none" } }, "gemini-2.5-pro", { projectId: "proj-1", antigravity: false }),
+    (error: { status?: number }) => error.status === 400,
+  );
 
   const cloudResult = decodeCloudCodeResult({
     response: {
@@ -126,15 +145,33 @@ test("Google translators preserve thought parts as thinking and skip thinking bl
   });
 
   const cloudOmitted = encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "level", level: "medium", display: "omitted" } }, "gemini-3-flash-preview", { projectId: "proj-1", antigravity: false });
-  assert.deepEqual((cloudOmitted.request as { generationConfig: { thinkingConfig?: object } }).generationConfig.thinkingConfig, { thinkingBudget: 8192, includeThoughts: false });
+  assert.deepEqual((cloudOmitted.request as { generationConfig: { thinkingConfig?: object } }).generationConfig.thinkingConfig, { thinkingLevel: "MEDIUM", includeThoughts: false });
 
-  const ultraNone = encodeInteractionsBody({ ...withThinking, reasoning: { mode: "none" } }, "models/gemini-4-hydrogen");
-  assert.deepEqual((ultraNone.generation_config as Record<string, unknown>).thinking_level, "minimal");
-  assert.deepEqual((ultraNone.generation_config as Record<string, unknown>).thinking_summaries, "none");
+  // Gemini 4 Hydrogen rejects minimal/none; supports xhigh.
+  assert.throws(
+    () => encodeInteractionsBody({ ...withThinking, reasoning: { mode: "none" } }, "models/gemini-4-hydrogen"),
+    (error: { status?: number }) => error.status === 400,
+  );
+  assert.throws(
+    () => encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "minimal" } }, "models/gemini-4-hydrogen"),
+    (error: { status?: number }) => error.status === 400,
+  );
+  const ultraHydrogenMax = encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "max", display: "omitted" } }, "models/gemini-4-hydrogen");
+  assert.equal((ultraHydrogenMax.generation_config as Record<string, unknown>).thinking_level, "xhigh");
+  assert.equal((ultraHydrogenMax.generation_config as Record<string, unknown>).thinking_summaries, "none");
 
-  const ultraOmitted = encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "max", display: "omitted" } }, "models/gemini-4-hydrogen");
-  assert.equal((ultraOmitted.generation_config as Record<string, unknown>).thinking_level, "high");
-  assert.equal((ultraOmitted.generation_config as Record<string, unknown>).thinking_summaries, "none");
+  // Gemini 4 Carbon rejects xhigh and maps max -> high.
+  assert.throws(
+    () => encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "xhigh" } }, "models/gemini-4-carbon"),
+    (error: { status?: number }) => error.status === 400,
+  );
+  const ultraCarbonMax = encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "max" } }, "models/gemini-4-carbon");
+  assert.equal((ultraCarbonMax.generation_config as Record<string, unknown>).thinking_level, "high");
+
+  // Gemini 3.5 Flash Lite supports minimal for mode: "none".
+  const ultraLiteNone = encodeInteractionsBody({ ...withThinking, reasoning: { mode: "none" } }, "models/gemini-3.5-flash-lite");
+  assert.equal((ultraLiteNone.generation_config as Record<string, unknown>).thinking_level, "minimal");
+  assert.equal((ultraLiteNone.generation_config as Record<string, unknown>).thinking_summaries, "none");
 
   const ultraBudget = encodeInteractionsBody({ ...withThinking, reasoning: { mode: "budget", budgetTokens: 2048 } }, "models/gemini-4-hydrogen");
   assert.equal((ultraBudget.generation_config as Record<string, unknown>).thinking_level, "low");

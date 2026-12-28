@@ -380,9 +380,10 @@ test("readable thinking and reasoning translate bidirectionally across all cross
         assert.equal(thinking, "step 1", label);
         assert.equal(text, "Hello!", label);
       } else {
+        const reasoning = format === "anthropic-messages" ? { effort: "low" as const, summary: "auto" as const } : { summary: "auto" as const };
         const response = stream
-          ? await openai.responses.stream({ model: `via-${format}`, input: "hi", reasoning: { summary: "auto" } }).finalResponse()
-          : await openai.responses.create({ model: `via-${format}`, input: "hi", reasoning: { summary: "auto" } });
+          ? await openai.responses.stream({ model: `via-${format}`, input: "hi", reasoning }).finalResponse()
+          : await openai.responses.create({ model: `via-${format}`, input: "hi", reasoning });
         const thinking = response.output.flatMap((item) => (item.type === "reasoning" ? item.summary.map((s) => s.text) : [])).join("");
         assert.equal(thinking, "step 1", label);
         assert.equal(response.output_text, "Hello!", label);
@@ -673,6 +674,37 @@ test("Anthropic outbound thinking adapts for Claude 4.7+ and DeepSeek Messages",
     assert.equal(setup.upstream.requests.at(-1)!.body.max_tokens, 512);
     assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "enabled" });
     assert.deepEqual(setup.upstream.requests.at(-1)!.body.output_config, { effort: "low" });
+
+    // Responses display-only summary without effort forwards display only on always-on adaptive Claude models.
+    const fableSummaryRes = await setup.post("openai-responses", { model: "fable-52", input: "hi", reasoning: { summary: "auto" } });
+    assert.equal(fableSummaryRes.status, 200);
+    assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "adaptive", display: "summarized" });
+    assert.equal(setup.upstream.requests.at(-1)!.body.output_config, undefined);
+
+    const fableNullRes = await setup.post("openai-responses", { model: "fable-52", input: "hi", reasoning: { summary: null } });
+    assert.equal(fableNullRes.status, 200);
+    assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "adaptive", display: "omitted" });
+    assert.equal(setup.upstream.requests.at(-1)!.body.output_config, undefined);
+
+    // Off-by-default Claude, budget Claude, and DeepSeek Messages refuse display-only summary requests without effort,
+    // and leave thinking unset for summary: null while downstream Responses suppresses summaries.
+    for (const modelAlias of ["opus-47", "via-anthropic-messages", "ds-msg"]) {
+      const summaryOnlyRes = await setup.post("openai-responses", { model: modelAlias, input: "hi", reasoning: { summary: "auto" } });
+      assert.equal(summaryOnlyRes.status, 400, modelAlias);
+      const summaryOnlyBody = (await summaryOnlyRes.json()) as { error: { param?: string } };
+      assert.equal(summaryOnlyBody.error.param, "reasoning.summary", modelAlias);
+
+      setup.upstream.reply = json({
+        ...TOOL_ANSWER["anthropic-messages"].body,
+        content: [{ type: "thinking", thinking: "hidden", signature: "sig" }, { type: "text", text: "Plain." }],
+        stop_reason: "end_turn",
+      });
+      const nullOnlyRes = await setup.post("openai-responses", { model: modelAlias, input: "hi", reasoning: { summary: null } });
+      assert.equal(nullOnlyRes.status, 200, modelAlias);
+      assert.equal(setup.upstream.requests.at(-1)!.body.thinking, undefined, modelAlias);
+      const nullOnlyBody = (await nullOnlyRes.json()) as { output: { type: string }[] };
+      assert.deepEqual(nullOnlyBody.output.map((item) => item.type), ["message"], modelAlias);
+    }
   } finally {
     setup.providers.remove(created.id);
   }

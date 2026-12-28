@@ -364,21 +364,55 @@ function decodeStop(fields: Fields): string[] | undefined {
   return stop.length > 0 ? stop : undefined;
 }
 
+function nativeThinkingVendor(model?: string, baseUrl?: string): "deepseek" | "glm-kimi" | "generic" {
+  let host = "";
+  if (baseUrl) {
+    try {
+      host = new URL(baseUrl).hostname.toLowerCase();
+    } catch {
+      host = "";
+    }
+  }
+  const leaf = (model ?? "").trim().toLowerCase().split("/").pop() ?? "";
+  if (/(?:^|\.)deepseek\.com$/.test(host) || /^deepseek(?:$|-)/.test(leaf)) return "deepseek";
+  if (/(?:^|\.)(?:bigmodel\.cn|z\.ai|moonshot\.cn|moonshot\.ai|kimi\.com)$/.test(host) || /^(?:glm|kimi|moonshot)(?:$|-)/.test(leaf)) {
+    return "glm-kimi";
+  }
+  return "generic";
+}
+
+function isNativeThinkingDisabled(body: JsonObject, model?: string, baseUrl?: string): boolean {
+  const vendor = nativeThinkingVendor(model, baseUrl);
+  const thinkingType = isObject(body.thinking) && typeof body.thinking.type === "string" ? body.thinking.type : undefined;
+  const reasoningEffort = typeof body.reasoning_effort === "string" ? body.reasoning_effort : undefined;
+  const enableThinking = typeof body.enable_thinking === "boolean" ? body.enable_thinking : undefined;
+  const templateEnableThinking =
+    isObject(body.chat_template_kwargs) && typeof body.chat_template_kwargs.enable_thinking === "boolean"
+      ? body.chat_template_kwargs.enable_thinking
+      : undefined;
+  if (vendor === "deepseek" || vendor === "glm-kimi") {
+    if (thinkingType !== undefined) return thinkingType === "disabled";
+    if (reasoningEffort !== undefined) return reasoningEffort === "none";
+    return false;
+  }
+  if (thinkingType !== undefined && thinkingType !== "disabled") return false;
+  if ((reasoningEffort !== undefined && reasoningEffort !== "none") || enableThinking === true || templateEnableThinking === true) {
+    return false;
+  }
+  return thinkingType === "disabled" || reasoningEffort === "none" || enableThinking === false || templateEnableThinking === false;
+}
+
 /**
  * Validates native OpenAI Chat requests sent through a Combo to a
  * thinking-compatible provider (for example DeepSeek, Kimi, GLM, or MiniMax).
- * When tools are present and thinking is not explicitly disabled, every
- * assistant message must carry real non-empty reasoning_content history so
- * Combo can skip incompatible candidates pre-outbound instead of hitting 400.
+ * When tools are present and thinking is not disabled under the target's
+ * toggle precedence, every assistant message must carry real non-empty
+ * reasoning_content history so Combo can skip incompatible candidates
+ * pre-outbound instead of hitting 400.
  */
-export function checkNativeThinkingCompat(body: JsonObject): void {
+export function checkNativeThinkingCompat(body: JsonObject, model?: string, baseUrl?: string): void {
   if (!Array.isArray(body.tools) || body.tools.length === 0) return;
-  const thinkingDisabled =
-    body.reasoning_effort === "none" ||
-    (isObject(body.thinking) && body.thinking.type === "disabled") ||
-    body.enable_thinking === false ||
-    (isObject(body.chat_template_kwargs) && body.chat_template_kwargs.enable_thinking === false);
-  if (thinkingDisabled) return;
+  if (isNativeThinkingDisabled(body, model, baseUrl)) return;
   if (!Array.isArray(body.messages)) return;
   for (const entry of body.messages as unknown[]) {
     if (!isObject(entry) || entry.role !== "assistant") continue;

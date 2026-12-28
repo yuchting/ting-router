@@ -499,7 +499,23 @@ function encodeReasoningFields(
   model: string,
 ): { maxTokens: number; thinking?: JsonObject; outputConfig?: JsonObject } {
   const defaultMax = explicitMaxTokens ?? DEFAULT_MAX_TOKENS;
-  if (reasoning === undefined) return { maxTokens: defaultMax };
+  if (reasoning === undefined) {
+    if (reasoningDisplay === undefined) return { maxTokens: defaultMax };
+    const modelInfo = classifyAnthropicThinkingModel(model);
+    if (modelInfo.kind === "adaptive-only" && !modelInfo.canDisable) {
+      // Always-on adaptive Claude models (Fable, Mythos, 5.5+) can set display without altering effort.
+      return { maxTokens: defaultMax, thinking: { type: "adaptive", display: reasoningDisplay } };
+    }
+    if (reasoningDisplay === "omitted") {
+      // Off-by-default Claude models emit no upstream summaries without thinking; DeepSeek Messages
+      // has no upstream display knob, and downstream Responses still suppresses thinking summaries.
+      return { maxTokens: defaultMax };
+    }
+    throw invalidForProvider(
+      "reasoning.summary",
+      `requesting reasoning summaries without reasoning effort is not supported by ${model}`,
+    );
+  }
   const modelInfo = classifyAnthropicThinkingModel(model);
   if (reasoning.mode === "none") {
     if (modelInfo.kind === "adaptive-only" && !modelInfo.canDisable) {

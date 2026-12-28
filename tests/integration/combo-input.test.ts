@@ -406,6 +406,38 @@ test("native OpenAI Chat Combo enforces thinkingCompat pre-outbound and falls ba
     assert.equal(disabledRes.status, 200, JSON.stringify(disable));
     assert.deepEqual(setup.tried(), ["a"], JSON.stringify(disable));
   }
+
+  // Generic thinkingCompat never ORs conflicting enable/disable switches.
+  const noReasoningMessages = [
+    { role: "user", content: "Weather?" },
+    { role: "assistant", content: null, tool_calls: [toolCallTurn] },
+    { role: "tool", tool_call_id: "call_1", content: "Sunny" },
+  ];
+  for (const conflicting of [
+    { thinking: { type: "enabled" }, reasoning_effort: "none" },
+    { thinking: { type: "disabled" }, reasoning_effort: "high" },
+  ]) {
+    setup.reset();
+    const conflictRes = await setup.ask(CHAT, { tools: chatTools, ...conflicting, messages: noReasoningMessages });
+    assert.equal(conflictRes.status, 200, `generic ${JSON.stringify(conflicting)}`);
+    assert.deepEqual(setup.tried(), ["b"], `generic ${JSON.stringify(conflicting)}`);
+  }
+
+  // DeepSeek thinkingCompat enforces thinking.type precedence over reasoning_effort and ignores enable_thinking.
+  setup.providers.setModels(setup.providerId("a"), [{ upstreamModel: "deepseek-chat", alias: "direct-a" }]);
+  setup.combos.update(setup.combo.id, { candidates: [setup.modelId("a"), setup.modelId("b")] });
+  for (const [extra, expected] of [
+    [{ thinking: { type: "enabled" }, reasoning_effort: "none" }, ["b"]],
+    [{ thinking: { type: "disabled" }, reasoning_effort: "high" }, ["a"]],
+    [{ thinking: null, reasoning_effort: "none" }, ["a"]],
+    [{ enable_thinking: false }, ["b"]],
+    [{ chat_template_kwargs: { enable_thinking: false } }, ["b"]],
+  ] as const) {
+    setup.reset();
+    const dsRes = await setup.ask(CHAT, { tools: chatTools, ...extra, messages: noReasoningMessages });
+    assert.equal(dsRes.status, 200, `deepseek ${JSON.stringify(extra)}`);
+    assert.deepEqual(setup.tried(), [...expected], `deepseek ${JSON.stringify(extra)}`);
+  }
 });
 
 const MALFORMED: [Protocol, object][] = [

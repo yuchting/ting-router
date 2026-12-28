@@ -83,7 +83,7 @@ export function encodeCloudCodeBody(request: CoreRequest, model: string, options
     generationConfig.thinkingConfig =
       request.reasoning.mode === "none"
         ? { thinkingBudget: 0, includeThoughts: false }
-        : { thinkingBudget: reasoningToBudget(request.reasoning) ?? -1, includeThoughts: true };
+        : { thinkingBudget: reasoningToBudget(request.reasoning) ?? -1, includeThoughts: request.reasoning.display !== "omitted" };
   }
   if (Object.keys(generationConfig).length > 0) inner.generationConfig = generationConfig;
 

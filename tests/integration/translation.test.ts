@@ -3,6 +3,10 @@ import { after, before, test } from "node:test";
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import type { Protocol } from "../../shared/provider-types.ts";
+import { anthropicMessages } from "../../server/inference/anthropic-messages.ts";
+import { JsonWork, WorkBudget } from "../../server/inference/budget.ts";
+import { DEFAULT_LIMITS } from "../../server/inference/gateway.ts";
+import { providerBase, PROVIDER_KEY } from "../support/inference.ts";
 import { chatChunk, data, json, named, sse, TOOL_ANSWER } from "../support/fake-upstream.ts";
 import { minimal, PROTOCOLS, startInference, type InferenceSetup } from "../support/inference.ts";
 
@@ -387,15 +391,24 @@ test("readable thinking and reasoning translate bidirectionally across all cross
 
 test("reasoning configuration and multi-turn thinking history translate safely across protocols", async () => {
   setup.upstream.reply = json(TOOL_ANSWER["anthropic-messages"].body);
-  assert.equal((await setup.post("openai-chat", minimal("openai-chat", "anthropic-messages", { reasoning_effort: "low", max_tokens: 512 }))).status, 200);
+  // Explicit max_tokens too small for extended thinking (<= 1024) is refused instead of inflated.
+  assert.equal((await setup.post("openai-chat", minimal("openai-chat", "anthropic-messages", { reasoning_effort: "low", max_tokens: 512 }))).status, 400);
+
+  // Explicit max_tokens > 1024 is preserved verbatim; level budget shrinks to max_tokens - 1.
+  assert.equal((await setup.post("openai-chat", minimal("openai-chat", "anthropic-messages", { reasoning_effort: "low", max_tokens: 1536 }))).status, 200);
+  assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "enabled", budget_tokens: 1535 });
+  assert.equal(setup.upstream.requests.at(-1)!.body.max_tokens, 1536, "explicit max_tokens is never inflated");
+
+  // Omitted max_tokens uses the default output limit, raised above budget_tokens when needed.
+  assert.equal((await setup.post("openai-chat", minimal("openai-chat", "anthropic-messages", { reasoning_effort: "low" }))).status, 200);
   assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "enabled", budget_tokens: 2048 });
-  assert.equal(setup.upstream.requests.at(-1)!.body.max_tokens, 3072, "max_tokens is raised above budget_tokens");
+  assert.equal(setup.upstream.requests.at(-1)!.body.max_tokens, 8192);
 
   assert.equal((await setup.post("openai-chat", minimal("openai-chat", "anthropic-messages", { reasoning_effort: "none" }))).status, 200);
   assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "disabled" });
 
   assert.equal((await setup.post("openai-responses", minimal("openai-responses", "anthropic-messages", { reasoning: { effort: "low", summary: "auto" } }))).status, 200);
-  assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "enabled", budget_tokens: 2048 });
+  assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "enabled", budget_tokens: 2048, display: "summarized" });
 
   setup.upstream.reply = json(TOOL_ANSWER["openai-chat"].body);
   assert.equal((await setup.post("anthropic-messages", minimal("anthropic-messages", "openai-chat", { thinking: { type: "enabled", budget_tokens: 2048 } }))).status, 200);
@@ -441,6 +454,180 @@ test("reasoning configuration and multi-turn thinking history translate safely a
     { role: "assistant", content: "a1" },
     { role: "user", content: "q2" },
   ]);
+});
+
+test("thinking display omitted is honored in JSON, SSE, and outbound Responses requests", async () => {
+  setup.upstream.reply = json({
+    id: "chatcmpl-omit",
+    object: "chat.completion",
+    created: 1,
+    model: "real-model",
+    choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", reasoning_content: "secret thought", content: "Visible." } }],
+    usage: { prompt_tokens: 4, completion_tokens: 6, total_tokens: 10 },
+  });
+  for (const thinking of [
+    { type: "enabled", budget_tokens: 2048, display: "omitted" },
+    { type: "adaptive", display: "omitted" },
+  ]) {
+    const res = await setup.post("anthropic-messages", minimal("anthropic-messages", "openai-chat", { thinking }));
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { content: { type: string; text?: string }[] };
+    assert.deepEqual(body.content.map((b) => b.type), ["text"]);
+    assert.equal(body.content[0]!.text, "Visible.");
+  }
+
+  setup.upstream.reply = sse([
+    chatChunk({ reasoning_content: "hidden stream thought" }),
+    chatChunk({ content: "Streamed." }),
+    chatChunk({}, "stop"),
+    data("[DONE]"),
+  ]);
+  const streamText = await (await setup.post("anthropic-messages", minimal("anthropic-messages", "openai-chat", {
+    stream: true,
+    thinking: { type: "enabled", budget_tokens: 2048, display: "omitted" },
+  }))).text();
+  assert.doesNotMatch(streamText, /thinking_delta|hidden stream thought/);
+  assert.match(streamText, /Streamed\./);
+
+  setup.upstream.reply = json(TOOL_ANSWER["openai-responses"].body);
+  assert.equal((await setup.post("anthropic-messages", minimal("anthropic-messages", "openai-responses", {
+    thinking: { type: "adaptive", display: "omitted" },
+    output_config: { effort: "high" },
+  }))).status, 200);
+  assert.deepEqual(setup.upstream.requests.at(-1)!.body.reasoning, { effort: "high", summary: "none" });
+});
+
+test("Responses SSE content_part.added and content_part.done with non-empty reasoning_text decode once", async () => {
+  const reasoningAdded = named({ type: "response.output_item.added", output_index: 0, item: { id: "rs_1", type: "reasoning", status: "in_progress", summary: [], content: [] } } as never);
+  const partAdded = named({ type: "response.content_part.added", output_index: 0, content_index: 0, part: { type: "reasoning_text", text: "step " } } as never);
+  const partDelta = named({ type: "response.reasoning_text.delta", output_index: 0, content_index: 0, delta: "step 1" } as never);
+  const textDone = named({ type: "response.reasoning_text.done", output_index: 0, content_index: 0, text: "step 1" } as never);
+  const partDone = named({ type: "response.content_part.done", output_index: 0, content_index: 0, part: { type: "reasoning_text", text: "step 1" } } as never);
+  const msgDone = named({ type: "response.output_item.done", output_index: 1, item: { id: "msg_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Answer.", annotations: [] }] } } as never);
+  const completed = named({
+    type: "response.completed",
+    response: {
+      status: "completed",
+      output: [
+        { id: "rs_1", type: "reasoning", status: "completed", summary: [], content: [{ type: "reasoning_text", text: "step 1" }] },
+        { id: "msg_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Answer.", annotations: [] }] },
+      ],
+      usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
+    },
+  } as never);
+
+  // Delta + reasoning_text.done + content_part.done emits reasoning_content exactly once.
+  setup.upstream.reply = sse([reasoningAdded, partAdded, partDelta, textDone, partDone, msgDone, completed]);
+  const completion1 = await openai.chat.completions.stream({ model: "via-openai-responses", messages: [{ role: "user", content: "hi" }] }).finalChatCompletion();
+  assert.equal((completion1.choices[0]!.message as { reasoning_content?: string }).reasoning_content, "step 1");
+  assert.equal(completion1.choices[0]!.message.content, "Answer.");
+
+  // content_part.done-only snapshot (no deltas) emits reasoning_content once.
+  setup.upstream.reply = sse([reasoningAdded, partDone, msgDone, completed]);
+  const completion2 = await openai.chat.completions.stream({ model: "via-openai-responses", messages: [{ role: "user", content: "hi" }] }).finalChatCompletion();
+  assert.equal((completion2.choices[0]!.message as { reasoning_content?: string }).reasoning_content, "step 1");
+
+  // Contradicting content_part.done fails the stream cleanly.
+  const badPartDone = named({ type: "response.content_part.done", output_index: 0, content_index: 0, part: { type: "reasoning_text", text: "different" } } as never);
+  setup.upstream.reply = sse([reasoningAdded, partDelta, badPartDone, msgDone, completed]);
+  const badText = await (await setup.post("openai-chat", minimal("openai-chat", "openai-responses", { stream: true }))).text();
+  assert.match(badText, /"error"/);
+});
+
+test("Anthropic outbound thinking adapts for Claude 4.7+ and DeepSeek Messages", async () => {
+  const created = setup.providers.create({
+    name: "anthropic-model-variants",
+    format: "anthropic-messages",
+    baseUrl: providerBase(setup.upstream.origin, "anthropic-messages"),
+    apiKey: PROVIDER_KEY,
+  });
+  try {
+    setup.providers.setModels(created.id, [
+      { upstreamModel: "claude-opus-4-7", alias: "opus-47" },
+      { upstreamModel: "deepseek-flash", alias: "ds-msg" },
+    ]);
+    setup.upstream.reply = json(TOOL_ANSWER["anthropic-messages"].body);
+
+    // Claude 4.7+ uses adaptive + output_config.effort and keeps explicit max_tokens.
+    assert.equal((await setup.post("openai-chat", { model: "opus-47", max_completion_tokens: 512, reasoning_effort: "high", messages: [{ role: "user", content: "hi" }] })).status, 200);
+    assert.equal(setup.upstream.requests.at(-1)!.body.max_tokens, 512);
+    assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "adaptive" });
+    assert.deepEqual(setup.upstream.requests.at(-1)!.body.output_config, { effort: "high" });
+
+    // Fixed budget_tokens is rejected pre-outbound for adaptive-only Claude 4.7+.
+    const jsonWork = new JsonWork(DEFAULT_LIMITS, new WorkBudget(DEFAULT_LIMITS.maxWorkBytes), "request");
+    assert.throws(
+      () => anthropicMessages.encodeRequest({ stream: false, system: [], turns: [{ role: "user", blocks: [{ type: "text", text: "hi" }] }], tools: [], reasoning: { mode: "budget", budgetTokens: 2048 } }, "claude-opus-4-7", jsonWork),
+      (error: { status?: number; message?: string }) => error.status === 400 && /budget_tokens/.test(error.message ?? ""),
+    );
+    jsonWork.release();
+
+    // DeepSeek Messages uses enabled + output_config.effort without budget_tokens and keeps explicit max_tokens.
+    assert.equal((await setup.post("openai-chat", { model: "ds-msg", max_completion_tokens: 512, reasoning_effort: "low", messages: [{ role: "user", content: "hi" }] })).status, 200);
+    assert.equal(setup.upstream.requests.at(-1)!.body.max_tokens, 512);
+    assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "enabled" });
+    assert.deepEqual(setup.upstream.requests.at(-1)!.body.output_config, { effort: "low" });
+  } finally {
+    setup.providers.remove(created.id);
+  }
+});
+
+test("OpenAI Chat thinkingCompat echoes reasoning_content and placeholders only when enabled", async () => {
+  const compatProvider = setup.providers.create({
+    name: "deepseek-chat-compat",
+    format: "openai-chat",
+    baseUrl: providerBase(setup.upstream.origin, "openai-chat"),
+    apiKey: PROVIDER_KEY,
+    thinkingCompat: true,
+  });
+  try {
+    setup.providers.setModels(compatProvider.id, [{ upstreamModel: "deepseek-flash", alias: "ds-chat" }]);
+    setup.upstream.reply = json(TOOL_ANSWER["openai-chat"].body);
+
+    const toolHistory = [
+      { role: "user", content: "Check weather" },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "calling tool", signature: "sig-ignored" },
+          { type: "tool_use", id: "call_1", name: "get_weather", input: { city: "Paris" } },
+        ],
+      },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: "18C" }] },
+    ];
+
+    // Default (thinkingCompat: false) omits reasoning_content.
+    assert.equal((await setup.post("anthropic-messages", { model: "via-openai-chat", max_tokens: 64, thinking: { type: "enabled", budget_tokens: 2048 }, messages: toolHistory })).status, 200);
+    assert.equal(setup.upstream.requests.at(-1)!.body.messages[1].reasoning_content, undefined);
+
+    // Enabled (thinkingCompat: true) echoes thinking text as reasoning_content without signature.
+    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, thinking: { type: "enabled", budget_tokens: 2048 }, messages: toolHistory })).status, 200);
+    assert.equal(setup.upstream.requests.at(-1)!.body.messages[1].reasoning_content, "calling tool");
+
+    // Enabled with thinking active + tool_calls turn lacking thinking text injects a single space placeholder.
+    const toolWithoutThinking = [
+      { role: "user", content: "Check weather" },
+      { role: "assistant", content: [{ type: "tool_use", id: "call_1", name: "get_weather", input: { city: "Paris" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: "18C" }] },
+    ];
+    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, thinking: { type: "enabled", budget_tokens: 2048 }, messages: toolWithoutThinking })).status, 200);
+    assert.equal(setup.upstream.requests.at(-1)!.body.messages[1].reasoning_content, " ");
+
+    // Thinking disabled does NOT inject a placeholder.
+    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, thinking: { type: "disabled" }, messages: toolWithoutThinking })).status, 200);
+    assert.equal(setup.upstream.requests.at(-1)!.body.messages[1].reasoning_content, undefined);
+
+    // Plain text assistant turn without thinking text does NOT inject a placeholder even when thinking is enabled.
+    const textOnlyHistory = [
+      { role: "user", content: "Hi" },
+      { role: "assistant", content: [{ type: "text", text: "Hello" }] },
+      { role: "user", content: "More" },
+    ];
+    assert.equal((await setup.post("anthropic-messages", { model: "ds-chat", max_tokens: 64, thinking: { type: "enabled", budget_tokens: 2048 }, messages: textOnlyHistory })).status, 200);
+    assert.equal(setup.upstream.requests.at(-1)!.body.messages[1].reasoning_content, undefined);
+  } finally {
+    setup.providers.remove(compatProvider.id);
+  }
 });
 
 test("cross-protocol OpenAI to Anthropic attaches deterministic 5m cache_control while same-protocol and Custom Providers stay clean", async () => {

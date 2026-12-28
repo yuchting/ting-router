@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   assertNotEmpty, checkContent, checkFunction, checkToolChoice, compactTexts, count, errorIn, finishCalls, isReasoningLevel, readTexts, reasoningToEffort, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
-  type CoreEvent, type CoreFinish, type CoreReasoning, type CoreRequest, type CoreResult, type CoreTool, type CoreToolChoice, type CoreTurn, type CoreUsage, type Dialect, type Ending, type StreamDecoder, type StreamMonitor,
+  type CoreEvent, type CoreFinish, type CoreReasoning, type CoreRequest, type CoreResult, type CoreTool, type CoreToolChoice, type CoreTurn, type CoreUsage, type Dialect, type EncodeOptions, type Ending, type StreamDecoder, type StreamMonitor,
 } from "./core.ts";
 import type { JsonWork, StreamState } from "./budget.ts";
 import { incompleteStream, invalidParameter, invalidResponse, unsupportedOutput, unsupportedParameter, type GatewayError } from "./errors.ts";
@@ -364,7 +364,9 @@ function decodeStop(fields: Fields): string[] | undefined {
   return stop.length > 0 ? stop : undefined;
 }
 
-function encodeRequest(request: CoreRequest, model: string): JsonObject {
+function encodeRequest(request: CoreRequest, model: string, _json: JsonWork, options?: EncodeOptions): JsonObject {
+  const thinkingCompat = options?.thinkingCompat === true;
+  const reasoningActive = request.reasoning !== undefined && request.reasoning.mode !== "none";
   const messages: JsonObject[] = [];
   if (request.system.length > 0) messages.push({ role: "system", content: compactTexts(request.system, "text") });
   for (const turn of request.turns) {
@@ -374,14 +376,37 @@ function encodeRequest(request: CoreRequest, model: string): JsonObject {
     }
     const texts: string[] = [];
     const calls: JsonObject[] = [];
+    const thinkingParts: string[] = [];
     for (const block of turn.blocks) {
-      if (block.type === "thinking") continue;
+      if (block.type === "thinking") {
+        if (thinkingCompat && turn.role === "assistant" && block.text.trim() !== "") thinkingParts.push(block.text);
+        continue;
+      }
       if (block.type === "tool_call") calls.push(toolCall(block.id, block.name, block.arguments || "{}"));
       else if (calls.length > 0) throw unsupportedParameter("assistant text after a tool call");
       else texts.push(block.text);
     }
-    if (texts.length === 0 && calls.length === 0) continue;
-    messages.push({ role: turn.role, content: texts.length > 0 ? compactTexts(texts, "text") : null, ...(calls.length > 0 ? { tool_calls: calls } : {}) });
+    const reasoningContent = thinkingParts.join("\n\n");
+    if (texts.length === 0 && calls.length === 0) {
+      if (thinkingCompat && turn.role === "assistant" && reasoningContent !== "") {
+        messages.push({ role: "assistant", content: "", reasoning_content: reasoningContent });
+      }
+      continue;
+    }
+    const reasoningField =
+      thinkingCompat && turn.role === "assistant"
+        ? reasoningContent !== ""
+          ? { reasoning_content: reasoningContent }
+          : calls.length > 0 && reasoningActive
+            ? { reasoning_content: " " }
+            : {}
+        : {};
+    messages.push({
+      role: turn.role,
+      content: texts.length > 0 ? compactTexts(texts, "text") : null,
+      ...reasoningField,
+      ...(calls.length > 0 ? { tool_calls: calls } : {}),
+    });
   }
   const { toolChoice } = request;
   return {

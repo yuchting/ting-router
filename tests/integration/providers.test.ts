@@ -6,6 +6,7 @@ import { afterEach, beforeEach, test } from "node:test";
 import { openDatabase } from "../../server/database.ts";
 import { Providers } from "../../server/providers.ts";
 import { SecretStore } from "../../server/secret-store.ts";
+import { suggestsThinkingCompat } from "../../shared/provider-types.ts";
 import { tempDir } from "../support/temp.ts";
 
 const KEY = "sk-synthetic-provider-key";
@@ -214,4 +215,33 @@ test("multi-connection CRUD, round-robin selection, disabled connections, host c
   providers.discardSecrets();
   assert.equal(providers.get(created.id).hasApiKey, false);
   assert.equal(providers.get(created.id).enabled, false);
+});
+
+test("thinkingCompat suggestion heuristic and provider CRUD lifecycle", () => {
+  assert.equal(suggestsThinkingCompat("https://api.deepseek.com/v1"), true);
+  assert.equal(suggestsThinkingCompat("https://api.moonshot.cn/v1"), true);
+  assert.equal(suggestsThinkingCompat("https://api.moonshot.ai/v1"), true);
+  assert.equal(suggestsThinkingCompat("https://api.kimi.com/v1"), true);
+  assert.equal(suggestsThinkingCompat("https://open.bigmodel.cn/api/paas/v4"), true);
+  assert.equal(suggestsThinkingCompat("https://api.z.ai/api/paas/v4"), true);
+  assert.equal(suggestsThinkingCompat("https://api.minimax.io/v1"), true);
+  assert.equal(suggestsThinkingCompat("https://api.minimaxi.com/v1"), true);
+  assert.equal(suggestsThinkingCompat("https://custom.relay.example/v1", "My GLM proxy"), true);
+  assert.equal(suggestsThinkingCompat("https://api.openai.com/v1", "OpenAI"), false);
+  assert.equal(suggestsThinkingCompat("https://api.anthropic.com", "Anthropic"), false);
+  assert.equal(suggestsThinkingCompat("https://api.groq.com/openai/v1", "Groq"), false);
+  assert.equal(suggestsThinkingCompat("https://api.mistral.ai/v1", "Mistral"), false);
+
+  const created = providers.create({ ...INPUT, name: "ds-compat", thinkingCompat: true });
+  assert.equal(created.thinkingCompat, true);
+  assert.equal(providers.target(created.id).thinkingCompat, true);
+
+  // Switching format away from openai-chat forces thinkingCompat off.
+  const switched = providers.update(created.id, { format: "anthropic-messages" });
+  assert.equal(switched.thinkingCompat, false);
+  assert.equal(providers.target(created.id).thinkingCompat, undefined);
+
+  // Switching back stays off unless re-enabled explicitly; non-boolean values are rejected.
+  assert.equal(providers.update(created.id, { format: "openai-chat" }).thinkingCompat, false);
+  assert.throws(() => providers.update(created.id, { thinkingCompat: "yes" }), code("invalid_field"));
 });

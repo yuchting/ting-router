@@ -252,6 +252,11 @@ export const SCHEMA_7 = `
     WHERE NOT EXISTS (SELECT 1 FROM provider_accounts pa WHERE pa.provider_id = p.id);
   `;
 
+export const SCHEMA_8 = `
+  ALTER TABLE combos ADD COLUMN prefer_matching_protocol INTEGER NOT NULL DEFAULT 0
+    CHECK (prefer_matching_protocol IN (0, 1));
+  `;
+
 export const PHASE_1 = { password: "synthetic-password-1", key: "tr_synthetic-phase-1-key", revokedKey: "tr_synthetic-phase-1-revoked", session: "p".repeat(43), publicUrl: "https://example.com/ting" };
 
 export async function createPhase1Database(path: string): Promise<void> {

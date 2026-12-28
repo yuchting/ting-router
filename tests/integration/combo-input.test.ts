@@ -115,7 +115,7 @@ test("tool arguments, schemas, prose and self-contained media are never taken fo
     [MESSAGES]: [
       { ...blocks("assistant", { type: "text", text }, { type: "tool_use", id: "t", name: "f", input: { ...ids, content: [ids], source: ids } }), tools: [{ name: "f", input_schema: schema }] },
       blocks("user", { type: "tool_result", tool_use_id: "t", content: text }, { type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }),
-      { ...blocks("assistant", { type: "thinking", thinking: "readable", signature: "" }), container: { skills: [{ type: "anthropic", skill_id: "pdf" }] }, diagnostics: { previous_message_id: null }, metadata: { user_id: "u" } },
+      { ...blocks("assistant", { type: "text", text }), container: { skills: [{ type: "anthropic", skill_id: "pdf" }] }, diagnostics: { previous_message_id: null }, metadata: { user_id: "u" } },
     ],
   };
   for (const protocol of PROTOCOLS) {
@@ -166,6 +166,54 @@ test("after a fallback the opaque part of an answer cannot return, whatever chan
   await follow(first.content.filter(({ type }) => type === "text"));
   assert.deepEqual(setup.tried(), ["a", "c"]);
   assert.equal(JSON.stringify(setup.upstream.requests[1]).includes(keyOf("a")), false);
+});
+
+test("after a cross-protocol fallback emits unsigned thinking, a recovered native Anthropic candidate receives history without it", async () => {
+  setup = await startCombo([MESSAGES, CHAT]);
+  const anthropic = new Anthropic({ apiKey: setup.secret, baseURL: setup.ting.origin, maxRetries: 0 });
+  const user = (content: string) => ({ role: "user" as const, content });
+
+  // Turn 1: Anthropic candidate A returns 503 -> falls back to OpenAI Chat candidate B with reasoning_content.
+  setup.replies.a = json({ error: { type: "overloaded_error", message: "down" } }, 503);
+  setup.replies.b = json({
+    id: "chatcmpl-1",
+    object: "chat.completion",
+    created: 1,
+    model: "real-b",
+    choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", reasoning_content: "step 1", content: "Hello from B" } }],
+    usage: { prompt_tokens: 4, completion_tokens: 6, total_tokens: 10 },
+  });
+  const first = await anthropic.messages.create({ model: "best", max_tokens: 64, messages: [user("hi")] });
+  assert.deepEqual(first.content[0], { type: "thinking", thinking: "step 1", signature: "" });
+
+  // Turn 2: Anthropic candidate A recovers and rejects empty-signature thinking blocks with 400 if forwarded.
+  setup.reset();
+  setup.replies.a = (res, req) => {
+    const assistant = (req.body.messages as { role: string; content: { type: string; signature?: string }[] }[])[1]!;
+    if (assistant.content.some((block) => block.type === "thinking" && !block.signature)) {
+      return json({ type: "error", error: { type: "invalid_request_error", message: "unsigned thinking rejected" } }, 400)(res, req);
+    }
+    return json({ ...TOOL_ANSWER[MESSAGES].body, content: [{ type: "text", text: "Recovered on A" }], stop_reason: "end_turn" })(res, req);
+  };
+  const second = await anthropic.messages.create({
+    model: "best",
+    max_tokens: 64,
+    messages: [user("hi"), { role: "assistant", content: first.content }, user("follow up")],
+  });
+  assert.equal((second.content[0] as { text: string }).text, "Recovered on A");
+  assert.deepEqual(setup.tried(), ["a"]);
+  assert.deepEqual(setup.upstream.requests[0]!.body.messages[1].content, [{ type: "text", text: "Hello from B", citations: null }]);
+
+  // An assistant turn containing only unsigned thinking skips native Anthropic cleanly and falls back to B.
+  setup.reset();
+  setup.replies.b = json(TOOL_ANSWER[CHAT].body);
+  const third = await anthropic.messages.create({
+    model: "best",
+    max_tokens: 64,
+    messages: [user("hi"), { role: "assistant", content: [{ type: "thinking", thinking: "only thought", signature: "" }] }, user("again")],
+  });
+  assert.equal(third.stop_reason, "tool_use");
+  assert.deepEqual(setup.tried(), ["b"]);
 });
 
 const MALFORMED: [Protocol, object][] = [

@@ -392,6 +392,7 @@ test("Claude paste URL & code#state, exact JSON key order, Axios UA, profile/rol
   });
 
   const { admin, secret, ting } = await setup([claudeCode({ authOrigin: mock.origin, tokenOrigin: mock.origin, apiOrigin: mock.origin })], [mock.origin]);
+  const secondSecret = (await admin.send("POST", "/api/keys", { name: "second-key" })).json.secret as string;
   // code#state paste
   const s1 = (await admin.send("POST", "/api/accounts/authorizations", { vendor: "claude", flow: "paste", label: "Claude1", confirmed: true })).json.authorization;
   const st1 = new URL(s1.url).searchParams.get("state")!;
@@ -403,11 +404,29 @@ test("Claude paste URL & code#state, exact JSON key order, Axios UA, profile/rol
   await admin.send("PUT", `/api/providers/${provider.id}/models`, { models: [{ upstreamModel: "claude-sonnet-4-6", alias: "claude-m" }] });
   const msg = await fetch(`${ting.origin}/v1/messages`, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${secret}`, "anthropic-version": "2023-06-01" },
+    headers: { "content-type": "application/json", authorization: `Bearer ${secret}`, "anthropic-version": "2023-06-01", "x-ting-session-id": "shared-session" },
     body: JSON.stringify({ model: "claude-m", max_tokens: 32, messages: [{ role: "user", content: "hi" }] }),
   });
   assert.equal(msg.status, 200);
   assert.match(await msg.text(), /Claude ok\./);
+
+  // Two API keys sharing one OAuth account with the same client session ID get distinct, turn-stable upstream session IDs.
+  const msg1b = await fetch(`${ting.origin}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${secret}`, "anthropic-version": "2023-06-01", "x-ting-session-id": "shared-session" },
+    body: JSON.stringify({ model: "claude-m", max_tokens: 32, messages: [{ role: "user", content: "hi again" }] }),
+  });
+  assert.equal(msg1b.status, 200);
+  const msg2 = await fetch(`${ting.origin}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${secondSecret}`, "anthropic-version": "2023-06-01", "x-ting-session-id": "shared-session" },
+    body: JSON.stringify({ model: "claude-m", max_tokens: 32, messages: [{ role: "user", content: "hi from key 2" }] }),
+  });
+  assert.equal(msg2.status, 200);
+  const claudeReqs = mock.to("/v1/messages");
+  assert.equal(claudeReqs.length, 3);
+  assert.equal(claudeReqs[0]!.headers["x-claude-code-session-id"], claudeReqs[1]!.headers["x-claude-code-session-id"]);
+  assert.notEqual(claudeReqs[0]!.headers["x-claude-code-session-id"], claudeReqs[2]!.headers["x-claude-code-session-id"]);
 
   // 429 Retry-After backoff
   const checked = (await admin.send("POST", `/api/accounts/${accountId}/check`, {})).json.account;

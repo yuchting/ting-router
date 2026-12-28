@@ -13,6 +13,8 @@ import { isModelAlias, isUpstreamModel, PROVIDER_FORMATS, PROVIDER_LIMITS, type 
 export interface ProviderTarget extends HeaderOwner {
   id: string;
   baseUrl: UpstreamUrl;
+  /** Enables reasoning_content replay/placeholder on cross-protocol OpenAI Chat requests (custom providers only). */
+  thinkingCompat?: boolean;
   /**
    * Set when the provider uses an account instead of an API key. Without a
    * version the target is not ready: Accounts.prepare() fills in the token.
@@ -109,14 +111,16 @@ export class Providers {
     const url = this.parseUrl(input.baseUrl);
     const apiKey = parseApiKey(input.apiKey ?? null);
     const headers = parseManagedHeaders(input.headers ?? [], []);
+    const rawThinkingCompat = parseThinkingCompat(input.thinkingCompat ?? false);
+    const thinkingCompat = format === "openai-chat" ? rawThinkingCompat : 0;
     const now = this.now();
     return transaction(this.db, () => {
       this.assertRoom();
       this.assertNameFree(name, id);
       const sealedKey = this.sealKey(id, url, apiKey);
       this.db
-        .prepare("INSERT INTO providers (id, name, enabled, format, base_url, secret, headers, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(id, name, enabled, format, url.href, sealedKey, this.sealHeaders(id, url, headers), now, now);
+        .prepare("INSERT INTO providers (id, name, enabled, format, base_url, secret, headers, created_at, updated_at, thinking_compat) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(id, name, enabled, format, url.href, sealedKey, this.sealHeaders(id, url, headers), now, now, thinkingCompat);
       this.db
         .prepare("INSERT INTO provider_connections (id, provider_id, name, enabled, position, secret, created_at, updated_at) VALUES (?, ?, 'default', 1, 0, ?, ?, ?)")
         .run(randomUUID(), id, sealedKey, now, now);
@@ -199,7 +203,7 @@ export class Providers {
   update(id: string, input: Record<string, unknown>): Provider {
     return transaction(this.db, () => {
       const row = this.row(id);
-      if (this.accountOf(id) !== null && ["format", "baseUrl", "apiKey", "headers", "roundRobin", "connections"].some((field) => input[field] !== undefined)) {
+      if (this.accountOf(id) !== null && ["format", "baseUrl", "apiKey", "headers", "roundRobin", "connections", "thinkingCompat"].some((field) => input[field] !== undefined)) {
         throw new AppError(409, "provider_uses_account", "The address, format and credential of this provider come from its account.");
       }
       const name = input.name === undefined ? String(row.name) : parseName(input.name);
@@ -277,9 +281,11 @@ export class Providers {
           .prepare("INSERT INTO provider_routing (provider_id, round_robin, updated_at) VALUES (?, ?, ?) ON CONFLICT (provider_id) DO UPDATE SET round_robin = excluded.round_robin, updated_at = excluded.updated_at")
           .run(id, input.roundRobin ? 1 : 0, now);
       }
+      const rawThinkingCompat = input.thinkingCompat === undefined ? Number(row.thinking_compat ?? 0) : parseThinkingCompat(input.thinkingCompat);
+      const thinkingCompat = this.accountOf(id) === null && format === "openai-chat" ? rawThinkingCompat : 0;
       this.db
-        .prepare("UPDATE providers SET name = ?, enabled = ?, format = ?, base_url = ?, secret = ?, headers = ?, updated_at = ? WHERE id = ?")
-        .run(name, enabled, format, url.href, secret, headers, now, id);
+        .prepare("UPDATE providers SET name = ?, enabled = ?, format = ?, base_url = ?, secret = ?, headers = ?, updated_at = ?, thinking_compat = ? WHERE id = ?")
+        .run(name, enabled, format, url.href, secret, headers, now, thinkingCompat, id);
       return this.get(id);
     });
   }
@@ -551,6 +557,7 @@ export class Providers {
     return {
       id,
       ...(account === null ? {} : { account: { id: account.id } }),
+      ...(account === null && row.thinking_compat === 1 && row.format === "openai-chat" ? { thinkingCompat: true } : {}),
       baseUrl,
       format: row.format as Protocol,
       apiKey,
@@ -618,6 +625,7 @@ export class Providers {
       hasHeaders: row.headers !== null,
       credentialsReadable,
       roundRobin: account === null && this.isRoundRobin(id),
+      thinkingCompat: account === null && row.thinking_compat === 1 && row.format === "openai-chat",
       connections,
       headers: owner.headers.map(({ name, mode }) => ({ name, mode })),
       effectiveHeaders: describeHeaders(owner),
@@ -783,6 +791,11 @@ function parseConnectionName(value: unknown): string {
 
 function parseEnabled(value: unknown): number {
   if (typeof value !== "boolean") throw new AppError(400, "invalid_field", '"enabled" must be a boolean.');
+  return value ? 1 : 0;
+}
+
+function parseThinkingCompat(value: unknown): number {
+  if (typeof value !== "boolean") throw new AppError(400, "invalid_field", '"thinkingCompat" must be a boolean.');
   return value ? 1 : 0;
 }
 

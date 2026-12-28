@@ -15,7 +15,7 @@ let now = 100;
 beforeEach(() => {
   dir = tempDir();
   db = openDatabase(join(dir.path, "ting.db"));
-  for (const name of ["one", "two"]) db.prepare("INSERT INTO providers VALUES (?, ?, 1, 'openai-chat', 'https://api.example.com/v1', NULL, NULL, 1, 1)").run(name, name);
+  for (const name of ["one", "two"]) db.prepare("INSERT INTO providers (id, name, enabled, format, base_url, secret, headers, created_at, updated_at) VALUES (?, ?, 1, 'openai-chat', 'https://api.example.com/v1', NULL, NULL, 1, 1)").run(name, name);
   pricing = new Pricing(db, () => now++);
 });
 afterEach(() => {

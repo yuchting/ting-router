@@ -35,13 +35,16 @@ test("claudeOAuthBody derives deterministic session_id and device_id while prese
     messages: [{ role: "user", content: "Hello world, stable session test." }],
   };
   const sessionDigest = Buffer.alloc(32, 0x2a);
-  const first = claudeOAuthBody(input, { claudeAccountUuid: "acct-uuid-2" }, { accountId: "acct-1", sessionDigest });
-  const second = claudeOAuthBody(input, { claudeAccountUuid: "acct-uuid-2" }, { accountId: "acct-1", sessionDigest });
+  const first = claudeOAuthBody(input, { claudeAccountUuid: "acct-uuid-2" }, { accountId: "acct-1", keyId: "key-1", sessionDigest });
+  const second = claudeOAuthBody(input, { claudeAccountUuid: "acct-uuid-2" }, { accountId: "acct-1", keyId: "key-1", sessionDigest });
   assert.equal(first.sessionId, second.sessionId);
-  assert.equal(first.sessionId, stableOAuthSessionId("claude-oauth", "acct-1", sessionDigest));
+  assert.equal(first.sessionId, stableOAuthSessionId("claude-oauth", "acct-1", "key-1", sessionDigest));
   assert.match(first.sessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
-  const otherSession = claudeOAuthBody(input, { claudeAccountUuid: "acct-uuid-2" }, { accountId: "acct-1", sessionDigest: Buffer.alloc(32, 0x2b) });
+  const otherKey = claudeOAuthBody(input, { claudeAccountUuid: "acct-uuid-2" }, { accountId: "acct-1", keyId: "key-2", sessionDigest });
+  assert.notEqual(otherKey.sessionId, first.sessionId, "distinct API keys sharing an account and client session ID must not collide");
+
+  const otherSession = claudeOAuthBody(input, { claudeAccountUuid: "acct-uuid-2" }, { accountId: "acct-1", keyId: "key-1", sessionDigest: Buffer.alloc(32, 0x2b) });
   assert.notEqual(otherSession.sessionId, first.sessionId);
 
   const parsed1 = JSON.parse(first.serialized) as { metadata: { user_id: string }; system: { type: string; text: string; cache_control?: unknown }[] };

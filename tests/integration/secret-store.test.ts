@@ -26,7 +26,7 @@ afterEach(() => {
 
 const code = (expected: string) => (error: unknown) => (error as { code?: string }).code === expected;
 const store = (id: string, secret: Uint8Array) =>
-  db.prepare("INSERT INTO providers VALUES (?, ?, 1, 'openai-chat', 'https://api.example.com/v1', ?, NULL, 1, 1)").run(id, id, secret);
+  db.prepare("INSERT INTO providers (id, name, enabled, format, base_url, secret, headers, created_at, updated_at) VALUES (?, ?, 1, 'openai-chat', 'https://api.example.com/v1', ?, NULL, 1, 1)").run(id, id, secret);
 
 test("the key file is private, created on first use, and separate from the database", () => {
   assert.equal(existsSync(keyFile), false);

@@ -1,7 +1,7 @@
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import {
-  assertNotEmpty, checkContent, checkFunction, checkToolChoice, compactTexts, count, errorIn, finishCalls, isReasoningLevel, readText, readTexts, reasoningToEffort, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
-  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type StreamDecoder, type StreamMonitor, type ThinkingBlock,
+  assertNotEmpty, checkContent, checkFunction, checkToolChoice, compactTexts, count, errorIn, finishCalls, isReasoningLevel, readText, readTexts, reasoningToEffort, refuseFields, shouldOmitThinking, sseMessage, textBlocks, ToolSequence, usageOf,
+  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type ReasoningDisplay, type StreamDecoder, type StreamMonitor, type ThinkingBlock,
 } from "./core.ts";
 import type { JsonWork, StreamState } from "./budget.ts";
 import { incompleteStream, invalidParameter, invalidResponse, unsupportedOutput, unsupportedParameter } from "./errors.ts";
@@ -33,12 +33,14 @@ export const openaiResponses: Dialect = {
   decodeResult,
 
   encodeResult({ blocks, finish, truncated, usage }, model, clientBody) {
-    const output = blocks.map((block, index) =>
+    const omitThinking = shouldOmitThinking(clientBody);
+    const visible = omitThinking ? blocks.filter((block) => block.type !== "thinking") : blocks;
+    const output = visible.map((block, index) =>
       block.type === "thinking"
         ? reasoningItem(block.text)
         : block.type === "text"
           ? messageItem(block.text)
-          : callItem(block.id, block.name, block.arguments, { status: truncated && index === blocks.length - 1 ? "incomplete" : "completed" }),
+          : callItem(block.id, block.name, block.arguments, { status: truncated && index === visible.length - 1 ? "incomplete" : "completed" }),
     );
     return finishResponse(responseBase(model, clientBody), output, finish, usage);
   },
@@ -249,12 +251,14 @@ function decodeRequest(body: JsonObject): CoreRequest {
     const summary = reasoningSection.optionalString("summary");
     reasoningSection.optionalString("generate_summary");
     reasoningSection.finish();
+    const display: ReasoningDisplay | undefined =
+      summary === "none" ? "omitted" : summary === "auto" || summary === "concise" || summary === "detailed" ? "summarized" : undefined;
     if (effort === "none") request.reasoning = { mode: "none" };
     else if (effort !== undefined) {
       if (!isReasoningLevel(effort)) throw invalidParameter("reasoning.effort", 'must be "none", "minimal", "low", "medium", "high", "xhigh", or "max"');
-      request.reasoning = { mode: "level", level: effort };
+      request.reasoning = { mode: "level", level: effort, ...(display ? { display } : {}) };
     } else if (summary !== undefined && summary !== "none") {
-      request.reasoning = { mode: "auto" };
+      request.reasoning = { mode: "auto", ...(display ? { display } : {}) };
     }
   }
   fields.neutral("store", (value) => value === false);
@@ -357,7 +361,7 @@ function encodeRequest(request: CoreRequest, model: string): JsonObject {
       ? {}
       : request.reasoning.mode === "none"
         ? { reasoning: { effort: "none" } }
-        : { reasoning: { effort: reasoningToEffort(request.reasoning), summary: "auto" } }),
+        : { reasoning: { effort: reasoningToEffort(request.reasoning), summary: request.reasoning.display === "omitted" ? "none" : "auto" } }),
     ...(request.maxTokens === undefined ? {} : { max_output_tokens: request.maxTokens }),
     ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
     ...(request.topP === undefined ? {} : { top_p: request.topP }),
@@ -540,7 +544,10 @@ class ResponsesDecoder implements StreamDecoder {
       case "response.refusal.done":
         return this.finishPart(this.message(index), position, "refusal", value.refusal);
       case "response.content_part.done": {
-        if (isBlankReasoningPart(value.part)) return [];
+        if (isReasoningTextPart(value.part)) {
+          if (value.part.text === "" && !this.items.has(index)) return [];
+          return this.finishPart(this.reasoning(index), `c:${String(position ?? 0)}`, "thinking", value.part.text);
+        }
         const { kind, text } = readPart(value.part, "part");
         return this.finishPart(this.message(index), position, kind, text);
       }
@@ -612,7 +619,14 @@ class ResponsesDecoder implements StreamDecoder {
   }
 
   private addPart(index: unknown, position: unknown, entry: unknown): CoreEvent[] {
-    if (isBlankReasoningPart(entry)) return [];
+    if (isReasoningTextPart(entry)) {
+      if (entry.text === "" && !this.items.has(index)) return [];
+      const item = this.reasoning(index);
+      const slot = `c:${String(position ?? 0)}`;
+      if (!item.parts.has(slot)) this.part(item, slot, "thinking");
+      item.announced ||= entry.text !== "";
+      return [];
+    }
     const { kind, text } = readPart(entry, "part");
     const item = this.message(index);
     if (item.parts.has(position)) throw invalidResponse();
@@ -746,11 +760,12 @@ function assertNoLogprobs(value: JsonObject): void {
   if (!isEmpty(value.logprobs ?? [])) throw unsupportedOutput("logprobs");
 }
 
-function isBlankReasoningPart(part: unknown): boolean {
-  return isObject(part) && part.type === "reasoning_text" && isEmpty(part.text ?? "");
+function isReasoningTextPart(part: unknown): part is JsonObject & { type: "reasoning_text"; text: string } {
+  return isObject(part) && part.type === "reasoning_text" && typeof part.text === "string";
 }
 
 function createEncoder(model: string, clientBody: JsonObject, state: StreamState): (event: CoreEvent) => string {
+  const omitThinking = shouldOmitThinking(clientBody);
   const base = responseBase(model, clientBody);
   // Every one of the few events that contain it is built from this copy of the client's settings.
   state.keep(JSON.stringify(base));
@@ -796,6 +811,7 @@ function createEncoder(model: string, clientBody: JsonObject, state: StreamState
   return (event) => {
     switch (event.type) {
       case "thinking": {
+        if (omitThinking) return "";
         let before = "";
         if (open?.kind !== "thinking") {
           before = start() + close();

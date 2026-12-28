@@ -102,6 +102,7 @@ export function assertAccountContent(db: DatabaseSync): void {
   }
   // The provider of an account has no credential of its own, so that none can be sent in place of the account's.
   check("credential of a provider that uses an account", () => db.prepare("SELECT 1 FROM provider_accounts a JOIN providers p ON p.id = a.provider_id WHERE p.secret IS NOT NULL OR p.headers IS NOT NULL LIMIT 1").get() === undefined);
+  check("thinking compatibility of an account-backed provider", () => db.prepare("SELECT 1 FROM provider_accounts a JOIN providers p ON p.id = a.provider_id WHERE p.thinking_compat <> 0 LIMIT 1").get() === undefined);
   check("vendor headers size", () => db.prepare("SELECT 1 FROM vendor_headers WHERE length(headers) > 65536 LIMIT 1").get() === undefined);
   for (const { vendor, headers } of db.prepare("SELECT vendor, headers FROM vendor_headers").iterate()) {
     check("vendor headers", () => isVendorId(vendor) && parseStoredVendorHeaders(JSON.parse(String(headers)), String(vendor)) !== null);

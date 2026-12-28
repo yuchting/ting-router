@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CloudCodeEventDecoder, decodeCloudCodeResult, encodeCloudCodeBody } from "../../server/inference/google-cloudcode.ts";
-import { encodeInteractionsBody, InteractionsEventDecoder } from "../../server/inference/google-interactions.ts";
+import { collectInteractionsResult, encodeInteractionsBody, InteractionsEventDecoder } from "../../server/inference/google-interactions.ts";
+import { StreamState, WorkBudget } from "../../server/inference/budget.ts";
+import { DEFAULT_LIMITS } from "../../server/inference/gateway.ts";
+import { Readable } from "node:stream";
 import type { CoreRequest } from "../../server/inference/core.ts";
 
 const sampleRequest: CoreRequest = {
@@ -115,4 +118,71 @@ test("Google translators preserve thought parts as thinking and skip thinking bl
   const interactionsEncoded = encodeInteractionsBody(withThinking, "models/gemini-4-hydrogen");
   const interactionsInput = interactionsEncoded.input as { type: string }[];
   assert.deepEqual(interactionsInput.map((item) => item.type), ["user_input", "function_call", "function_result"]);
+  assert.deepEqual(interactionsEncoded.generation_config, {
+    max_output_tokens: 200,
+    temperature: 0.5,
+    thinking_level: "low",
+    thinking_summaries: "auto",
+  });
+
+  const cloudOmitted = encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "level", level: "medium", display: "omitted" } }, "gemini-3-flash-preview", { projectId: "proj-1", antigravity: false });
+  assert.deepEqual((cloudOmitted.request as { generationConfig: { thinkingConfig?: object } }).generationConfig.thinkingConfig, { thinkingBudget: 8192, includeThoughts: false });
+
+  const ultraNone = encodeInteractionsBody({ ...withThinking, reasoning: { mode: "none" } }, "models/gemini-4-hydrogen");
+  assert.deepEqual((ultraNone.generation_config as Record<string, unknown>).thinking_level, "minimal");
+  assert.deepEqual((ultraNone.generation_config as Record<string, unknown>).thinking_summaries, "none");
+
+  const ultraOmitted = encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "max", display: "omitted" } }, "models/gemini-4-hydrogen");
+  assert.equal((ultraOmitted.generation_config as Record<string, unknown>).thinking_level, "high");
+  assert.equal((ultraOmitted.generation_config as Record<string, unknown>).thinking_summaries, "none");
+
+  const ultraBudget = encodeInteractionsBody({ ...withThinking, reasoning: { mode: "budget", budgetTokens: 2048 } }, "models/gemini-4-hydrogen");
+  assert.equal((ultraBudget.generation_config as Record<string, unknown>).thinking_level, "low");
+  assert.equal((ultraBudget.generation_config as Record<string, unknown>).thinking_summaries, "auto");
+
+  const ultraAuto = encodeInteractionsBody({ ...withThinking, reasoning: { mode: "auto" } }, "models/gemini-4-hydrogen");
+  assert.equal((ultraAuto.generation_config as Record<string, unknown>).thinking_level, undefined);
+  assert.equal((ultraAuto.generation_config as Record<string, unknown>).thinking_summaries, "auto");
+});
+
+test("Google Interactions decoder and collectInteractionsResult handle thought_summary, lazy deltas, and thought_signature", async () => {
+  const sseChunks = [
+    { event_type: "step.delta", index: 0, delta: { type: "thought_summary", content: { type: "text", text: "Plan " } } },
+    { event_type: "content.delta", index: 0, delta: { type: "thought_summary", content: { type: "text", text: "step." } } },
+    { event_type: "step.delta", index: 0, delta: { type: "thought_signature", signature: "sig-opaque" } },
+    { event_type: "step.stop", index: 0 },
+    { event_type: "step.start", index: 1, step: { type: "model_output" } },
+    { event_type: "step.delta", index: 1, delta: { type: "text", text: "Result." } },
+    { event_type: "step.stop", index: 1 },
+    {
+      event_type: "interaction.completed",
+      interaction: { status: "completed", usage: { total_input_tokens: 12, total_output_tokens: 8, total_thought_tokens: 4 } },
+    },
+  ];
+  const decoder = new InteractionsEventDecoder();
+  const decoded = sseChunks.flatMap((chunk) => decoder.step({ event: null, data: "" }, chunk));
+  assert.deepEqual(decoded, [
+    { type: "thinking", text: "Plan " },
+    { type: "thinking", text: "step." },
+    { type: "text", text: "Result." },
+    { type: "finish", finish: "stop", usage: { input: 12, output: 8, reasoning: 4 }, truncated: false },
+  ]);
+
+  const sseBody = sseChunks.map((chunk) => `event: ${chunk.event_type}\ndata: ${JSON.stringify(chunk)}\n\n`).join("");
+  const state = new StreamState(DEFAULT_LIMITS, new WorkBudget(DEFAULT_LIMITS.maxWorkBytes));
+  const body = Object.assign(Readable.from([Buffer.from(sseBody)]), { dump: async () => undefined });
+  const collected = await collectInteractionsResult(
+    { statusCode: 200, headers: { "content-type": "text/event-stream" }, body } as never,
+    state,
+  );
+  state.release();
+  assert.deepEqual(collected, {
+    blocks: [
+      { type: "thinking", text: "Plan step." },
+      { type: "text", text: "Result." },
+    ],
+    finish: "stop",
+    truncated: false,
+    usage: { input: 12, output: 8, reasoning: 4 },
+  });
 });

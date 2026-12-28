@@ -1,9 +1,23 @@
 import { FORMAT_LABELS, PROVIDER_FORMATS, type Protocol } from "../shared/provider-types.ts";
 import { Select } from "./ui.tsx";
 
-export function FormatSelect({ value, formats = PROVIDER_FORMATS }: { value?: Protocol; formats?: readonly Protocol[] }) {
+export function FormatSelect({
+  value,
+  formats = PROVIDER_FORMATS,
+  onChange,
+}: {
+  value?: Protocol;
+  formats?: readonly Protocol[];
+  onChange?(next: Protocol): void;
+}) {
   return (
-    <Select label="API format" name="format" defaultValue={value ?? formats[0]}>
+    <Select
+      label="API format"
+      name="format"
+      {...(onChange
+        ? { value: value ?? formats[0], onChange: (event) => onChange(event.target.value as Protocol) }
+        : { defaultValue: value ?? formats[0] })}
+    >
       {formats.map((format) => <option key={format} value={format}>{FORMAT_LABELS[format]}</option>)}
     </Select>
   );

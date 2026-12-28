@@ -15,13 +15,13 @@ import type { SessionBindings } from "../session-bindings.ts";
 import type { Transport } from "../transport.ts";
 import type { ApiKey } from "../../shared/api-types.ts";
 import { isUpstreamModel, type Protocol } from "../../shared/provider-types.ts";
-import { anthropicMessages } from "./anthropic-messages.ts";
+import { anthropicMessages, stripUnsignedThinkingBlocks } from "./anthropic-messages.ts";
 import { BODY_COST, JsonWork, StreamState, WorkBudget, type Reservation, type StreamLimits } from "./budget.ts";
 import { accountReference } from "./account-state.ts";
 import { collectResponse, planBody } from "./chatgpt-plan.ts";
 import { claudeOAuthBody, stableOAuthSessionId } from "./claude-oauth.ts";
 import { orderCandidates, tryInOrder, type ComboLimits } from "./combo.ts";
-import { errorIn, sseMessage, type CoreEvent, type CoreRequest, type CoreResult, type Dialect, type Ending, type StreamMessage, type StreamPhase } from "./core.ts";
+import { errorIn, sseMessage, type CoreEvent, type CoreRequest, type CoreResult, type Dialect, type EncodeOptions, type Ending, type StreamMessage, type StreamPhase } from "./core.ts";
 import { findSession, type DownstreamSession } from "./downstream-session.ts";
 import { accountBound, asCandidateProblem, busy, canceledByProvider, GatewayError, invalidParameter, invalidResponse, NO_RETRY, providerUnavailable, requestTooLarge, unknownKey, unknownModel, unsupportedParameter } from "./errors.ts";
 import { CLOUDCODE_GENERATE_ENDPOINT, CLOUDCODE_STREAM_ENDPOINT, CloudCodeEventDecoder, decodeCloudCodeResult, encodeCloudCodeBody } from "./google-cloudcode.ts";
@@ -103,6 +103,8 @@ export interface ClientRequest {
   headers: IncomingMessage["headers"];
   beta: boolean;
   signal: AbortSignal;
+  /** Authenticated API key ID, used for per-key OAuth session isolation. */
+  keyId?: string | undefined;
   /** Recognized client session, used for cache-safe OAuth session stability. */
   session?: DownstreamSession | null;
   /**
@@ -295,7 +297,7 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
       if (typeof model !== "string") throw invalidParameter("model", "must be a string");
       if (stream !== null && typeof stream !== "boolean") throw invalidParameter("stream", "must be a boolean");
 
-      const request: ClientRequest = { dialect, body, model, stream: stream === true, headers: req.headers, beta, signal };
+      const request: ClientRequest = { dialect, body, model, stream: stream === true, headers: req.headers, beta, signal, keyId: key.id };
       record.stream = request.stream;
       const resolved = providers.resolveAlias(model);
       if (resolved) {
@@ -459,7 +461,7 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
       };
     }
     const native = provider === request.dialect;
-    const encoded = encodeBody(provider, request, upstreamModel, parsedArguments);
+    const encoded = encodeBody(provider, request, upstreamModel, parsedArguments, { thinkingCompat: target.thinkingCompat === true });
     const isPlan = route === "chatgpt-plan";
     const isStreamedUpstream = stream || isPlan || route === "codex" || route === "xai-grok";
     let effectiveTarget = target;
@@ -468,14 +470,14 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
       body = JSON.stringify(planBody(encoded));
     } else if (route === "codex") {
       body = JSON.stringify(codexBody(encoded));
-      if (target.account?.id && request.session?.digest && !target.vendorHeaders?.session_id) {
-        const sessionId = stableOAuthSessionId("codex", target.account.id, request.session.digest);
+      if (target.account?.id && request.keyId && request.session?.digest && !target.vendorHeaders?.session_id) {
+        const sessionId = stableOAuthSessionId("codex", target.account.id, request.keyId, request.session.digest);
         effectiveTarget = { ...target, vendorHeaders: { ...target.vendorHeaders, session_id: sessionId } };
       }
     } else if (route === "xai-grok") {
       body = JSON.stringify(xaiGrokBody(encoded));
     } else if (route === "claude-oauth") {
-      const claude = claudeOAuthBody(encoded, target.account?.meta, { accountId: target.account?.id, sessionDigest: request.session?.digest });
+      const claude = claudeOAuthBody(encoded, target.account?.meta, { accountId: target.account?.id, keyId: request.keyId, sessionDigest: request.session?.digest });
       body = claude.serialized;
       effectiveTarget = { ...target, vendorHeaders: { ...target.vendorHeaders, "x-claude-code-session-id": claude.sessionId } };
     } else {
@@ -557,16 +559,23 @@ function describe({ kind, status, category }: GatewayError): Failure {
   return { kind, status, code: category };
 }
 
-function encodeBody(provider: Dialect, { dialect, body, headers, beta, combo }: ClientRequest, upstreamModel: string, json: JsonWork): JsonObject {
+function encodeBody(provider: Dialect, { dialect, body, headers, beta, combo }: ClientRequest, upstreamModel: string, json: JsonWork, options?: EncodeOptions): JsonObject {
   if (provider === dialect) {
     dialect.checkNative(body);
+    if (combo && provider.protocol === "anthropic-messages") {
+      try {
+        return { ...stripUnsignedThinkingBlocks(body), model: upstreamModel };
+      } catch (error) {
+        throw asCandidateProblem(error);
+      }
+    }
     return { ...body, model: upstreamModel };
   }
   if (headers["anthropic-beta"] !== undefined) throw unsupportedParameter("anthropic-beta");
   if (beta) throw unsupportedParameter("beta");
-  if (!combo) return provider.encodeRequest(dialect.decodeRequest(body), upstreamModel, json);
+  if (!combo) return provider.encodeRequest(dialect.decodeRequest(body), upstreamModel, json, options);
   try {
-    return provider.encodeRequest(combo.core(), upstreamModel, json);
+    return provider.encodeRequest(combo.core(), upstreamModel, json, options);
   } catch (error) {
     // assertPortable() has found the form of the request sound, so another provider may well take it.
     throw asCandidateProblem(error);

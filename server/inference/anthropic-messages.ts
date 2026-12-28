@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
-  assertNotEmpty, checkContent, checkFunction, compactTexts, count, errorIn, finishCalls, isReasoningLevel, readText, readTexts, reasoningToBudget, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
-  type CoreEvent, type CoreFinish, type CoreReasoning, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type StreamDecoder, type StreamMonitor, type TextBlock, type ThinkingBlock, type ToolCall, type ToolResult,
+  assertNotEmpty, checkContent, checkFunction, compactTexts, count, errorIn, finishCalls, isReasoningLevel, readText, readTexts, reasoningToBudget, reasoningToEffort, refuseFields, shouldOmitThinking, sseMessage, textBlocks, ToolSequence, usageOf,
+  type CoreEvent, type CoreFinish, type CoreReasoning, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type ReasoningDisplay, type ReasoningLevel, type StreamDecoder, type StreamMonitor, type TextBlock, type ThinkingBlock, type ToolCall, type ToolResult,
 } from "./core.ts";
 import type { JsonWork, StreamState } from "./budget.ts";
 import { incompleteStream, invalidForProvider, invalidParameter, invalidResponse, unsupportedOutput, type GatewayError } from "./errors.ts";
@@ -32,9 +32,11 @@ export const anthropicMessages: Dialect = {
   encodeRequest,
   decodeResult,
 
-  encodeResult({ blocks, finish, truncated, usage }, model, _clientBody, json) {
+  encodeResult({ blocks, finish, truncated, usage }, model, clientBody, json) {
+    const omitThinking = shouldOmitThinking(clientBody);
+    const visible = omitThinking ? blocks.filter((block) => block.type !== "thinking") : blocks;
     // A call that was cut off has no valid input. The stop reason tells the client.
-    const content = (truncated ? blocks.slice(0, -1) : blocks).map((block) => {
+    const content = (truncated ? visible.slice(0, -1) : visible).map((block) => {
       if (block.type === "thinking") return { type: "thinking", thinking: block.text, signature: "" };
       if (block.type === "text") return { type: "text", text: block.text, citations: null };
       const input = json.parse(block.arguments);
@@ -45,7 +47,7 @@ export const anthropicMessages: Dialect = {
   },
 
   createDecoder: (state) => new MessagesDecoder(state),
-  createEncoder: (model) => createEncoder(model),
+  createEncoder: (model, clientBody) => createEncoder(model, clientBody),
 
   endingOf(body) {
     if (errorIn(body) !== null) return "failed";
@@ -206,6 +208,7 @@ function decodeRequest(body: JsonObject): CoreRequest {
   }
   const thinking = fields.section("thinking");
   let thinkingReasoning: CoreReasoning | undefined;
+  let thinkingDisplay: ReasoningDisplay | undefined;
   if (thinking) {
     const type = thinking.take("type");
     if (type === "disabled") {
@@ -214,11 +217,15 @@ function decodeRequest(body: JsonObject): CoreRequest {
       const budgetTokens = thinking.number("budget_tokens", { min: 1024, max: 100_000_000, integer: true });
       const display = thinking.optionalString("display");
       if (display !== undefined && display !== "summarized" && display !== "omitted") throw thinking.unsupported("display");
-      thinkingReasoning = budgetTokens !== undefined ? { mode: "budget", budgetTokens } : { mode: "auto" };
+      thinkingDisplay = display;
+      thinkingReasoning = budgetTokens !== undefined
+        ? { mode: "budget", budgetTokens, ...(display ? { display } : {}) }
+        : { mode: "auto", ...(display ? { display } : {}) };
     } else if (type === "adaptive") {
       const display = thinking.optionalString("display");
       if (display !== undefined && display !== "summarized" && display !== "omitted") throw thinking.unsupported("display");
-      thinkingReasoning = { mode: "auto" };
+      thinkingDisplay = display;
+      thinkingReasoning = { mode: "auto", ...(display ? { display } : {}) };
     } else {
       throw thinking.unsupported("type");
     }
@@ -235,7 +242,14 @@ function decodeRequest(body: JsonObject): CoreRequest {
     }
     outputConfig.finish();
   }
-  const reasoning = thinkingReasoning?.mode === "none" ? thinkingReasoning : (outputReasoning ?? thinkingReasoning);
+  const reasoning: CoreReasoning | undefined =
+    thinkingReasoning?.mode === "none"
+      ? thinkingReasoning
+      : outputReasoning
+        ? outputReasoning.mode === "none" || !thinkingDisplay
+          ? outputReasoning
+          : { ...outputReasoning, display: thinkingDisplay }
+        : thinkingReasoning;
   if (reasoning) request.reasoning = reasoning;
   fields.neutral("metadata", isEmpty);
   fields.finish();
@@ -339,21 +353,105 @@ function encodeRequest(request: CoreRequest, model: string, json: JsonWork): Jso
       }
     }
   }
-  const budget = request.reasoning === undefined ? undefined : reasoningToBudget(request.reasoning);
-  const maxTokens = budget !== undefined && budget !== null ? Math.max(request.maxTokens ?? DEFAULT_MAX_TOKENS, budget + 1024) : (request.maxTokens ?? DEFAULT_MAX_TOKENS);
+  const reasoningFields = encodeReasoningFields(request.reasoning, request.maxTokens, model);
   return {
     model,
-    max_tokens: maxTokens,
+    max_tokens: reasoningFields.maxTokens,
     messages,
     ...(system.length > 0 ? { system } : {}),
     ...(tools.length > 0 ? { tools } : {}),
     ...encodeToolChoice(request),
-    ...(budget === undefined ? {} : { thinking: budget === null ? { type: "disabled" } : { type: "enabled", budget_tokens: budget } }),
+    ...(reasoningFields.thinking ? { thinking: reasoningFields.thinking } : {}),
+    ...(reasoningFields.outputConfig ? { output_config: reasoningFields.outputConfig } : {}),
     ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
     ...(request.topP === undefined ? {} : { top_p: request.topP }),
     ...(request.stop === undefined ? {} : { stop_sequences: request.stop }),
     ...(request.stream ? { stream: true } : {}),
   };
+}
+
+/**
+ * Strips unsigned or empty-signature thinking blocks from assistant history
+ * without mutating the request body. Used on Combo native Anthropic passthrough
+ * after a cross-protocol fallback turn.
+ */
+export function stripUnsignedThinkingBlocks(body: JsonObject): JsonObject {
+  if (!Array.isArray(body.messages)) return body;
+  let changed = false;
+  const messages = (body.messages as unknown[]).map((entry) => {
+    if (!isObject(entry) || entry.role !== "assistant" || !Array.isArray(entry.content)) return entry;
+    const filtered = (entry.content as unknown[]).filter(
+      (block) => !(isObject(block) && block.type === "thinking" && (typeof block.signature !== "string" || block.signature === "")),
+    );
+    if (filtered.length === entry.content.length) return entry;
+    if (filtered.length === 0) throw invalidForProvider("messages", "assistant turn contains only unsigned thinking blocks");
+    changed = true;
+    return { ...entry, content: filtered };
+  });
+  return changed ? { ...body, messages } : body;
+}
+
+function classifyAnthropicThinkingModel(model: string): "adaptive-only" | "effort-compat" | "budget" {
+  const leaf = model.trim().toLowerCase().split("/").pop() ?? "";
+  if (/^claude-(?:opus|sonnet|haiku)-(?:4-[7-9]|4-\d{2,}|[5-9](?:-\d+)?)(?:$|-)/.test(leaf)) return "adaptive-only";
+  if (/^deepseek(?:$|-)/.test(leaf)) return "effort-compat";
+  return "budget";
+}
+
+function toAnthropicEffort(level: ReasoningLevel): "low" | "medium" | "high" | "max" {
+  if (level === "minimal") return "low";
+  if (level === "xhigh") return "max";
+  return level;
+}
+
+function encodeReasoningFields(
+  reasoning: CoreReasoning | undefined,
+  explicitMaxTokens: number | undefined,
+  model: string,
+): { maxTokens: number; thinking?: JsonObject; outputConfig?: JsonObject } {
+  const defaultMax = explicitMaxTokens ?? DEFAULT_MAX_TOKENS;
+  if (reasoning === undefined) return { maxTokens: defaultMax };
+  if (reasoning.mode === "none") return { maxTokens: defaultMax, thinking: { type: "disabled" } };
+  const displayField = reasoning.display ? { display: reasoning.display } : {};
+  const kind = classifyAnthropicThinkingModel(model);
+  if (kind === "adaptive-only") {
+    if (reasoning.mode === "budget") throw invalidForProvider("thinking.budget_tokens", "is not supported by adaptive-only Claude models");
+    return {
+      maxTokens: defaultMax,
+      thinking: { type: "adaptive", ...displayField },
+      ...(reasoning.mode === "level" ? { outputConfig: { effort: toAnthropicEffort(reasoning.level) } } : {}),
+    };
+  }
+  if (kind === "effort-compat") {
+    const effort =
+      reasoning.mode === "level"
+        ? toAnthropicEffort(reasoning.level)
+        : reasoning.mode === "budget"
+          ? toAnthropicEffort(reasoningToEffort(reasoning) as ReasoningLevel)
+          : undefined;
+    return {
+      maxTokens: defaultMax,
+      thinking: { type: "enabled", ...displayField },
+      ...(effort ? { outputConfig: { effort } } : {}),
+    };
+  }
+  const requestedBudget = reasoningToBudget(reasoning)!;
+  let maxTokens: number;
+  let budgetTokens: number;
+  if (explicitMaxTokens === undefined) {
+    maxTokens = Math.max(DEFAULT_MAX_TOKENS, requestedBudget + 1024);
+    budgetTokens = requestedBudget;
+  } else {
+    maxTokens = explicitMaxTokens;
+    if (explicitMaxTokens <= 1024) throw invalidForProvider("max_tokens", "must be greater than 1024 when extended thinking is enabled");
+    if (requestedBudget >= explicitMaxTokens) {
+      if (reasoning.mode === "budget") throw invalidForProvider("max_tokens", "must be greater than thinking.budget_tokens");
+      budgetTokens = explicitMaxTokens - 1;
+    } else {
+      budgetTokens = requestedBudget;
+    }
+  }
+  return { maxTokens, thinking: { type: "enabled", budget_tokens: budgetTokens, ...displayField } };
 }
 
 function encodeToolChoice({ toolChoice, parallelTools, tools }: CoreRequest): JsonObject {
@@ -495,7 +593,8 @@ class MessagesDecoder implements StreamDecoder {
   }
 }
 
-function createEncoder(model: string): (event: CoreEvent) => string {
+function createEncoder(model: string, clientBody: JsonObject): (event: CoreEvent) => string {
+  const omitThinking = shouldOmitThinking(clientBody);
   let started = false;
   let index = -1;
   let open: "thinking" | "text" | "tool" | null = null;
@@ -520,6 +619,7 @@ function createEncoder(model: string): (event: CoreEvent) => string {
   return (event) => {
     switch (event.type) {
       case "thinking":
+        if (omitThinking) return "";
         return (open === "thinking" ? "" : openBlock("thinking", { type: "thinking", thinking: "", signature: "" })) + send({ type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: event.text } });
       case "text":
         return (open === "text" ? "" : openBlock("text", { type: "text", text: "", citations: null })) + send({ type: "content_block_delta", index, delta: { type: "text_delta", text: event.text } });

@@ -1,8 +1,8 @@
 "use client";
 
 import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, KeyRound, Loader2, Pencil, Plus, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
-import { useState } from "react";
-import { FORMAT_LABELS, PROVIDER_LIMITS, type ConnectionTestResult, type HeaderMode, type Provider, type ProviderConnection } from "../shared/provider-types.ts";
+import { useRef, useState } from "react";
+import { FORMAT_LABELS, PROVIDER_LIMITS, suggestsThinkingCompat, type ConnectionTestResult, type HeaderMode, type Protocol, type Provider, type ProviderConnection } from "../shared/provider-types.ts";
 import { Dialog } from "./dialog.tsx";
 import { BaseUrlHint, FormatSelect } from "./provider-fields.tsx";
 import { ProviderModels } from "./provider-models.tsx";
@@ -155,6 +155,7 @@ function CustomProviderDetailsAndConnections({ provider, onChange }: EditorProps
       >
         <div className="flex flex-wrap items-center gap-100">
           <Badge tone={statusTone}>{statusLabel}</Badge>
+          {provider.format === "openai-chat" && provider.thinkingCompat && <Badge tone="neutral" dot={false}>Thinking compat</Badge>}
           <span className="text-body-sm text-ink-subtle tabular-nums">
             {provider.connections.length} {provider.connections.length === 1 ? "connection" : "connections"}
           </span>
@@ -293,8 +294,12 @@ function originOf(url: string): string | null {
 
 function EditProviderDialog({ provider, onChange, onClose }: EditorProps & { onClose(): void }) {
   const { busy, error, run } = useAction();
+  const [name, setName] = useState(provider.name);
+  const [format, setFormat] = useState<Protocol>(provider.format);
   const [baseUrl, setBaseUrl] = useState(provider.baseUrl);
   const [enabled, setEnabled] = useState(provider.enabled);
+  const [thinkingCompat, setThinkingCompat] = useState(provider.thinkingCompat);
+  const thinkingCompatTouched = useRef(false);
   const origin = originOf(baseUrl);
   const moved = origin !== null && origin !== originOf(provider.baseUrl);
 
@@ -308,9 +313,10 @@ function EditProviderDialog({ provider, onChange, onClose }: EditorProps & { onC
           const form = event.currentTarget;
           const basePayload = {
             name: formValue(form, "name"),
-            format: formValue(form, "format"),
+            format,
             baseUrl,
             enabled,
+            thinkingCompat: format === "openai-chat" ? thinkingCompat : false,
           };
           const payload = moved
             ? {
@@ -338,12 +344,39 @@ function EditProviderDialog({ provider, onChange, onClose }: EditorProps & { onC
           });
         }}
       >
-        <Field label="Provider name" name="name" defaultValue={provider.name} maxLength={80} autoComplete="off" required />
-        <FormatSelect value={provider.format} />
+        <Field label="Provider name" name="name" value={name} onChange={(event) => setName(event.target.value)} maxLength={80} autoComplete="off" required />
+        <FormatSelect
+          value={format}
+          onChange={(next) => {
+            if (next === "openai-chat" && format !== "openai-chat" && !thinkingCompatTouched.current) {
+              setThinkingCompat(suggestsThinkingCompat(baseUrl, name));
+            }
+            setFormat(next);
+          }}
+        />
         <div className="space-y-050">
           <Field label="Base URL" name="baseUrl" type="url" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} autoComplete="off" required />
           <BaseUrlHint />
         </div>
+        {format === "openai-chat" && (
+          <div className="space-y-050 rounded-md border border-line bg-surface-sunken px-150 py-100">
+            <div className="flex items-center justify-between gap-100">
+              <span className="text-body-md font-medium text-ink">Thinking history compatibility</span>
+              <Switch
+                ariaLabel="Thinking history compatibility"
+                checked={thinkingCompat}
+                disabled={busy}
+                onChange={(next) => {
+                  thinkingCompatTouched.current = true;
+                  setThinkingCompat(next);
+                }}
+              />
+            </div>
+            <p className="text-body-sm text-ink-subtle">
+              Echo <code>reasoning_content</code> on assistant tool-call history during cross-protocol translation. Enabled automatically for DeepSeek, Kimi, GLM, and MiniMax; leave off for strict OpenAI endpoints.
+            </p>
+          </div>
+        )}
         <div className="flex items-center justify-between rounded-md border border-line bg-surface-sunken px-150 py-100">
           <span className="text-body-md font-medium text-ink">Provider enabled</span>
           <Switch ariaLabel="Provider enabled" checked={enabled} disabled={busy} onChange={setEnabled} />

@@ -466,7 +466,7 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
       };
     }
     const native = provider === request.dialect;
-    const encoded = encodeBody(provider, request, upstreamModel, parsedArguments, { thinkingCompat: target.thinkingCompat === true });
+    const encoded = encodeBody(provider, request, upstreamModel, parsedArguments, { thinkingCompat: target.thinkingCompat === true, baseUrl: target.baseUrl.href });
     const isPlan = route === "chatgpt-plan";
     const isStreamedUpstream = stream || isPlan || route === "codex" || route === "xai-grok";
     let effectiveTarget = target;
@@ -576,7 +576,7 @@ function encodeBody(provider: Dialect, { dialect, body, headers, beta, combo }: 
     }
     if (combo && provider.protocol === "openai-chat" && options?.thinkingCompat === true) {
       try {
-        checkNativeThinkingCompat(body);
+        checkNativeThinkingCompat(body, upstreamModel, options?.baseUrl);
       } catch (error) {
         throw asCandidateProblem(error);
       }

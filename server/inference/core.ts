@@ -23,6 +23,7 @@ export type CoreReasoning =
 
 export interface EncodeOptions {
   thinkingCompat?: boolean;
+  baseUrl?: string;
 }
 
 export function shouldOmitThinking(clientBody: JsonObject): boolean {

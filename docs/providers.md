@@ -128,21 +128,23 @@ Any of the three client protocols works with any of the three provider formats, 
 | Text, system instructions before the conversation | yes |
 | Function tools, tool choice, parallel tool setting, `strict` | yes |
 | Tool calls and text results, with streamed arguments | yes, when calls arrive one after another |
+| Readable thinking and reasoning output (`thinking` blocks, `reasoning_content` / `reasoning` alias, Responses `reasoning` summary/text) | yes, in single responses and streams; signatures and encrypted blobs stay provider-bound |
+| Reasoning settings (`reasoning_effort`, Responses `reasoning`, Anthropic `thinking` / `output_config.effort`) | yes; Anthropic `max_tokens` is raised above `budget_tokens` when needed |
 | Output limit, `temperature`, `top_p` | yes; `temperature` above 1 is refused for Anthropic providers |
 | Stop sequences | yes, except to Responses providers |
-| Finish reasons and token usage | yes; see below |
+| Finish reasons and token usage (including reasoning tokens) | yes; see below |
 | Errors before and during a stream, cancellation | yes |
 | Images, audio, documents, citations | refused |
-| Reasoning or thinking settings, and answers with readable reasoning | refused |
 | Structured output, log probabilities, seeds, penalties | refused |
 | Server and custom tools, native web search | refused |
-| Prompt cache markers, metadata, `anthropic-beta` | refused |
+| Client prompt cache markers, metadata, `anthropic-beta` | refused |
 | Tool results marked as errors (`is_error`) | refused |
-| History items of a Responses client with the status `in_progress` or `incomplete` | refused |
+| History items of a Responses client with the status `in_progress` or `incomplete`, or encrypted reasoning items | refused |
 
 "Refused" means status 400 that names the field, or status 502 if the provider's answer cannot be expressed. Nothing is left out silently, with these documented exceptions:
 
-- Thinking and reasoning blocks **without readable text** are skipped. Current models return them by default. The model does not get them back in the next turn.
+- Thinking and reasoning blocks **without readable text** are skipped, and readable reasoning blocks in **outbound cross-protocol assistant history** are omitted so target APIs never reject foreign or unsigned thinking state.
+- Cross-protocol `OpenAI -> Anthropic` requests deterministically attach standard 5-minute `cache_control: { type: "ephemeral" }` breakpoints at the end of `system`, the end of `tools`, and the last non-empty block of the penultimate history message (at most 3 breakpoints). Same-protocol `Anthropic -> Anthropic` requests keep the client's `cache_control` markers untouched.
 - A Chat Completions or Responses client that sets no output limit gets `max_tokens: 8192` from an Anthropic provider, which requires one. A cut-off answer is reported as such.
 - The stop sequence that ended an answer is not reported to Messages clients.
 - To Responses providers, `store: false` is always sent, and tools are non-strict unless the client says otherwise. In the other direction, a Responses client that leaves out `strict` does not get the schema enforcement that OpenAI applies by default; send `strict: true` to ask for it.

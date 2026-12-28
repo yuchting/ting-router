@@ -136,7 +136,7 @@ test("a failed, empty, partial or unsupported answer removes nothing and creates
   const partial = (await refresh(first)).json;
   assert.deepEqual([partial.outcome, partial.found, partial.added], ["partial", 1, 1]);
   assert.deepEqual(await aliases(), [...IDS, "gpt-new"].map((id) => `codex/${id}`).sort());
-  assert.deepEqual((await admin.send("GET", "/api/combos")).json.combos[0].candidates[0], { modelId: model.id, alias: model.alias, provider: model.provider, state: "available" });
+  assert.deepEqual((await admin.send("GET", "/api/combos")).json.combos[0].candidates[0], { modelId: model.id, alias: model.alias, provider: model.provider, format: model.format, state: "available" });
 });
 
 test("names that are taken keep their owner, and chosen names are kept", async () => {

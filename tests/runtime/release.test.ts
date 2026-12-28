@@ -168,7 +168,7 @@ test("options that a provider format or this server cannot honor are refused by 
     [() => chat("via-openai-responses", { stop: ["x"] }), 400, /stop/],
     [() => chat("via-openai-chat", { base_url: "https://elsewhere.example" }), 400, /base_url/],
     [() => openai.responses.create({ model: "via-openai-responses", input: "hi", previous_response_id: "resp_1" }), 400, /previous_response_id/],
-    [() => anthropic.messages.create({ model: "via-openai-chat", max_tokens: 2048, messages, thinking: { type: "enabled", budget_tokens: 1024 } }), 400, /thinking/],
+    [() => anthropic.messages.create({ model: "via-openai-chat", max_tokens: 2048, messages, top_k: 5 } as Anthropic.MessageCreateParamsNonStreaming), 400, /top_k/],
     [() => chat("unknown-model", {}), 404, /unknown-model/],
     // Wrong options of the client itself.
     [() => new OpenAI({ apiKey: secret, baseURL: base(), maxRetries: 0 }).chat.completions.create({ model: "my-model", messages }), 404, /Not found/],

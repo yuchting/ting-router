@@ -70,3 +70,49 @@ test("Google Cloud Code encoder and decoders handle Antigravity envelope, JSON, 
     { type: "finish", finish: "stop", usage: { input: 4, output: 2 }, truncated: false },
   ]);
 });
+
+test("Google translators preserve thought parts as thinking and skip thinking blocks in assistant history", () => {
+  const withThinking: CoreRequest = {
+    ...sampleRequest,
+    reasoning: { mode: "level", level: "low" },
+    turns: [
+      { role: "user", blocks: [{ type: "text", text: "Weather?" }] },
+      { role: "assistant", blocks: [{ type: "thinking", text: "checking tool" }, { type: "tool_call", id: "c1", name: "get_weather", arguments: '{"city":"Paris"}' }] },
+      { role: "tool", blocks: [{ type: "tool_result", id: "c1", texts: ["Sunny"] }] },
+    ],
+  };
+
+  const cloudEncoded = encodeCloudCodeBody(withThinking, "gemini-3-flash-preview", { projectId: "proj-1", antigravity: false });
+  const cloudInner = cloudEncoded.request as { contents: { role: string; parts: object[] }[]; generationConfig: { thinkingConfig?: object } };
+  assert.deepEqual(cloudInner.generationConfig.thinkingConfig, { thinkingBudget: 2048, includeThoughts: true });
+  assert.deepEqual(cloudInner.contents[1]!.parts, [{ functionCall: { id: "c1", name: "get_weather", args: { city: "Paris" } } }]);
+
+  const cloudNone = encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "none" } }, "gemini-3-flash-preview", { projectId: "proj-1", antigravity: false });
+  assert.deepEqual((cloudNone.request as { generationConfig: { thinkingConfig?: object } }).generationConfig.thinkingConfig, { thinkingBudget: 0, includeThoughts: false });
+
+  const cloudResult = decodeCloudCodeResult({
+    response: {
+      candidates: [{ content: { parts: [{ thought: true, text: "First " }, { thought: true, text: "thought." }, { text: "Answer." }] }, finishReason: "STOP" }],
+      usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 4, thoughtsTokenCount: 2 },
+    },
+  });
+  assert.deepEqual(cloudResult.blocks, [
+    { type: "thinking", text: "First thought." },
+    { type: "text", text: "Answer." },
+  ]);
+
+  const decoder = new CloudCodeEventDecoder();
+  const sseEvents = [
+    ...decoder.step({ event: null, data: "" }, { response: { candidates: [{ content: { parts: [{ thought: true, text: "Thinking..." }] } }] } }),
+    ...decoder.step({ event: null, data: "" }, { response: { candidates: [{ content: { parts: [{ text: "Done." }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 2 } } }),
+  ];
+  assert.deepEqual(sseEvents, [
+    { type: "thinking", text: "Thinking..." },
+    { type: "text", text: "Done." },
+    { type: "finish", finish: "stop", usage: { input: 4, output: 2 }, truncated: false },
+  ]);
+
+  const interactionsEncoded = encodeInteractionsBody(withThinking, "models/gemini-4-hydrogen");
+  const interactionsInput = interactionsEncoded.input as { type: string }[];
+  assert.deepEqual(interactionsInput.map((item) => item.type), ["user_input", "function_call", "function_result"]);
+});

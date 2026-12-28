@@ -6,12 +6,53 @@ import type { Protocol } from "../../shared/provider-types.ts";
 // The small common subset used only to translate between two different
 // protocols. Same-protocol traffic never passes through these types.
 
+export type ThinkingBlock = { type: "thinking"; text: string };
 export type TextBlock = { type: "text"; text: string };
 /** Arguments are the JSON text exactly as the model or client wrote it. */
 export type ToolCall = { type: "tool_call"; id: string; name: string; arguments: string };
 export type ToolResult = { type: "tool_result"; id: string; texts: string[] };
 
-export type CoreTurn = { role: "assistant"; blocks: (TextBlock | ToolCall)[] } | { role: "user"; blocks: TextBlock[] } | { role: "tool"; blocks: ToolResult[] };
+export const REASONING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ReasoningLevel = (typeof REASONING_LEVELS)[number];
+export type CoreReasoning =
+  | { mode: "none" }
+  | { mode: "auto" }
+  | { mode: "level"; level: ReasoningLevel }
+  | { mode: "budget"; budgetTokens: number };
+
+export const LEVEL_TO_BUDGET: Record<ReasoningLevel, number> = { minimal: 1024, low: 2048, medium: 8192, high: 16384, xhigh: 32768, max: 32768 };
+
+export function isReasoningLevel(value: unknown): value is ReasoningLevel {
+  return typeof value === "string" && (REASONING_LEVELS as readonly string[]).includes(value);
+}
+
+export function reasoningToBudget(reasoning: CoreReasoning): number | null {
+  switch (reasoning.mode) {
+    case "none":
+      return null;
+    case "auto":
+      return 8192;
+    case "level":
+      return LEVEL_TO_BUDGET[reasoning.level];
+    case "budget":
+      return Math.max(1024, reasoning.budgetTokens);
+  }
+}
+
+export function reasoningToEffort(reasoning: CoreReasoning): "none" | ReasoningLevel {
+  switch (reasoning.mode) {
+    case "none":
+      return "none";
+    case "auto":
+      return "medium";
+    case "level":
+      return reasoning.level;
+    case "budget":
+      return reasoning.budgetTokens <= 1536 ? "minimal" : reasoning.budgetTokens <= 4096 ? "low" : reasoning.budgetTokens <= 16384 ? "medium" : "high";
+  }
+}
+
+export type CoreTurn = { role: "assistant"; blocks: (ThinkingBlock | TextBlock | ToolCall)[] } | { role: "user"; blocks: TextBlock[] } | { role: "tool"; blocks: ToolResult[] };
 
 export interface CoreTool {
   name: string;
@@ -33,6 +74,7 @@ export interface CoreRequest {
   temperature?: number | undefined;
   topP?: number | undefined;
   stop?: string[] | undefined;
+  reasoning?: CoreReasoning | undefined;
 }
 
 export type CoreFinish = "stop" | "length" | "tool_calls" | "refusal";
@@ -47,7 +89,7 @@ export interface CoreUsage {
 }
 
 export interface CoreResult {
-  blocks: (TextBlock | ToolCall)[];
+  blocks: (ThinkingBlock | TextBlock | ToolCall)[];
   finish: CoreFinish;
   /** The last block is a tool call that the provider could not finish. */
   truncated: boolean;
@@ -56,6 +98,7 @@ export interface CoreResult {
 
 /** Decoders emit tool events strictly in order: each call is complete before anything else starts. */
 export type CoreEvent =
+  | { type: "thinking"; text: string }
   | { type: "text"; text: string }
   | { type: "tool_start"; index: number; id: string; name: string }
   | { type: "tool_arguments"; index: number; text: string }
@@ -275,6 +318,10 @@ export class ToolSequence {
     if (this.unfinished) return;
     this.state.free(this.args.length);
     this.args = "";
+  }
+
+  thinking(text: string): CoreEvent[] {
+    return text === "" ? [] : [...this.settle(), { type: "thinking", text }];
   }
 
   text(text: string): CoreEvent[] {

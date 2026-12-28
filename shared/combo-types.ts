@@ -1,3 +1,5 @@
+import type { Protocol } from "./provider-types.ts";
+
 export const COMBO_LIMITS = { combos: 200, candidates: 16 } as const;
 /** Archived profiles count until nothing refers to them any more. */
 export const MODIFIER_LIMITS = { profiles: 200, revisions: 500, rules: 32, rulesBytes: 16 * 1024 } as const;
@@ -15,6 +17,7 @@ export interface CandidateView {
   /** Null for a removed model. */
   alias: string | null;
   provider: string | null;
+  format: Protocol | null;
   state: CandidateState;
 }
 
@@ -22,6 +25,8 @@ export interface Combo {
   id: string;
   alias: string;
   enabled: boolean;
+  /** When true, candidates matching the client protocol are tried first in configured order. */
+  preferMatchingProtocol: boolean;
   /** In the order in which they are tried. */
   candidates: CandidateView[];
   profileId: string | null;
@@ -36,6 +41,7 @@ export interface SelectableModel {
   id: string;
   alias: string;
   provider: string;
+  format: Protocol;
   /** Name of the account that the provider uses, or null if it has an API key or none. */
   account: string | null;
   enabled: boolean;

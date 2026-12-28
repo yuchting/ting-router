@@ -80,6 +80,7 @@ Built-in names are marked as such. Whether an account can use each of them is no
 ## Security and transport guarantees
 
 - Every outbound OAuth, discovery, profile, onboarding, token refresh, revocation, inference, model discovery, and quota request routes through `Egress.request(...)`, honoring the configured SOCKS5 or HTTPS proxy without direct fallback.
+- OAuth request shaping and fingerprint headers apply strictly on OAuth vendor routes (`claude-oauth`, `codex`, `google-ai-ultra`, `google-antigravity`, `xai-grok`) and never touch Custom Providers. When a downstream client session is recognized, `claude-oauth` and `codex` derive deterministic per-account, per-session UUIDs (and `claude-oauth` uses a deterministic account-scoped fallback `device_id`) to keep prompt-cache affinity stable across turns.
 - Redirects are never followed. Discovery endpoints are restricted to HTTPS and the vendor's allowed host suffixes (`x.ai` / `.x.ai`). Copilot inference origins are restricted to the trusted Copilot origin allowlist.
 - Tokens, DPoP private keys (`dpopJwk`), device IDs, and provider-specific metadata are stored encrypted inside `accounts.credential`, bound to account ID, vendor ID, and issuer.
 - Backups omit account sign-ins (`STRIP_SIGN_INS`) so restored instances never reuse rotated single-use refresh tokens.

@@ -104,11 +104,13 @@ const TRANSLATED: Record<Protocol, object> = {
     ...chatRequest, model: "real-model",
   },
   "anthropic-messages": {
-    ...messagesRequest, model: "real-model", temperature: 0.5, top_p: 0.9, system: [{ type: "text", text: "Be brief." }],
+    ...messagesRequest, model: "real-model", temperature: 0.5, top_p: 0.9, system: [{ type: "text", text: "Be brief.", cache_control: { type: "ephemeral" } }],
     messages: [
-      { role: "user", content: [{ type: "text", text: "Weather in Paris?" }] }, messagesRequest.messages[1],
+      { role: "user", content: [{ type: "text", text: "Weather in Paris?" }] },
+      { role: "assistant", content: [{ type: "text", text: "Checking." }, { type: "tool_use", id: "call_1", name: "get_weather", input: { city: "Paris" }, cache_control: { type: "ephemeral" } }] },
       { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: "18C" }, { type: "text", text: "And Rome?" }] },
     ],
+    tools: [{ name: "get_weather", description: DESCRIPTION, input_schema: SCHEMA, cache_control: { type: "ephemeral" } }],
   },
   "openai-responses": {
     model: "real-model", store: false,
@@ -156,23 +158,23 @@ test("features without an exact equivalent are refused by name in every cross-pr
   const chat = (message: object) => ({ messages: [message] });
   const unsupported: Record<Protocol, [string, object][]> = {
     "openai-chat": [
-      ["n", { n: 2 }], ["seed", { seed: 1 }], ["reasoning_effort", { reasoning_effort: "low" }], ["response_format", { response_format: { type: "json_object" } }], ["logprobs", { logprobs: true }],
+      ["n", { n: 2 }], ["seed", { seed: 1 }], ["response_format", { response_format: { type: "json_object" } }], ["logprobs", { logprobs: true }],
       ["store", { store: true }], ["metadata", { metadata: { a: "b" } }], ["user", { user: "u" }], ["frequency_penalty", { frequency_penalty: 1 }], ["web_search_options", { web_search_options: {} }], ["vendor_option", { vendor_option: 1 }],
       ["messages[0].content[0].type", chat({ role: "user", content: [{ type: "image_url", image_url: { url: "https://x" } }] })], ["messages[0].role", chat({ role: "function", name: "f", content: "x" })],
       ["messages[1].role", { messages: [{ role: "user", content: "a" }, { role: "system", content: "late" }] }], ["messages[0].name", chat({ role: "user", name: "n", content: "a" })],
-      ["messages[0].reasoning_content", chat({ role: "assistant", content: "a", reasoning_content: "r" })], ["tools[0].type", { tools: [{ type: "custom", custom: { name: "x" } }] }],
+      ["messages[0].audio", chat({ role: "assistant", content: "a", audio: { id: "aud_1" } })], ["tools[0].type", { tools: [{ type: "custom", custom: { name: "x" } }] }],
     ],
     "anthropic-messages": [
-      ["top_k", { top_k: 5 }], ["thinking", { thinking: { type: "enabled", budget_tokens: 1024 } }], ["metadata", { metadata: { user_id: "u" } }], ["output_config", { output_config: { effort: "low" } }], ["container", { container: "c" }],
+      ["top_k", { top_k: 5 }], ["metadata", { metadata: { user_id: "u" } }], ["output_config.format", { output_config: { format: { type: "json_schema" } } }], ["container", { container: "c" }],
       ["system[0].cache_control", { system: [{ type: "text", text: "s", cache_control: { type: "ephemeral" } }] }], ["tools[0].type", { tools: [{ type: "web_search_20250305", name: "web_search" }] }],
       ["messages[0].content[0].type", chat({ role: "user", content: [{ type: "image", source: { type: "url", url: "https://x" } }] })],
       ["messages[0].content[0].is_error", chat({ role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: "x", is_error: true }] })],
-      ["messages[0].content[0].type", chat({ role: "assistant", content: [{ type: "thinking", thinking: "t", signature: "s" }] })],
+      ["messages[0].content[0].type", chat({ role: "user", content: [{ type: "thinking", thinking: "t", signature: "s" }] })],
       ["messages[0].content[1]", chat({ role: "user", content: [{ type: "text", text: "a" }, { type: "tool_result", tool_use_id: "a", content: "x" }] })],
     ],
     "openai-responses": [
-      ["reasoning", { reasoning: { effort: "low" } }], ["include", { include: ["reasoning.encrypted_content"] }], ["text.format.type", { text: { format: { type: "json_object" } } }], ["store", { store: true }], ["truncation", { truncation: "auto" }],
-      ["previous_response_id", { previous_response_id: "r" }], ["tools[0].type", { tools: [{ type: "web_search" }] }], ["input[0].type", { input: [{ type: "reasoning", id: "r", summary: [] }] }],
+      ["include", { include: ["reasoning.encrypted_content"] }], ["text.format.type", { text: { format: { type: "json_object" } } }], ["store", { store: true }], ["truncation", { truncation: "auto" }],
+      ["previous_response_id", { previous_response_id: "r" }], ["tools[0].type", { tools: [{ type: "web_search" }] }], ["input[0].encrypted_content", { input: [{ type: "reasoning", id: "r", summary: [], encrypted_content: "opaque" }] }],
       ["input[0].content[0].type", { input: [{ role: "user", content: [{ type: "input_image", image_url: "https://x" }] }] }], ["max_tool_calls", { max_tool_calls: 1 }], ["metadata", { metadata: { a: "b" } }],
     ],
   };
@@ -269,11 +271,10 @@ test("finish reasons map in both directions", async () => {
 
 test("provider output that the client protocol cannot carry is an error, not a gap", async () => {
   const cases: [Protocol, object, string[]][] = [
-    ["openai-chat", { ...TOOL_ANSWER["openai-chat"].body, choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "x", reasoning_content: "hidden" } }] }, [chatChunk({ reasoning_content: "hidden" })]],
+    ["openai-chat", { ...TOOL_ANSWER["openai-chat"].body, choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "x", audio: { id: "aud_1" } } }] }, [chatChunk({ audio: { id: "aud_1" } })]],
     ["openai-chat", { ...TOOL_ANSWER["openai-chat"].body, choices: [] }, [chatChunk({}, null, { choices: [{ index: 1, delta: { content: "x" }, finish_reason: null }] })]],
-    ["anthropic-messages", { ...TOOL_ANSWER["anthropic-messages"].body, content: [{ type: "thinking", thinking: "t", signature: "s" }] }, [named({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "t" } } as never)]],
+    ["anthropic-messages", { ...TOOL_ANSWER["anthropic-messages"].body, content: [{ type: "server_tool_use", id: "s", name: "web_search", input: {} }] }, [named({ type: "content_block_start", index: 0, content_block: { type: "server_tool_use", id: "s", name: "web_search", input: {} } } as never)]],
     ["openai-responses", { ...TOOL_ANSWER["openai-responses"].body, output: [{ type: "web_search_call", id: "w", status: "completed" }] }, [named({ type: "response.output_item.added", output_index: 0, item: { type: "web_search_call", id: "w" } } as never)]],
-    ["openai-responses", { ...TOOL_ANSWER["openai-responses"].body, output: [{ type: "reasoning", id: "r", summary: [{ type: "summary_text", text: "s" }] }] }, [named({ type: "response.reasoning_summary_text.delta", output_index: 0, delta: "s" } as never)]],
   ];
   for (const [format, body, events] of cases) {
     for (const client of PROTOCOLS.filter((protocol) => protocol !== format)) {
@@ -287,6 +288,197 @@ test("provider output that the client protocol cannot carry is an error, not a g
       assert.match(streamed.message, /cannot be expressed/);
     }
   }
+});
+
+test("readable thinking and reasoning translate bidirectionally across all cross-protocol pairs", async () => {
+  const upstreamBody: Record<Protocol, object> = {
+    "anthropic-messages": {
+      id: "msg_think", type: "message", role: "assistant", model: "deepseek-flash",
+      content: [{ type: "thinking", thinking: "step 1", signature: "sig_1" }, { type: "text", text: "Hello!" }],
+      stop_reason: "end_turn", stop_sequence: null,
+      usage: { input_tokens: 31, output_tokens: 39, output_tokens_details: { thinking_tokens: 18 } },
+    },
+    "openai-chat": {
+      id: "chatcmpl_think", object: "chat.completion", created: 1, model: "deepseek-flash",
+      choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", reasoning_content: "step 1", content: "Hello!" } }],
+      usage: { prompt_tokens: 31, completion_tokens: 39, total_tokens: 70, completion_tokens_details: { reasoning_tokens: 18 } },
+    },
+    "openai-responses": {
+      id: "resp_think", object: "response", created_at: 1, model: "deepseek-flash", status: "completed", incomplete_details: null, error: null,
+      output: [
+        { id: "rs_1", type: "reasoning", status: "completed", summary: [{ type: "summary_text", text: "step 1" }] },
+        { id: "msg_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello!", annotations: [] }] },
+      ],
+      usage: { input_tokens: 31, output_tokens: 39, total_tokens: 70, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 18 } },
+    },
+  };
+  const upstreamEvents: Record<Protocol, string[]> = {
+    "anthropic-messages": [
+      named({ type: "message_start", message: { id: "msg_t", type: "message", role: "assistant", model: "deepseek-flash", content: [], stop_reason: null, usage: { input_tokens: 31, output_tokens: 0 } } } as never),
+      named({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } } as never),
+      named({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "step " } } as never),
+      named({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "1" } } as never),
+      named({ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig_1" } } as never),
+      named({ type: "content_block_stop", index: 0 } as never),
+      named({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } } as never),
+      named({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "Hello!" } } as never),
+      named({ type: "content_block_stop", index: 1 } as never),
+      named({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { input_tokens: 31, output_tokens: 39, output_tokens_details: { thinking_tokens: 18 } } } as never),
+      named({ type: "message_stop" } as never),
+    ],
+    "openai-chat": [
+      chatChunk({ role: "assistant", reasoning_content: "step " }),
+      chatChunk({ reasoning: "1" }),
+      chatChunk({ content: "Hello!" }),
+      chatChunk({}, "stop", { usage: { prompt_tokens: 31, completion_tokens: 39, total_tokens: 70, completion_tokens_details: { reasoning_tokens: 18 } } }),
+      data("[DONE]"),
+    ],
+    "openai-responses": [
+      named({ type: "response.created", response: { id: "resp_t", status: "in_progress", output: [] } } as never),
+      named({ type: "response.output_item.added", output_index: 0, item: { id: "rs_1", type: "reasoning", status: "in_progress", summary: [] } } as never),
+      named({ type: "response.reasoning_summary_part.added", output_index: 0, summary_index: 0, part: { type: "summary_text", text: "" } } as never),
+      named({ type: "response.reasoning_summary_text.delta", output_index: 0, summary_index: 0, delta: "step " } as never),
+      named({ type: "response.reasoning_text.delta", output_index: 0, content_index: 0, delta: "1" } as never),
+      named({ type: "response.output_item.done", output_index: 0, item: { id: "rs_1", type: "reasoning", status: "completed", summary: [{ type: "summary_text", text: "step " }], content: [{ type: "reasoning_text", text: "1" }] } } as never),
+      named({ type: "response.output_item.added", output_index: 1, item: { id: "msg_1", type: "message", role: "assistant", status: "in_progress", content: [] } } as never),
+      named({ type: "response.output_text.delta", output_index: 1, content_index: 0, delta: "Hello!", logprobs: [] } as never),
+      named({ type: "response.output_item.done", output_index: 1, item: { id: "msg_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello!", annotations: [] }] } } as never),
+      named({ type: "response.completed", response: { id: "resp_t", status: "completed", output: [], usage: { input_tokens: 31, output_tokens: 39, total_tokens: 70, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 18 } } } } as never),
+    ],
+  };
+
+  for (const [client, format] of CROSS) {
+    for (const stream of [false, true]) {
+      setup.upstream.reply = stream ? sse(upstreamEvents[format]) : json(upstreamBody[format]);
+      const label = `${client} via ${format} (${stream ? "stream" : "single"})`;
+      if (client === "openai-chat") {
+        if (!stream) {
+          const body = (await (await setup.post(client, minimal(client, format))).json()) as any;
+          assert.equal(body.choices[0].message.reasoning_content, "step 1", label);
+          assert.equal(body.choices[0].message.content, "Hello!", label);
+          assert.equal(body.usage.completion_tokens_details.reasoning_tokens, 18, label);
+        } else {
+          const completion = await openai.chat.completions.stream({ model: `via-${format}`, messages: [{ role: "user", content: "hi" }], stream_options: { include_usage: true } }).finalChatCompletion();
+          const raw = await (await setup.post(client, minimal(client, format, { stream: true, stream_options: { include_usage: true } }))).text();
+          assert.equal(completion.choices[0]!.message.content, "Hello!", label);
+          assert.match(raw, /"reasoning_content":"step "/, label);
+          assert.match(raw, /"reasoning_tokens":18/, label);
+        }
+      } else if (client === "anthropic-messages") {
+        const message = stream
+          ? await anthropic.messages.stream({ model: `via-${format}`, max_tokens: 64, messages: [{ role: "user", content: "hi" }] }).finalMessage()
+          : await anthropic.messages.create({ model: `via-${format}`, max_tokens: 64, messages: [{ role: "user", content: "hi" }] });
+        const thinking = message.content.flatMap((block) => (block.type === "thinking" ? [block.thinking] : [])).join("");
+        const text = message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
+        assert.equal(thinking, "step 1", label);
+        assert.equal(text, "Hello!", label);
+      } else {
+        const response = stream
+          ? await openai.responses.stream({ model: `via-${format}`, input: "hi" }).finalResponse()
+          : await openai.responses.create({ model: `via-${format}`, input: "hi" });
+        const thinking = response.output.flatMap((item) => (item.type === "reasoning" ? item.summary.map((s) => s.text) : [])).join("");
+        assert.equal(thinking, "step 1", label);
+        assert.equal(response.output_text, "Hello!", label);
+        assert.equal(response.usage?.output_tokens_details.reasoning_tokens, 18, label);
+      }
+    }
+  }
+});
+
+test("reasoning configuration and multi-turn thinking history translate safely across protocols", async () => {
+  setup.upstream.reply = json(TOOL_ANSWER["anthropic-messages"].body);
+  assert.equal((await setup.post("openai-chat", minimal("openai-chat", "anthropic-messages", { reasoning_effort: "low", max_tokens: 512 }))).status, 200);
+  assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "enabled", budget_tokens: 2048 });
+  assert.equal(setup.upstream.requests.at(-1)!.body.max_tokens, 3072, "max_tokens is raised above budget_tokens");
+
+  assert.equal((await setup.post("openai-chat", minimal("openai-chat", "anthropic-messages", { reasoning_effort: "none" }))).status, 200);
+  assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "disabled" });
+
+  assert.equal((await setup.post("openai-responses", minimal("openai-responses", "anthropic-messages", { reasoning: { effort: "low", summary: "auto" } }))).status, 200);
+  assert.deepEqual(setup.upstream.requests.at(-1)!.body.thinking, { type: "enabled", budget_tokens: 2048 });
+
+  setup.upstream.reply = json(TOOL_ANSWER["openai-chat"].body);
+  assert.equal((await setup.post("anthropic-messages", minimal("anthropic-messages", "openai-chat", { thinking: { type: "enabled", budget_tokens: 2048 } }))).status, 200);
+  assert.equal(setup.upstream.requests.at(-1)!.body.reasoning_effort, "low");
+
+  assert.equal((await setup.post("anthropic-messages", minimal("anthropic-messages", "openai-chat", { thinking: { type: "disabled" } }))).status, 200);
+  assert.equal(setup.upstream.requests.at(-1)!.body.reasoning_effort, "none");
+
+  assert.equal((await setup.post("anthropic-messages", minimal("anthropic-messages", "openai-chat", { thinking: { type: "adaptive" }, output_config: { effort: "high" } }))).status, 200);
+  assert.equal(setup.upstream.requests.at(-1)!.body.reasoning_effort, "high");
+
+  setup.upstream.reply = json(TOOL_ANSWER["openai-responses"].body);
+  assert.equal((await setup.post("anthropic-messages", minimal("anthropic-messages", "openai-responses", { thinking: { type: "enabled", budget_tokens: 2048 } }))).status, 200);
+  assert.deepEqual(setup.upstream.requests.at(-1)!.body.reasoning, { effort: "low", summary: "auto" });
+
+  // Cross-provider thinking history is accepted and omitted outbound so unsigned foreign blocks never trigger 400.
+  setup.upstream.reply = json(TOOL_ANSWER["anthropic-messages"].body);
+  assert.equal((await setup.post("openai-chat", minimal("openai-chat", "anthropic-messages", {
+    messages: [{ role: "user", content: "q1" }, { role: "assistant", reasoning_content: "old thought", content: "a1" }, { role: "user", content: "q2" }],
+  }))).status, 200);
+  assert.deepEqual(setup.upstream.requests.at(-1)!.body.messages, [
+    { role: "user", content: [{ type: "text", text: "q1" }] },
+    { role: "assistant", content: [{ type: "text", text: "a1", cache_control: { type: "ephemeral" } }] },
+    { role: "user", content: [{ type: "text", text: "q2" }] },
+  ]);
+
+  setup.upstream.reply = json(TOOL_ANSWER["openai-chat"].body);
+  assert.equal((await setup.post("anthropic-messages", minimal("anthropic-messages", "openai-chat", {
+    messages: [{ role: "user", content: "q1" }, { role: "assistant", content: [{ type: "thinking", thinking: "old thought", signature: "sig" }, { type: "text", text: "a1" }] }, { role: "user", content: "q2" }],
+  }))).status, 200);
+  assert.deepEqual(setup.upstream.requests.at(-1)!.body.messages, [
+    { role: "user", content: "q1" },
+    { role: "assistant", content: "a1" },
+    { role: "user", content: "q2" },
+  ]);
+
+  setup.upstream.reply = json(TOOL_ANSWER["openai-chat"].body);
+  assert.equal((await setup.post("openai-responses", minimal("openai-responses", "openai-chat", {
+    input: [{ role: "user", content: "q1" }, { type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "old thought" }] }, { role: "assistant", content: "a1" }, { role: "user", content: "q2" }],
+  }))).status, 200);
+  assert.deepEqual(setup.upstream.requests.at(-1)!.body.messages, [
+    { role: "user", content: "q1" },
+    { role: "assistant", content: "a1" },
+    { role: "user", content: "q2" },
+  ]);
+});
+
+test("cross-protocol OpenAI to Anthropic attaches deterministic 5m cache_control while same-protocol and Custom Providers stay clean", async () => {
+  setup.upstream.reply = json(TOOL_ANSWER["anthropic-messages"].body);
+  const turn1 = {
+    tools: [{ type: "function", function: { name: "f", parameters: SCHEMA } }],
+    messages: [{ role: "system", content: "Sys." }, { role: "user", content: "u1" }],
+  };
+  const turn2 = {
+    tools: turn1.tools,
+    messages: [...turn1.messages, { role: "assistant", content: "a1" }, { role: "user", content: "u2" }],
+  };
+  assert.equal((await setup.post("openai-chat", minimal("openai-chat", "anthropic-messages", turn1))).status, 200);
+  const req1 = setup.upstream.requests.at(-1)!;
+  assert.deepEqual(req1.body.system, [{ type: "text", text: "Sys.", cache_control: { type: "ephemeral" } }]);
+  assert.deepEqual(req1.body.tools[0].cache_control, { type: "ephemeral" });
+  assert.equal(req1.body.messages[0].content[0].cache_control, undefined);
+  assert.equal(req1.body.metadata, undefined);
+  assert.equal(req1.headers["x-claude-code-session-id"], undefined);
+  assert.equal(req1.headers["session_id"], undefined);
+
+  assert.equal((await setup.post("openai-chat", minimal("openai-chat", "anthropic-messages", turn2))).status, 200);
+  const req2 = setup.upstream.requests.at(-1)!;
+  assert.deepEqual(req2.body.system, req1.body.system);
+  assert.deepEqual(req2.body.tools, req1.body.tools);
+  assert.deepEqual(req2.body.messages[0], req1.body.messages[0]);
+  assert.deepEqual(req2.body.messages[1].content[0].cache_control, { type: "ephemeral" });
+  assert.equal(req2.body.messages[2].content[0].cache_control, undefined);
+
+  // Same-protocol Anthropic preserves client cache_control verbatim.
+  const nativeBody = {
+    system: [{ type: "text", text: "Sys.", cache_control: { type: "ephemeral", ttl: "1h" } }],
+    messages: [{ role: "user", content: [{ type: "text", text: "u1" }] }],
+  };
+  assert.equal((await setup.post("anthropic-messages", minimal("anthropic-messages", "anthropic-messages", nativeBody))).status, 200);
+  assert.deepEqual(setup.upstream.requests.at(-1)!.body.system, nativeBody.system);
+  assert.equal(setup.upstream.requests.at(-1)!.body.metadata, undefined);
+  assert.equal(setup.upstream.requests.at(-1)!.headers["x-claude-code-session-id"], undefined);
 });
 
 test("parallel tool calls, repeated tool metadata and late usage are assembled", async () => {
@@ -336,7 +528,7 @@ test("a tool call cut off by the output limit is reported as the limit", async (
 });
 
 test("a permanent translation failure is not repeated by the SDK", async () => {
-  setup.upstream.reply = json({ ...TOOL_ANSWER["openai-chat"].body, choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "x", reasoning_content: "r" } }] });
+  setup.upstream.reply = json({ ...TOOL_ANSWER["openai-chat"].body, choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "x", audio: { id: "aud_1" } } }] });
   const before = setup.upstream.requests.length;
   const retrying = new Anthropic({ apiKey: setup.secret, baseURL: setup.ting.origin });
   await assert.rejects(retrying.messages.create({ model: "via-openai-chat", max_tokens: 9, messages: [{ role: "user", content: "x" }] }), Anthropic.InternalServerError);

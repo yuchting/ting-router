@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { CoreEvent, CoreFinish, CoreRequest, CoreResult, CoreUsage, StreamMessage } from "./core.ts";
+import { reasoningToBudget, type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreUsage, type StreamMessage } from "./core.ts";
 import { incompleteStream, invalidResponse } from "./errors.ts";
 import { isObject, type JsonObject } from "./json.ts";
 
@@ -28,6 +28,7 @@ export function encodeCloudCodeBody(request: CoreRequest, model: string, options
     } else if (turn.role === "assistant") {
       const parts: JsonObject[] = [];
       for (const block of turn.blocks) {
+        if (block.type === "thinking") continue;
         if (block.type === "text") {
           parts.push({ text: block.text });
         } else {
@@ -78,6 +79,12 @@ export function encodeCloudCodeBody(request: CoreRequest, model: string, options
   if (request.temperature !== undefined) generationConfig.temperature = request.temperature;
   if (request.topP !== undefined) generationConfig.topP = request.topP;
   if (request.stop && request.stop.length > 0) generationConfig.stopSequences = [...request.stop];
+  if (request.reasoning !== undefined) {
+    generationConfig.thinkingConfig =
+      request.reasoning.mode === "none"
+        ? { thinkingBudget: 0, includeThoughts: false }
+        : { thinkingBudget: reasoningToBudget(request.reasoning) ?? -1, includeThoughts: true };
+  }
   if (Object.keys(generationConfig).length > 0) inner.generationConfig = generationConfig;
 
   return {
@@ -117,7 +124,11 @@ export function decodeCloudCodeResult(body: JsonObject): CoreResult {
   let sawTools = false;
   for (const part of parts) {
     if (!isObject(part)) continue;
-    if (typeof part.text === "string" && part.thought !== true && part.text.length > 0) {
+    if (typeof part.text === "string" && part.thought === true && part.text.length > 0) {
+      const last = blocks.at(-1);
+      if (last?.type === "thinking") last.text += part.text;
+      else blocks.push({ type: "thinking", text: part.text });
+    } else if (typeof part.text === "string" && part.thought !== true && part.text.length > 0) {
       const last = blocks.at(-1);
       if (last?.type === "text") last.text += part.text;
       else blocks.push({ type: "text", text: part.text });
@@ -152,7 +163,9 @@ export class CloudCodeEventDecoder {
       const parts = Array.isArray(content?.parts) ? content.parts : [];
       for (const part of parts) {
         if (!isObject(part)) continue;
-        if (typeof part.text === "string" && part.thought !== true && part.text.length > 0) {
+        if (typeof part.text === "string" && part.thought === true && part.text.length > 0) {
+          events.push({ type: "thinking", text: part.text });
+        } else if (typeof part.text === "string" && part.thought !== true && part.text.length > 0) {
           events.push({ type: "text", text: part.text });
         } else if (isObject(part.functionCall) && typeof part.functionCall.name === "string") {
           const toolIndex = this.nextToolIndex++;

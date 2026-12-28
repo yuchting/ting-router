@@ -5,7 +5,7 @@ This document describes the internal architecture, module ownership, storage con
 ## Runtime and scope boundaries
 
 - **Execution model**: Single-process Node.js 24 LTS (`>= 24.12.0`) `node:http` server (`server/main.ts`) wrapping a Next.js 16 App Router console (`app/`, `components/`), backed by local SQLite (`node:sqlite`). It is designed for one persistent local disk per instance, not Edge runtimes, ephemeral serverless filesystems, or multi-replica shared SQLite.
-- **Combo scope**: Combos are strictly ordered fallback (`Fallback — try in order`). Nested Combos, round-robin/load balancing, Smart/Fusion routing, and vision or audio conversion adapters are out of scope. Native fields supported by same-protocol providers pass through unchanged.
+- **Combo scope**: Combos are ordered fallback (`Fallback — try in order`) with an optional per-Combo **Prefer matching protocol** switch (default off; stable partition preferring matching-protocol candidates in configured order). Nested Combos, round-robin/load balancing, Smart/Fusion routing, and vision or audio conversion adapters are out of scope. Native fields supported by same-protocol providers pass through unchanged.
 - **Context Modifier scope**: The profile CRUD, immutable revision history, per-session binding, rule interface, audit hooks, and single-pass execution chain are implemented. This release ships no built-in compression strategies; RTK, Caveman, Ponytail, and REA are not ported.
 - **System scope**: The console covers Settings, Pricing, and Console Log. SSO, global routing strategies, proxy pools, CLI tool managers, media providers, skills, and multi-tenant billing are out of scope.
 

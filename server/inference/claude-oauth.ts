@@ -129,13 +129,39 @@ function hasBillingBlock(system: unknown): boolean {
   return false;
 }
 
+/** Computes a deterministic RFC 4122 v4 UUID from namespace, account ID, and session digest. */
+export function stableOAuthSessionId(namespace: string, accountId: string, sessionDigest: Buffer): string {
+  const bytes = Buffer.from(createHash("sha256").update(JSON.stringify([namespace, accountId])).update(sessionDigest).digest());
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.subarray(0, 16).toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/** Computes a deterministic 64-hex device ID for an OAuth account when none is stored. */
+export function stableClaudeDeviceId(accountId: string): string {
+  return createHash("sha256").update(`claude-oauth-device:${accountId}`, "utf8").digest("hex");
+}
+
 /**
  * Adds Claude Code OAuth metadata.user_id and the signed x-anthropic-billing-header
  * system block to an Anthropic Messages body.
  */
-export function claudeOAuthBody(body: JsonObject, meta?: GrantMeta): { serialized: string; sessionId: string } {
-  const sessionId = randomUUID();
-  const deviceId = meta?.claudeDeviceId && /^[0-9a-f]{64}$/.test(meta.claudeDeviceId) ? meta.claudeDeviceId : randomBytes(32).toString("hex");
+export function claudeOAuthBody(
+  body: JsonObject,
+  meta?: GrantMeta,
+  options?: { accountId?: string | undefined; sessionDigest?: Buffer | undefined },
+): { serialized: string; sessionId: string } {
+  const sessionId =
+    options?.accountId && options?.sessionDigest
+      ? stableOAuthSessionId("claude-oauth", options.accountId, options.sessionDigest)
+      : randomUUID();
+  const deviceId =
+    meta?.claudeDeviceId && /^[0-9a-f]{64}$/.test(meta.claudeDeviceId)
+      ? meta.claudeDeviceId
+      : options?.accountId
+        ? stableClaudeDeviceId(options.accountId)
+        : randomBytes(32).toString("hex");
   const accountUuid = meta?.claudeAccountUuid ?? "";
   const existingMetadata = isObject(body.metadata) ? body.metadata : {};
   const userIdJson = JSON.stringify({ device_id: deviceId, account_uuid: accountUuid, session_id: sessionId });

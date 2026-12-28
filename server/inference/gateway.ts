@@ -27,7 +27,7 @@ import { accountBound, asCandidateProblem, busy, canceledByProvider, GatewayErro
 import { CLOUDCODE_GENERATE_ENDPOINT, CLOUDCODE_STREAM_ENDPOINT, CloudCodeEventDecoder, decodeCloudCodeResult, encodeCloudCodeBody } from "./google-cloudcode.ts";
 import { collectInteractionsResult, encodeInteractionsBody, INTERACTIONS_ENDPOINT, InteractionsEventDecoder } from "./google-interactions.ts";
 import { isObject, JSON_LIMITS, type JsonObject } from "./json.ts";
-import { openaiChat } from "./openai-chat.ts";
+import { checkNativeThinkingCompat, openaiChat } from "./openai-chat.ts";
 import { openaiResponses } from "./openai-responses.ts";
 import { closeBody, isComment, readMessages, release } from "./sse.ts";
 import { notify, type AttemptRecord, type DetailCapture, type Failure, type InferenceHooks, type RequestRecord } from "./telemetry.ts";
@@ -570,6 +570,13 @@ function encodeBody(provider: Dialect, { dialect, body, headers, beta, combo }: 
     if (combo && provider.protocol === "anthropic-messages") {
       try {
         return { ...stripUnsignedThinkingBlocks(body), model: upstreamModel };
+      } catch (error) {
+        throw asCandidateProblem(error);
+      }
+    }
+    if (combo && provider.protocol === "openai-chat" && options?.thinkingCompat === true) {
+      try {
+        checkNativeThinkingCompat(body);
       } catch (error) {
         throw asCandidateProblem(error);
       }

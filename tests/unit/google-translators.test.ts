@@ -144,7 +144,7 @@ test("Google translators preserve thought parts as thinking and skip thinking bl
     thinking_summaries: "auto",
   });
 
-  const cloudOmitted = encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "level", level: "medium", display: "omitted" } }, "gemini-3-flash-preview", { projectId: "proj-1", antigravity: false });
+  const cloudOmitted = encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "level", level: "medium" }, reasoningDisplay: "omitted" }, "gemini-3-flash-preview", { projectId: "proj-1", antigravity: false });
   assert.deepEqual((cloudOmitted.request as { generationConfig: { thinkingConfig?: object } }).generationConfig.thinkingConfig, { thinkingLevel: "MEDIUM", includeThoughts: false });
 
   // Gemini 4 Hydrogen rejects minimal/none; supports xhigh.
@@ -156,7 +156,7 @@ test("Google translators preserve thought parts as thinking and skip thinking bl
     () => encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "minimal" } }, "models/gemini-4-hydrogen"),
     (error: { status?: number }) => error.status === 400,
   );
-  const ultraHydrogenMax = encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "max", display: "omitted" } }, "models/gemini-4-hydrogen");
+  const ultraHydrogenMax = encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "max" }, reasoningDisplay: "omitted" }, "models/gemini-4-hydrogen");
   assert.equal((ultraHydrogenMax.generation_config as Record<string, unknown>).thinking_level, "xhigh");
   assert.equal((ultraHydrogenMax.generation_config as Record<string, unknown>).thinking_summaries, "none");
 
@@ -180,6 +180,56 @@ test("Google translators preserve thought parts as thinking and skip thinking bl
   const ultraAuto = encodeInteractionsBody({ ...withThinking, reasoning: { mode: "auto" } }, "models/gemini-4-hydrogen");
   assert.equal((ultraAuto.generation_config as Record<string, unknown>).thinking_level, undefined);
   assert.equal((ultraAuto.generation_config as Record<string, unknown>).thinking_summaries, "auto");
+
+  // Gemini 2.5 Flash-Lite / Flash / Pro budget bounds clamp levels and reject out-of-range explicit budgets.
+  const cfg = (body: Record<string, unknown>) => (body.request as { generationConfig: { thinkingConfig: Record<string, unknown> } }).generationConfig.thinkingConfig;
+  assert.equal(cfg(encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "level", level: "xhigh" } }, "gemini-2.5-flash-lite", { projectId: "proj-1", antigravity: false })).thinkingBudget, 24576);
+  assert.equal(cfg(encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "budget", budgetTokens: 512 } }, "gemini-2.5-flash-lite", { projectId: "proj-1", antigravity: false })).thinkingBudget, 512);
+  assert.equal(cfg(encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "auto" } }, "gemini-2.5-flash-lite", { projectId: "proj-1", antigravity: false })).thinkingBudget, -1);
+  for (const badBudget of [256, 32768]) {
+    assert.throws(
+      () => encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "budget", budgetTokens: badBudget } }, "gemini-2.5-flash-lite", { projectId: "proj-1", antigravity: false }),
+      (error: { status?: number }) => error.status === 400,
+    );
+  }
+  assert.equal(cfg(encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "level", level: "xhigh" } }, "gemini-2.5-flash", { projectId: "proj-1", antigravity: false })).thinkingBudget, 24576);
+  assert.throws(
+    () => encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "budget", budgetTokens: 32768 } }, "gemini-2.5-flash", { projectId: "proj-1", antigravity: false }),
+    (error: { status?: number }) => error.status === 400,
+  );
+  assert.equal(cfg(encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "level", level: "xhigh" } }, "gemini-2.5-pro", { projectId: "proj-1", antigravity: false })).thinkingBudget, 32768);
+  for (const badBudget of [64, 40000]) {
+    assert.throws(
+      () => encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "budget", budgetTokens: badBudget } }, "gemini-2.5-pro", { projectId: "proj-1", antigravity: false }),
+      (error: { status?: number }) => error.status === 400,
+    );
+  }
+
+  // Gemini Helium supports all 5 levels including minimal and xhigh.
+  assert.deepEqual(cfg(encodeCloudCodeBody({ ...withThinking, reasoning: { mode: "level", level: "xhigh" } }, "gemini-helium", { projectId: "proj-1", antigravity: false })), { thinkingLevel: "XHIGH", includeThoughts: true });
+  assert.equal((encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "xhigh" } }, "models/gemini-helium").generation_config as Record<string, unknown>).thinking_level, "xhigh");
+  assert.equal((encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "minimal" } }, "models/gemini-helium").generation_config as Record<string, unknown>).thinking_level, "minimal");
+  assert.equal((encodeInteractionsBody({ ...withThinking, reasoning: { mode: "none" } }, "models/gemini-helium").generation_config as Record<string, unknown>).thinking_level, "minimal");
+
+  // Gemini 3.0 Pro (preview) supports only low and high; rejects medium. Gemini 3.1 Pro supports medium.
+  assert.equal((encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "low" } }, "models/gemini-3-pro-preview").generation_config as Record<string, unknown>).thinking_level, "low");
+  assert.equal((encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "high" } }, "models/gemini-3-pro-preview").generation_config as Record<string, unknown>).thinking_level, "high");
+  assert.throws(
+    () => encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "medium" } }, "models/gemini-3-pro-preview"),
+    (error: { status?: number }) => error.status === 400,
+  );
+  assert.throws(
+    () => encodeInteractionsBody({ ...withThinking, reasoning: { mode: "budget", budgetTokens: 8192 } }, "models/gemini-3-pro-preview"),
+    (error: { status?: number }) => error.status === 400,
+  );
+  assert.equal((encodeInteractionsBody({ ...withThinking, reasoning: { mode: "level", level: "medium" } }, "models/gemini-3.1-pro-preview").generation_config as Record<string, unknown>).thinking_level, "medium");
+
+  // reasoningDisplay alone sets summary visibility without forcing thinkingLevel or thinkingBudget.
+  const displayOnlyInteractions = encodeInteractionsBody({ ...sampleRequest, reasoningDisplay: "omitted" }, "models/gemini-4-hydrogen").generation_config as Record<string, unknown>;
+  assert.equal(displayOnlyInteractions.thinking_level, undefined);
+  assert.equal(displayOnlyInteractions.thinking_summaries, "none");
+  const displayOnlyCloud = cfg(encodeCloudCodeBody({ ...sampleRequest, reasoningDisplay: "omitted" }, "gemini-2.5-flash-lite", { projectId: "proj-1", antigravity: false }));
+  assert.deepEqual(displayOnlyCloud, { includeThoughts: false });
 });
 
 test("Google Interactions decoder and collectInteractionsResult handle thought_summary, lazy deltas, and thought_signature", async () => {

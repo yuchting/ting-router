@@ -219,13 +219,13 @@ function decodeRequest(body: JsonObject): CoreRequest {
       if (display !== undefined && display !== "summarized" && display !== "omitted") throw thinking.unsupported("display");
       thinkingDisplay = display;
       thinkingReasoning = budgetTokens !== undefined
-        ? { mode: "budget", budgetTokens, ...(display ? { display } : {}) }
-        : { mode: "auto", ...(display ? { display } : {}) };
+        ? { mode: "budget", budgetTokens }
+        : { mode: "auto" };
     } else if (type === "adaptive") {
       const display = thinking.optionalString("display");
       if (display !== undefined && display !== "summarized" && display !== "omitted") throw thinking.unsupported("display");
       thinkingDisplay = display;
-      thinkingReasoning = { mode: "auto", ...(display ? { display } : {}) };
+      thinkingReasoning = { mode: "auto" };
     } else {
       throw thinking.unsupported("type");
     }
@@ -245,12 +245,9 @@ function decodeRequest(body: JsonObject): CoreRequest {
   const reasoning: CoreReasoning | undefined =
     thinkingReasoning?.mode === "none"
       ? thinkingReasoning
-      : outputReasoning
-        ? outputReasoning.mode === "none" || !thinkingDisplay
-          ? outputReasoning
-          : { ...outputReasoning, display: thinkingDisplay }
-        : thinkingReasoning;
+      : outputReasoning ?? thinkingReasoning;
   if (reasoning) request.reasoning = reasoning;
+  if (thinkingDisplay && reasoning?.mode !== "none") request.reasoningDisplay = thinkingDisplay;
   fields.neutral("metadata", isEmpty);
   fields.finish();
   return request;
@@ -353,7 +350,7 @@ function encodeRequest(request: CoreRequest, model: string, json: JsonWork): Jso
       }
     }
   }
-  const reasoningFields = encodeReasoningFields(request.reasoning, request.maxTokens, model);
+  const reasoningFields = encodeReasoningFields(request.reasoning, request.reasoningDisplay, request.maxTokens, model);
   return {
     model,
     max_tokens: reasoningFields.maxTokens,
@@ -386,23 +383,45 @@ function startsWithSignedThinking(blocks: readonly unknown[]): boolean {
   );
 }
 
+interface MergedRawTurn {
+  role: string;
+  entries: unknown[];
+  hasToolResult: boolean;
+  hasToolUse: boolean;
+}
+
 /**
  * Strips unsigned or empty-signature thinking blocks from assistant history
  * without mutating the request body. Used on Combo native Anthropic passthrough
- * after a cross-protocol fallback turn. In manual thinking mode, refuses an
- * active tool-use continuation whose assistant turn lacks a leading signed
- * thinking block so Combo skips the candidate instead of sending 400.
+ * after a cross-protocol fallback turn. Adjacent same-role messages are merged
+ * into logical turns first to match Anthropic semantics. In manual thinking
+ * mode, refuses an active tool-use continuation whose assistant turn lacks a
+ * leading signed thinking block so Combo skips the candidate instead of sending 400.
  */
 export function stripUnsignedThinkingBlocks(body: JsonObject): JsonObject {
   if (!Array.isArray(body.messages)) return body;
   const rawMessages = body.messages as unknown[];
+  const turns: MergedRawTurn[] = [];
+  for (const entry of rawMessages) {
+    const role = isObject(entry) && typeof entry.role === "string" ? entry.role : "";
+    const toolResult = isToolResultMessage(entry);
+    const toolUse = hasToolUseBlock(entry);
+    const prev = turns.at(-1);
+    if (role !== "" && prev && prev.role === role) {
+      prev.entries.push(entry);
+      prev.hasToolResult ||= toolResult;
+      prev.hasToolUse ||= toolUse;
+    } else {
+      turns.push({ role, entries: [entry], hasToolResult: toolResult, hasToolUse: toolUse });
+    }
+  }
   const manualThinking = isObject(body.thinking) && body.thinking.type === "enabled";
   let activeToolLoopStart = -1;
-  if (manualThinking && rawMessages.length > 0 && (isToolResultMessage(rawMessages.at(-1)) || hasToolUseBlock(rawMessages.at(-1)))) {
-    activeToolLoopStart = rawMessages.length - 1;
+  if (manualThinking && turns.length > 0 && (turns.at(-1)!.hasToolResult || turns.at(-1)!.hasToolUse)) {
+    activeToolLoopStart = turns.length - 1;
     while (activeToolLoopStart > 0) {
-      const prev = rawMessages[activeToolLoopStart - 1];
-      if ((isObject(prev) && prev.role === "assistant") || isToolResultMessage(prev)) {
+      const prev = turns[activeToolLoopStart - 1]!;
+      if (prev.role === "assistant" || prev.hasToolResult) {
         activeToolLoopStart -= 1;
       } else {
         break;
@@ -410,27 +429,40 @@ export function stripUnsignedThinkingBlocks(body: JsonObject): JsonObject {
     }
   }
   let changed = false;
-  const messages = rawMessages.map((entry, idx) => {
-    const inActiveToolLoop = manualThinking && activeToolLoopStart !== -1 && idx >= activeToolLoopStart;
-    if (!isObject(entry) || entry.role !== "assistant") return entry;
-    if (!Array.isArray(entry.content)) {
-      if (inActiveToolLoop) {
-        throw invalidForProvider("messages", "manual thinking requires a signed thinking block on the active tool-use assistant turn");
-      }
-      return entry;
+  const outputMessages: unknown[] = [];
+  for (let turnIdx = 0; turnIdx < turns.length; turnIdx++) {
+    const turn = turns[turnIdx]!;
+    if (turn.role !== "assistant") {
+      outputMessages.push(...turn.entries);
+      continue;
     }
-    const filtered = (entry.content as unknown[]).filter(
-      (block) => !(isObject(block) && block.type === "thinking" && (typeof block.signature !== "string" || block.signature === "")),
-    );
-    if (filtered.length === 0) throw invalidForProvider("messages", "assistant turn contains only unsigned thinking blocks");
-    if (inActiveToolLoop && !startsWithSignedThinking(filtered)) {
+    const inActiveToolLoop = manualThinking && activeToolLoopStart !== -1 && turnIdx >= activeToolLoopStart;
+    const turnSurvivingBlocks: unknown[] = [];
+    for (const entry of turn.entries) {
+      if (!isObject(entry) || !Array.isArray(entry.content)) {
+        outputMessages.push(entry);
+        turnSurvivingBlocks.push({ type: "non_thinking" });
+        continue;
+      }
+      const filtered = (entry.content as unknown[]).filter(
+        (block) => !(isObject(block) && block.type === "thinking" && (typeof block.signature !== "string" || block.signature === "")),
+      );
+      if (filtered.length !== entry.content.length) changed = true;
+      if (filtered.length === 0) {
+        changed = true;
+        continue;
+      }
+      turnSurvivingBlocks.push(...filtered);
+      outputMessages.push(filtered.length === entry.content.length ? entry : { ...entry, content: filtered });
+    }
+    if (turnSurvivingBlocks.length === 0) {
+      throw invalidForProvider("messages", "assistant turn contains only unsigned thinking blocks");
+    }
+    if (inActiveToolLoop && !startsWithSignedThinking(turnSurvivingBlocks)) {
       throw invalidForProvider("messages", "manual thinking requires a signed thinking block on the active tool-use assistant turn");
     }
-    if (filtered.length === entry.content.length) return entry;
-    changed = true;
-    return { ...entry, content: filtered };
-  });
-  return changed ? { ...body, messages } : body;
+  }
+  return changed ? { ...body, messages: outputMessages } : body;
 }
 
 type AnthropicThinkingModel =
@@ -462,6 +494,7 @@ function toAnthropicEffort(level: ReasoningLevel): "low" | "medium" | "high" | "
 
 function encodeReasoningFields(
   reasoning: CoreReasoning | undefined,
+  reasoningDisplay: ReasoningDisplay | undefined,
   explicitMaxTokens: number | undefined,
   model: string,
 ): { maxTokens: number; thinking?: JsonObject; outputConfig?: JsonObject } {
@@ -474,7 +507,7 @@ function encodeReasoningFields(
     }
     return { maxTokens: defaultMax, thinking: { type: "disabled" } };
   }
-  const displayField = reasoning.display ? { display: reasoning.display } : {};
+  const displayField = reasoningDisplay ? { display: reasoningDisplay } : {};
   if (modelInfo.kind === "adaptive-only") {
     if (reasoning.mode === "budget") throw invalidForProvider("thinking.budget_tokens", "is not supported by adaptive-only Claude models");
     return {
@@ -492,7 +525,7 @@ function encodeReasoningFields(
           : undefined;
     return {
       maxTokens: defaultMax,
-      thinking: { type: "enabled", ...displayField },
+      thinking: { type: "enabled" },
       ...(effort ? { outputConfig: { effort } } : {}),
     };
   }

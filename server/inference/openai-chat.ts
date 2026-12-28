@@ -364,6 +364,33 @@ function decodeStop(fields: Fields): string[] | undefined {
   return stop.length > 0 ? stop : undefined;
 }
 
+/**
+ * Validates native OpenAI Chat requests sent through a Combo to a
+ * thinking-compatible provider (for example DeepSeek, Kimi, GLM, or MiniMax).
+ * When tools are present and thinking is not explicitly disabled, every
+ * assistant message must carry real non-empty reasoning_content history so
+ * Combo can skip incompatible candidates pre-outbound instead of hitting 400.
+ */
+export function checkNativeThinkingCompat(body: JsonObject): void {
+  if (!Array.isArray(body.tools) || body.tools.length === 0) return;
+  const thinkingDisabled =
+    body.reasoning_effort === "none" ||
+    (isObject(body.thinking) && body.thinking.type === "disabled") ||
+    body.enable_thinking === false ||
+    (isObject(body.chat_template_kwargs) && body.chat_template_kwargs.enable_thinking === false);
+  if (thinkingDisabled) return;
+  if (!Array.isArray(body.messages)) return;
+  for (const entry of body.messages as unknown[]) {
+    if (!isObject(entry) || entry.role !== "assistant") continue;
+    if (typeof entry.reasoning_content !== "string" || entry.reasoning_content.trim() === "") {
+      throw invalidForProvider(
+        "messages",
+        "thinking-compatible OpenAI Chat provider requires assistant reasoning_content history when tools are present and thinking is not disabled",
+      );
+    }
+  }
+}
+
 function encodeRequest(request: CoreRequest, model: string, _json: JsonWork, options?: EncodeOptions): JsonObject {
   const thinkingCompat = options?.thinkingCompat === true;
   const thinkingMayBeActive = request.reasoning?.mode !== "none";

@@ -1,7 +1,7 @@
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import {
-  assertNotEmpty, checkContent, checkFunction, checkToolChoice, compactTexts, count, errorIn, finishCalls, isReasoningLevel, readText, readTexts, reasoningToEffort, refuseFields, shouldOmitThinking, sseMessage, textBlocks, ToolSequence, usageOf,
-  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type ReasoningDisplay, type StreamDecoder, type StreamMonitor, type ThinkingBlock,
+  assertNotEmpty, checkContent, checkFunction, checkToolChoice, compactTexts, count, errorIn, finishCalls, isReasoningLevel, readText, readTexts, reasoningToEffort, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
+  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type StreamDecoder, type StreamMonitor, type ThinkingBlock,
 } from "./core.ts";
 import type { JsonWork, StreamState } from "./budget.ts";
 import { incompleteStream, invalidParameter, invalidResponse, unsupportedOutput, unsupportedParameter } from "./errors.ts";
@@ -11,6 +11,13 @@ import { providerFailure } from "../provider-client.ts";
 
 /** Each needs a stored response, a stored prompt or later retrieval, which belong to one provider account. */
 const STATEFUL_FIELDS = ["previous_response_id", "conversation", "prompt", "background_options"];
+const SUMMARY_VALUES = new Set<unknown>(["auto", "concise", "detailed"]);
+
+function wantsResponsesSummary(clientBody: JsonObject): boolean {
+  if (!isObject(clientBody.reasoning)) return false;
+  const raw = clientBody.reasoning.summary !== undefined ? clientBody.reasoning.summary : clientBody.reasoning.generate_summary;
+  return SUMMARY_VALUES.has(raw);
+}
 
 export const openaiResponses: Dialect = {
   protocol: "openai-responses",
@@ -33,8 +40,8 @@ export const openaiResponses: Dialect = {
   decodeResult,
 
   encodeResult({ blocks, finish, truncated, usage }, model, clientBody) {
-    const omitThinking = shouldOmitThinking(clientBody);
-    const visible = omitThinking ? blocks.filter((block) => block.type !== "thinking") : blocks;
+    const includeSummary = wantsResponsesSummary(clientBody);
+    const visible = includeSummary ? blocks : blocks.filter((block) => block.type !== "thinking");
     const output = visible.map((block, index) =>
       block.type === "thinking"
         ? reasoningItem(block.text)
@@ -248,20 +255,24 @@ function decodeRequest(body: JsonObject): CoreRequest {
   const reasoningSection = fields.section("reasoning");
   if (reasoningSection) {
     const effort = reasoningSection.optionalString("effort");
-    const rawSummary = reasoningSection.take("summary");
-    reasoningSection.optionalString("generate_summary");
+    const rawSummary = reasoningSection.takeRaw("summary");
+    const rawGenerateSummary = reasoningSection.takeRaw("generate_summary");
     reasoningSection.finish();
-    let display: ReasoningDisplay | undefined;
-    if (rawSummary === null) display = "omitted";
-    else if (rawSummary === "auto" || rawSummary === "concise" || rawSummary === "detailed") display = "summarized";
-    else if (rawSummary !== undefined) throw invalidParameter("reasoning.summary", 'must be "auto", "concise", "detailed", or null');
+    if (rawSummary !== undefined && rawSummary !== null && !SUMMARY_VALUES.has(rawSummary)) {
+      throw invalidParameter("reasoning.summary", 'must be "auto", "concise", "detailed", or null');
+    }
+    if (rawGenerateSummary !== undefined && rawGenerateSummary !== null && !SUMMARY_VALUES.has(rawGenerateSummary)) {
+      throw invalidParameter("reasoning.generate_summary", 'must be "auto", "concise", "detailed", or null');
+    }
+    const summaryValue = rawSummary !== undefined ? rawSummary : rawGenerateSummary;
     if (effort === "none") request.reasoning = { mode: "none" };
     else if (effort !== undefined) {
       if (!isReasoningLevel(effort)) throw invalidParameter("reasoning.effort", 'must be "none", "minimal", "low", "medium", "high", "xhigh", or "max"');
-      request.reasoning = { mode: "level", level: effort, ...(display ? { display } : {}) };
-    } else if (display === "summarized") {
-      request.reasoning = { mode: "auto", display };
+      request.reasoning = { mode: "level", level: effort };
     }
+    if (summaryValue === null) request.reasoningDisplay = "omitted";
+    else if (SUMMARY_VALUES.has(summaryValue)) request.reasoningDisplay = "summarized";
+    else if (effort !== undefined && effort !== "none") request.reasoningDisplay = "omitted";
   }
   fields.neutral("store", (value) => value === false);
   fields.neutral("background", (value) => value === false);
@@ -350,6 +361,16 @@ function encodeRequest(request: CoreRequest, model: string): JsonObject {
     );
   });
   const { toolChoice } = request;
+  const reasoningPayload =
+    request.reasoning === undefined
+      ? request.reasoningDisplay === "summarized"
+        ? { reasoning: { summary: "auto" } }
+        : {}
+      : request.reasoning.mode === "none"
+        ? { reasoning: { effort: "none" } }
+        : request.reasoningDisplay === "omitted"
+          ? { reasoning: { effort: reasoningToEffort(request.reasoning) } }
+          : { reasoning: { effort: reasoningToEffort(request.reasoning), summary: "auto" } };
   return {
     model,
     input: [...(request.system.length > 0 ? [message("system", compactTexts(request.system, "input_text"))] : []), ...input],
@@ -359,13 +380,7 @@ function encodeRequest(request: CoreRequest, model: string): JsonObject {
     ...(request.tools.length > 0 ? { tools: request.tools.map((tool) => ({ type: "function", ...tool, strict: tool.strict ?? false })) } : {}),
     ...(toolChoice === undefined ? {} : { tool_choice: typeof toolChoice === "string" ? toolChoice : { type: "function", ...toolChoice } }),
     ...(request.parallelTools === undefined ? {} : { parallel_tool_calls: request.parallelTools }),
-    ...(request.reasoning === undefined
-      ? {}
-      : request.reasoning.mode === "none"
-        ? { reasoning: { effort: "none" } }
-        : request.reasoning.display === "omitted"
-          ? { reasoning: { effort: reasoningToEffort(request.reasoning) } }
-          : { reasoning: { effort: reasoningToEffort(request.reasoning), summary: "auto" } }),
+    ...reasoningPayload,
     ...(request.maxTokens === undefined ? {} : { max_output_tokens: request.maxTokens }),
     ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
     ...(request.topP === undefined ? {} : { top_p: request.topP }),
@@ -769,7 +784,7 @@ function isReasoningTextPart(part: unknown): part is JsonObject & { type: "reaso
 }
 
 function createEncoder(model: string, clientBody: JsonObject, state: StreamState): (event: CoreEvent) => string {
-  const omitThinking = shouldOmitThinking(clientBody);
+  const includeSummary = wantsResponsesSummary(clientBody);
   const base = responseBase(model, clientBody);
   // Every one of the few events that contain it is built from this copy of the client's settings.
   state.keep(JSON.stringify(base));
@@ -815,7 +830,7 @@ function createEncoder(model: string, clientBody: JsonObject, state: StreamState
   return (event) => {
     switch (event.type) {
       case "thinking": {
-        if (omitThinking) return "";
+        if (!includeSummary) return "";
         let before = "";
         if (open?.kind !== "thinking") {
           before = start() + close();

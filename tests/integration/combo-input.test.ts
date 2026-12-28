@@ -277,6 +277,135 @@ test("manual-thinking tool continuation skips native Anthropic when unsigned fal
   });
   assert.deepEqual(setup.tried(), ["a"]);
   assert.equal((third.content[0] as { text: string }).text, "Recovered adaptive");
+
+  // Merged consecutive user messages (tool_result followed by extra user text) still count as an active tool loop.
+  setup.reset();
+  setup.replies.a = json({ ...TOOL_ANSWER[MESSAGES].body, content: [{ type: "text", text: "Should not be called" }], stop_reason: "end_turn" });
+  setup.replies.b = json({
+    id: "chatcmpl-3",
+    object: "chat.completion",
+    created: 3,
+    model: "real-b",
+    choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", reasoning_content: "merged done", content: "Still on B" } }],
+    usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 },
+  });
+  const mergedOneTurn = await anthropic.messages.create({
+    model: "best",
+    max_tokens: 4096,
+    tools,
+    thinking: { type: "enabled", budget_tokens: 2048 },
+    messages: [
+      user("Weather in Rome?"),
+      { role: "assistant", content: [{ type: "thinking", thinking: "fallback thought", signature: "" }, toolUse] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: toolUse.id, content: "Sunny" }] },
+      user("extra note"),
+    ],
+  });
+  assert.deepEqual(setup.tried(), ["b"]);
+  assert.equal(mergedOneTurn.content.some((block) => block.type === "text" && block.text === "Still on B"), true);
+
+  // Two-turn active tool loop ending with tool_result + extra user text also skips A pre-outbound.
+  setup.reset();
+  const mergedTwoTurn = await anthropic.messages.create({
+    model: "best",
+    max_tokens: 4096,
+    tools,
+    thinking: { type: "enabled", budget_tokens: 2048 },
+    messages: [
+      user("Weather in Rome and Paris?"),
+      { role: "assistant", content: [{ type: "thinking", thinking: "turn 1 thought", signature: "" }, { ...toolUse, id: "toolu_1" }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "Sunny" }] },
+      { role: "assistant", content: [{ type: "thinking", thinking: "turn 2 thought", signature: "" }, { ...toolUse, id: "toolu_2" }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_2", content: "Cloudy" }] },
+      user("extra note"),
+    ],
+  });
+  assert.deepEqual(setup.tried(), ["b"]);
+  assert.equal(mergedTwoTurn.content.some((block) => block.type === "text" && block.text === "Still on B"), true);
+
+  // Under adaptive thinking, merged tool_result + extra user text recovers on A after stripping unsigned thinking.
+  setup.reset();
+  setup.replies.a = json({ ...TOOL_ANSWER[MESSAGES].body, content: [{ type: "text", text: "Merged adaptive ok" }], stop_reason: "end_turn" });
+  const mergedAdaptive = await anthropic.messages.create({
+    model: "best",
+    max_tokens: 4096,
+    tools,
+    thinking: { type: "adaptive" },
+    messages: [
+      user("Weather in Rome?"),
+      { role: "assistant", content: [{ type: "thinking", thinking: "fallback thought", signature: "" }, toolUse] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: toolUse.id, content: "Sunny" }] },
+      user("extra note"),
+    ],
+  });
+  assert.deepEqual(setup.tried(), ["a"]);
+  assert.equal((mergedAdaptive.content[0] as { text: string }).text, "Merged adaptive ok");
+});
+
+test("native OpenAI Chat Combo enforces thinkingCompat pre-outbound and falls back when reasoning_content is missing", async () => {
+  setup = await startCombo([CHAT, CHAT]);
+  setup.providers.update(setup.providerId("a"), { thinkingCompat: true });
+  const chatTools = [{ type: "function", function: { name: "get_weather", parameters: { type: "object", properties: { city: { type: "string" } } } } }];
+  const toolCallTurn = { id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"Paris"}' } };
+
+  // Turn 1: A is down -> falls back to B, which returns tool_calls without reasoning_content.
+  setup.replies.a = json({ error: { message: "down", type: "server_error" } }, 503);
+  setup.replies.b = json({
+    id: "chatcmpl-b1",
+    object: "chat.completion",
+    created: 1,
+    model: "real-b",
+    choices: [{ index: 0, finish_reason: "tool_calls", message: { role: "assistant", content: null, tool_calls: [toolCallTurn] } }],
+    usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+  });
+  const first = await setup.ask(CHAT, { tools: chatTools });
+  assert.equal(first.status, 200);
+  assert.deepEqual(setup.tried(), ["a", "b"]);
+
+  // Turn 2: A recovers, but missing reasoning_content skips A pre-outbound and succeeds on B.
+  setup.reset();
+  setup.replies.a = json({ ...TOOL_ANSWER[CHAT].body, choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "From A" } }] });
+  setup.replies.b = json({ ...TOOL_ANSWER[CHAT].body, choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "From B" } }] });
+  const missingHistory = await setup.ask(CHAT, {
+    tools: chatTools,
+    messages: [
+      { role: "user", content: "Weather?" },
+      { role: "assistant", content: null, tool_calls: [toolCallTurn] },
+      { role: "tool", tool_call_id: "call_1", content: "Sunny" },
+    ],
+  });
+  assert.equal(missingHistory.status, 200);
+  assert.deepEqual(setup.tried(), ["b"]);
+  assert.equal(((await missingHistory.json()) as { choices: { message: { content: string } }[] }).choices[0]!.message.content, "From B");
+
+  // Turn 2 with real reasoning_content succeeds on A.
+  setup.reset();
+  const withHistory = await setup.ask(CHAT, {
+    tools: chatTools,
+    messages: [
+      { role: "user", content: "Weather?" },
+      { role: "assistant", reasoning_content: "need weather", content: null, tool_calls: [toolCallTurn] },
+      { role: "tool", tool_call_id: "call_1", content: "Sunny" },
+    ],
+  });
+  assert.equal(withHistory.status, 200);
+  assert.deepEqual(setup.tried(), ["a"]);
+
+  // Turn 2 without reasoning_content succeeds on A when thinking is explicitly disabled.
+  for (const disable of [{ reasoning_effort: "none" }, { thinking: { type: "disabled" } }, { enable_thinking: false }, { chat_template_kwargs: { enable_thinking: false } }]) {
+    setup.reset();
+    const disabledRes = await setup.ask(CHAT, {
+      tools: chatTools,
+      ...disable,
+      messages: [
+        { role: "user", content: "Weather?" },
+        { role: "assistant", content: null, tool_calls: [toolCallTurn] },
+        { role: "tool", tool_call_id: "call_1", content: "Sunny" },
+      ],
+    });
+    assert.equal(disabledRes.status, 200, JSON.stringify(disable));
+    assert.deepEqual(setup.tried(), ["a"], JSON.stringify(disable));
+  }
 });
 
 const MALFORMED: [Protocol, object][] = [

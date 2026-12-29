@@ -60,3 +60,4 @@ DEV_TODO.md
 # local reference repository symlinks
 /9router
 /CLIProxyAPI
+/litellm

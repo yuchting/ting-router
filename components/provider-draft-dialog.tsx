@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { PROVIDER_LIMITS, suggestsThinkingCompat, type DraftTestResult, type Protocol, type Provider } from "../shared/provider-types.ts";
+import { useEffect, useId, useRef, useState } from "react";
+import { FORMAT_LABELS, PROVIDER_LIMITS, suggestsThinkingCompat, type DraftTestResult, type Protocol, type Provider } from "../shared/provider-types.ts";
 import { Dialog } from "./dialog.tsx";
 import { BaseUrlHint, FormatSelect } from "./provider-fields.tsx";
 import { Button, ErrorText, Field, Switch } from "./ui.tsx";
@@ -9,14 +9,22 @@ import { formValue, request, useAction } from "./use-request.ts";
 
 export interface DraftKind {
   action: string;
+  /** The first one is selected in a new dialog. */
   formats: readonly Protocol[];
   placeholder: string;
 }
 
 export const DRAFT_KINDS: readonly DraftKind[] = [
   { action: "Add Anthropic Compatible", formats: ["anthropic-messages"], placeholder: "https://api.example.com" },
-  { action: "Add OpenAI Compatible", formats: ["openai-chat", "openai-responses"], placeholder: "https://api.example.com/v1" },
+  { action: "Add OpenAI Compatible", formats: ["openai-responses", "openai-chat"], placeholder: "https://api.example.com/v1" },
 ];
+
+/** Only for the choice in a new provider. Everywhere else the formats keep their usual names. */
+const DRAFT_FORMAT_LABELS: Record<Protocol, string> = {
+  ...FORMAT_LABELS,
+  "openai-responses": "Responses API",
+  "openai-chat": "Chat Completions API (Old)",
+};
 
 const OUTCOMES: Record<DraftTestResult["outcome"], string> = {
   authenticated: "Connection and API key accepted",
@@ -30,6 +38,7 @@ const OUTCOMES: Record<DraftTestResult["outcome"], string> = {
 export function ProviderDraftDialog({ kind, onClose }: { kind: DraftKind; onClose(): void }) {
   const { busy, error, run } = useAction();
   const form = useRef<HTMLFormElement>(null);
+  const formatHintId = useId();
   /** Counts changes, so that a late answer is not shown for values that it does not belong to. */
   const revision = useRef(0);
   const [result, setResult] = useState<DraftTestResult | null>(null);
@@ -113,14 +122,21 @@ export function ProviderDraftDialog({ kind, onClose }: { kind: DraftKind; onClos
           required
         />
         {kind.formats.length > 1 && (
-          <FormatSelect
-            value={format}
-            formats={kind.formats}
-            onChange={(next) => {
-              setFormat(next);
-              syncSuggestion(next, baseUrl, name);
-            }}
-          />
+          <div className="space-y-050">
+            <FormatSelect
+              value={format}
+              formats={kind.formats}
+              labels={DRAFT_FORMAT_LABELS}
+              describedBy={formatHintId}
+              onChange={(next) => {
+                setFormat(next);
+                syncSuggestion(next, baseUrl, name);
+              }}
+            />
+            <p id={formatHintId} className="text-body-sm text-ink-subtle">
+              Responses API is recommended for new integrations and supports more features. Chat Completions API has fewer features but offers broader compatibility with older OpenAI-compatible endpoints.
+            </p>
+          </div>
         )}
         <div className="space-y-050">
           <Field

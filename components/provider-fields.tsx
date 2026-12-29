@@ -4,21 +4,27 @@ import { Select } from "./ui.tsx";
 export function FormatSelect({
   value,
   formats = PROVIDER_FORMATS,
+  labels = FORMAT_LABELS,
+  describedBy,
   onChange,
 }: {
   value?: Protocol;
   formats?: readonly Protocol[];
+  labels?: Record<Protocol, string>;
+  /** The id of a hint about the choice. */
+  describedBy?: string;
   onChange?(next: Protocol): void;
 }) {
   return (
     <Select
       label="API format"
       name="format"
+      aria-describedby={describedBy}
       {...(onChange
         ? { value: value ?? formats[0], onChange: (event) => onChange(event.target.value as Protocol) }
         : { defaultValue: value ?? formats[0] })}
     >
-      {formats.map((format) => <option key={format} value={format}>{FORMAT_LABELS[format]}</option>)}
+      {formats.map((format) => <option key={format} value={format}>{labels[format]}</option>)}
     </Select>
   );
 }

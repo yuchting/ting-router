@@ -269,6 +269,67 @@ test("in the browser: add, discover, select all, rename, test, edit, disable and
   }
 });
 
+test("in the browser: each new OpenAI-compatible provider starts with the Responses API, and Chat Completions stays a choice", async () => {
+  await use("");
+  const { page, problems } = await openPage("/providers");
+  const posts: { path: string; format: string }[] = [];
+  page.on("request", (request) => void (request.method() === "POST" && posts.push({ path: new URL(request.url()).pathname, format: request.postDataJSON().format })));
+  const opener = page.getByRole("button", { name: "Add OpenAI Compatible" });
+  const dialog = page.getByRole("dialog");
+  const format = dialog.getByLabel("API format");
+  const thinking = dialog.getByRole("switch", { name: "Thinking history compatibility" });
+  const hint = dialog.getByText("Responses API is recommended for new integrations and supports more features. Chat Completions API has fewer features but offers broader compatibility with older OpenAI-compatible endpoints.", { exact: true });
+  const options = () => format.locator("option").evaluateAll((all) => all.map((option) => [(option as HTMLOptionElement).value, option.textContent]));
+  const assertHint = async () => {
+    assert.equal(await hint.isVisible(), true);
+    assert.equal(await format.getAttribute("aria-describedby"), await hint.getAttribute("id"));
+    const [control, text] = [(await format.boundingBox())!, (await hint.boundingBox())!];
+    const gap = text.y - (control.y + control.height);
+    assert.ok(gap >= 0 && gap <= 8, `the hint is directly below the format, at ${gap}`);
+  };
+
+  await opener.click();
+  assert.equal(await format.inputValue(), "openai-responses", "the default format of a new provider");
+  assert.deepEqual(await options(), [["openai-responses", "Responses API"], ["openai-chat", "Chat Completions API (Old)"]]);
+  await assertHint();
+  assert.equal(await thinking.count(), 0);
+
+  // An explicit choice is what is tested, and it does not outlive the dialog.
+  await format.selectOption({ label: "Chat Completions API (Old)" });
+  await thinking.waitFor();
+  await assertHint();
+  await dialog.getByLabel("API URL").fill(`${upstream.origin}/v1`);
+  await dialog.getByRole("button", { name: "Test" }).click();
+  await dialog.getByTestId("draft-test").getByText(/Status 200/).waitFor();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await dialog.waitFor({ state: "detached" });
+
+  await opener.click();
+  assert.equal(await format.inputValue(), "openai-responses", "the default of the next opening");
+  await dialog.getByLabel("Name", { exact: true }).fill("Untouched format");
+  await dialog.getByLabel("API URL").fill(`${upstream.origin}/v1`);
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await page.waitForURL(/\/providers\?id=/);
+  await page.getByRole("heading", { name: "Untouched format" }).waitFor();
+  assert.deepEqual(posts, [{ path: "/api/providers/test", format: "openai-chat" }, { path: "/api/providers", format: "openai-responses" }]);
+  const { providers } = (await (await signedIn()).send("GET", "/api/providers")).json;
+  assert.deepEqual(providers.map((item: any) => [item.name, item.format, item.thinkingCompat]), [["Untouched format", "openai-responses", false]]);
+
+  // The editor of a saved provider keeps its own order and labels.
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  assert.equal(await format.inputValue(), "openai-responses");
+  assert.deepEqual(await options(), [["openai-chat", "OpenAI Chat Completions"], ["openai-responses", "OpenAI Responses"], ["anthropic-messages", "Anthropic Messages"]]);
+  assert.deepEqual([await hint.count(), await format.getAttribute("aria-describedby")], [0, null]);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await dialog.waitFor({ state: "detached" });
+
+  page.once("dialog", (prompt) => void prompt.accept());
+  await page.getByRole("button", { name: "Delete", exact: true }).first().click();
+  await page.waitForURL(`${origin}/providers`);
+  assert.deepEqual(problems, []);
+  await page.context().close();
+});
+
 test("in the browser: DeepSeek OpenAI Chat auto-enables thinking compatibility and persists edits", async () => {
   await use("");
   const { page, problems } = await openPage("/providers");

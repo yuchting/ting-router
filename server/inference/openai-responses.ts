@@ -1,9 +1,9 @@
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import {
-  assertNotEmpty, checkContent, checkFunction, checkToolChoice, compactTexts, count, errorIn, finishCalls, isReasoningLevel, readText, readTexts, reasoningToEffort, refuseFields, sseMessage, textBlocks, ToolSequence, usageOf,
-  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type StreamDecoder, type StreamMonitor, type ThinkingBlock,
+  assertReadable, checkContent, checkFunction, checkToolChoice, compactTexts, count, DEFAULT_FILE_NAME, DEFAULT_FORMAT_NAME, encodeNative, errorIn, finishCalls, isReasoningLevel, isSlot, portable, readText, readTexts, reasoningToEffort, refuseFields, RequestReader, sseMessage, textBlocks, ToolSequence, urlOf, usageOf, withSlots,
+  type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type MediaBlock, type OpaqueSlot, type StreamDecoder, type StreamMonitor, type ThinkingBlock,
 } from "./core.ts";
-import type { JsonWork, StreamState } from "./budget.ts";
+import type { JsonWork, Reservation, StreamState } from "./budget.ts";
 import { incompleteStream, invalidParameter, invalidResponse, unsupportedOutput, unsupportedParameter } from "./errors.ts";
 import { Fields, isEmpty, isObject, type JsonObject } from "./json.ts";
 import { openaiError } from "./openai-chat.ts";
@@ -225,35 +225,35 @@ function checkInput(body: JsonObject): void {
   fields.list("include");
 }
 
-function decodeRequest(body: JsonObject): CoreRequest {
-  const fields = new Fields(body, "");
-  fields.skip("model");
-  const instructions = readTexts(fields, "instructions", []);
-  const input = fields.take("input");
-  const { system, turns } = typeof input === "string" && input !== "" ? { system: [], turns: [{ role: "user" as const, blocks: textBlocks([input]) }] } : decodeInput(input);
+function decodeRequest(body: JsonObject, memory?: Reservation): CoreRequest {
+  const reader = new RequestReader("openai-responses", body, memory);
+  const instructions = reader.setting("instructions", (fields) => readTexts(fields, "instructions", [])) ?? [];
+  const { system, turns } = decodeInput(reader);
   const request: CoreRequest = {
-    stream: fields.boolean("stream") ?? false,
+    stream: reader.setting("stream", (fields) => fields.boolean("stream")) ?? false,
     system: [...instructions, ...system],
     turns,
-    tools: fields.list("tools").map((tool, index) => decodeTool(new Fields(tool, `tools[${index}]`))),
-    parallelTools: fields.boolean("parallel_tool_calls"),
-    maxTokens: fields.number("max_output_tokens", { min: 1, max: 100_000_000, integer: true }),
-    temperature: fields.number("temperature", { min: 0, max: 2 }),
-    topP: fields.number("top_p", { min: 0, max: 1 }),
+    tools: reader.list("tools").map((tool, index) => reader.entry(tool, () => decodeTool(reader, tool, `tools[${index}]`))),
+    parallelTools: reader.setting("parallel_tool_calls", (fields) => fields.boolean("parallel_tool_calls")),
+    maxTokens: reader.setting("max_output_tokens", (fields) => fields.number("max_output_tokens", { min: 1, max: 100_000_000, integer: true })),
+    temperature: reader.setting("temperature", (fields) => fields.number("temperature", { min: 0, max: 2 })),
+    topP: reader.setting("top_p", (fields) => fields.number("top_p", { min: 0, max: 1 })),
   };
-  const choice = fields.take("tool_choice");
-  if (choice === "auto" || choice === "none" || choice === "required") request.toolChoice = choice;
-  else if (isObject(choice) && choice.type === "function" && typeof choice.name === "string") request.toolChoice = { name: choice.name };
-  else if (choice !== undefined) throw fields.unsupported("tool_choice");
-  const text = fields.take("text");
-  if (text !== undefined) {
-    const options = new Fields(text, "text");
-    const format = options.take("format");
-    if (format !== undefined && (!isObject(format) || format.type !== "text")) throw unsupportedParameter("text.format.type");
-    options.finish();
-  }
-  const reasoningSection = fields.section("reasoning");
-  if (reasoningSection) {
+  reader.setting("tool_choice", (fields) => {
+    const choice = fields.take("tool_choice");
+    if (choice === "auto" || choice === "none" || choice === "required") request.toolChoice = choice;
+    else if (isObject(choice) && choice.type === "function" && typeof choice.name === "string") request.toolChoice = { name: choice.name };
+    else if (choice !== undefined) throw fields.unsupported("tool_choice");
+  });
+  reader.setting("text", (fields) => {
+    const options = fields.section("text");
+    const format = options?.take("format");
+    if (format !== undefined && (!isObject(format) || format.type !== "text")) options!.reject("format", unsupportedParameter("text.format.type"));
+    options?.finish();
+  });
+  reader.setting("reasoning", (fields) => {
+    const reasoningSection = fields.section("reasoning");
+    if (!reasoningSection) return;
     const effort = reasoningSection.optionalString("effort");
     const rawSummary = reasoningSection.takeRaw("summary");
     const rawGenerateSummary = reasoningSection.takeRaw("generate_summary");
@@ -273,68 +273,92 @@ function decodeRequest(body: JsonObject): CoreRequest {
     if (summaryValue === null) request.reasoningDisplay = "omitted";
     else if (SUMMARY_VALUES.has(summaryValue)) request.reasoningDisplay = "summarized";
     else if (effort !== undefined && effort !== "none") request.reasoningDisplay = "omitted";
-  }
+  });
+  const { fields } = reader;
   fields.neutral("store", (value) => value === false);
   fields.neutral("background", (value) => value === false);
   fields.neutral("truncation", (value) => value === "disabled");
   fields.neutral("top_logprobs", (value) => value === 0);
   for (const name of ["include", "metadata", "stream_options"]) fields.neutral(name, isEmpty);
-  fields.finish();
-  return request;
+  return reader.finish(request);
 }
 
-function decodeInput(input: unknown): { system: string[]; turns: CoreTurn[] } {
-  if (!Array.isArray(input) || input.length === 0) throw invalidParameter("input", "must be a non-empty string or list");
-  const system: string[] = [];
+function decodeInput(reader: RequestReader): Pick<CoreRequest, "system" | "turns"> {
+  const system: CoreRequest["system"] = [];
   const turns: CoreTurn[] = [];
-  for (const [index, entry] of (input as unknown[]).entries()) {
-    const item = new Fields(entry, `input[${index}]`);
-    const type = item.take("type") ?? "message";
-    // The identity of an earlier answer does not change its content. An unfinished item
-    // would look complete to the provider, since no other protocol has this status.
-    item.skip("id");
-    item.neutral("status", (value) => value === "completed");
+  const input = reader.setting("input", (fields) => {
+    const value = fields.take("input");
+    if (!(typeof value === "string" || Array.isArray(value)) || value.length === 0) throw invalidParameter("input", "must be a non-empty string or list");
+    return value as string | unknown[];
+  });
+  if (typeof input === "string") return { system, turns: [{ role: "user", blocks: textBlocks([input]) }] };
+  for (const [index, entry] of (input ?? []).entries()) {
+    const turn = reader.entry(entry, () => decodeItem(reader, entry, `input[${index}]`, turns.length > 0));
     const last = turns.at(-1);
-    if (type === "message") {
-      const role = item.take("role");
-      if (role === "system" || role === "developer") {
-        if (turns.length > 0) throw item.unsupported("role");
-        system.push(...readTexts(item, "content", ["input_text"]));
-      } else if (role === "user" || role === "assistant") {
-        const blocks = textBlocks(readTexts(item, "content", [role === "user" ? "input_text" : "output_text"]));
-        assertNotEmpty(blocks, item);
-        turns.push({ role, blocks });
-      } else {
-        throw item.unsupported("role");
-      }
-    } else if (type === "reasoning") {
-      if (item.take("encrypted_content") !== undefined) throw item.unsupported("encrypted_content");
-      const summaryTexts = readTexts(item, "summary", ["summary_text"]);
-      const contentTexts = readTexts(item, "content", ["reasoning_text"]);
-      const thinkingTexts = contentTexts.length > 0 ? contentTexts : summaryTexts;
-      const blocks: ThinkingBlock[] = thinkingTexts.map((text) => ({ type: "thinking", text }));
-      if (blocks.length > 0) {
-        if (last?.role === "assistant") last.blocks.push(...blocks);
-        else turns.push({ role: "assistant", blocks });
-      }
-    } else if (type === "function_call") {
-      const call = { type: "tool_call" as const, id: item.string("call_id"), name: item.string("name"), arguments: item.string("arguments") };
-      if (last?.role === "assistant") last.blocks.push(call);
-      else turns.push({ role: "assistant", blocks: [call] });
-    } else if (type === "function_call_output") {
-      const result = { type: "tool_result" as const, id: item.string("call_id"), texts: readTexts(item, "output", ["input_text"]) };
-      if (last?.role === "tool") last.blocks.push(result);
-      else turns.push({ role: "tool", blocks: [result] });
-    } else {
-      throw item.unsupported("type");
-    }
-    item.finish();
+    // Calls and reasoning join the message before them, and results the other results. A message is a turn of its own.
+    const joins = isObject(entry) && (entry.type ?? "message") !== "message";
+    if (turn === null) continue;
+    if (isSlot(turn)) turns.push({ role: "opaque", blocks: [turn] });
+    else if (turn.role === "system") system.push(...turn.texts);
+    else if (joins && turn.role === "assistant" && last?.role === "assistant") last.blocks.push(...turn.blocks);
+    else if (joins && turn.role === "tool" && last?.role === "tool") last.blocks.push(...turn.blocks);
+    else turns.push(turn);
   }
-  if (turns.length === 0) throw invalidParameter("input", "must contain a user or assistant message");
+  reader.setting("input", () => {
+    if (turns.length === 0) throw invalidParameter("input", "must contain a user or assistant message");
+  });
   return { system, turns };
 }
 
-function decodeTool(tool: Fields): CoreTool {
+/** Null for reasoning without readable text, which no other provider needs. */
+function decodeItem(reader: RequestReader, entry: unknown, path: string, hasTurns: boolean): Exclude<CoreTurn, { role: "system" }> | { role: "system"; texts: CoreRequest["system"] } | null {
+  const opaque: OpaqueSlot[] = [];
+  const item = reader.open(entry, path, opaque);
+  const type = item.take("type") ?? "message";
+  // The identity of an earlier answer does not change its content. An unfinished item
+  // would look complete to the provider, since no other protocol has this status.
+  item.skip("id");
+  item.neutral("status", (value) => value === "completed");
+  if (type === "message") {
+    const role = item.take("role");
+    if (role === "system" || role === "developer") {
+      if (hasTurns) throw item.unsupported("role");
+      const texts = reader.texts(item, "content", ["input_text"]);
+      item.finish();
+      // A text has no room for other fields.
+      return { role: "system", texts: opaque.length > 0 ? [reader.slot(type, entry)] : texts };
+    }
+    if (role !== "user" && role !== "assistant") throw item.unsupported("role");
+    const blocks = reader.blocks(item, "content", [role === "user" ? "input_text" : "output_text"]);
+    assertReadable(blocks, item);
+    item.finish();
+    return { role, blocks, ...withSlots(opaque) };
+  }
+  if (type === "reasoning") {
+    if (item.take("encrypted_content") !== undefined) throw item.unsupported("encrypted_content");
+    const summaryTexts = readTexts(item, "summary", ["summary_text"]);
+    const contentTexts = readTexts(item, "content", ["reasoning_text"]);
+    item.finish();
+    if (opaque.length > 0) return { role: "opaque", blocks: [reader.slot(type, entry)] };
+    const blocks: ThinkingBlock[] = (contentTexts.length > 0 ? contentTexts : summaryTexts).map((text) => ({ type: "thinking", text }));
+    return blocks.length > 0 ? { role: "assistant", blocks } : null;
+  }
+  if (type === "function_call") {
+    const call = { type: "tool_call" as const, id: item.string("call_id"), name: item.string("name"), arguments: item.string("arguments") };
+    item.finish();
+    return { role: "assistant", blocks: [{ ...call, ...withSlots(opaque) }] };
+  }
+  if (type === "function_call_output") {
+    const result = { type: "tool_result" as const, id: item.string("call_id"), texts: reader.texts(item, "output", ["input_text"]) };
+    item.finish();
+    return { role: "tool", blocks: [{ ...result, ...withSlots(opaque) }] };
+  }
+  throw item.unsupported("type");
+}
+
+function decodeTool(reader: RequestReader, entry: unknown, path: string): CoreTool {
+  const opaque: OpaqueSlot[] = [];
+  const tool = reader.open(entry, path, opaque);
   if (tool.take("type") !== "function") throw tool.unsupported("type");
   const description = tool.take("description");
   if (description !== undefined && typeof description !== "string") throw tool.invalid("description", "must be a string");
@@ -343,15 +367,17 @@ function decodeTool(tool: Fields): CoreTool {
   const strict = tool.boolean("strict");
   const result: CoreTool = { name: tool.string("name"), parameters, ...(description === undefined ? {} : { description }), ...(strict === undefined ? {} : { strict }) };
   tool.finish();
-  return result;
+  return { ...result, ...withSlots(opaque) };
 }
 
-function encodeRequest(request: CoreRequest, model: string): JsonObject {
+function encodeRequest(core: CoreRequest, model: string): JsonObject {
+  if (core.native?.protocol === "openai-responses") return encodeNative(core.native, model);
+  const request = portable(core);
   if (request.stop) throw unsupportedParameter("stop");
   const message = (role: string, content: unknown) => ({ type: "message", role, content });
   const input = request.turns.flatMap((turn): JsonObject[] => {
-    if (turn.role === "tool") return turn.blocks.map(({ id, texts }) => ({ type: "function_call_output", call_id: id, output: compactTexts(texts, "input_text") }));
-    if (turn.role === "user") return [message("user", compactTexts(turn.blocks.map((block) => block.text), "input_text"))];
+    if (turn.role === "tool") return turn.blocks.map(({ id, texts }) => ({ type: "function_call_output", call_id: id, output: encodeParts(texts) }));
+    if (turn.role === "user" || turn.role === "system") return [message(turn.role, encodeParts(turn.blocks.map((block) => (block.type === "text" ? block.text : block))))];
     return turn.blocks.flatMap((block): JsonObject[] =>
       block.type === "thinking"
         ? []
@@ -384,8 +410,19 @@ function encodeRequest(request: CoreRequest, model: string): JsonObject {
     ...(request.maxTokens === undefined ? {} : { max_output_tokens: request.maxTokens }),
     ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
     ...(request.topP === undefined ? {} : { top_p: request.topP }),
+    ...(request.format === undefined ? {} : { text: { format: request.format.type === "json_object" ? request.format : { name: DEFAULT_FORMAT_NAME, ...request.format } } }),
     ...(request.stream ? { stream: true } : {}),
   };
+}
+
+function encodeParts(parts: readonly (string | MediaBlock)[]): string | JsonObject[] {
+  const texts = parts.filter((part) => typeof part === "string");
+  if (texts.length === parts.length) return compactTexts(texts, "input_text");
+  return parts.map((part) => {
+    if (typeof part === "string") return { type: "input_text", text: part };
+    if (part.kind === "image") return { type: "input_image", image_url: urlOf(part), detail: part.detail ?? "auto" };
+    return { type: "input_file", ...("url" in part.source ? { file_url: part.source.url } : { filename: part.name ?? DEFAULT_FILE_NAME, file_data: urlOf(part) }) };
+  });
 }
 
 function decodeFinish(response: JsonObject): CoreFinish {

@@ -17,7 +17,7 @@ export function addStaleAccounts(db: DatabaseSync, dataDir: string): void {
   const [accessToken, refreshToken] = STALE_TOKENS;
   const seal = (id: string, vendor: string, issuer: string) =>
     secrets.seal(JSON.stringify({ accessToken, refreshToken, scopes: ["offline_access", "resource.invoke", "chatgpt.tokens.use.direct", "use"], expiresAt: far }), `account|${id}|${vendor}|${issuer}`);
-  const account = db.prepare("INSERT INTO accounts VALUES (?, ?, ?, 'oaiapp_stale', NULL, ?, 'stale@example.com', 'active', NULL, ?, ?, ?, 1, 0, 1, 1, 1)");
+  const account = db.prepare("INSERT INTO accounts VALUES (?, ?, ?, 'oaiapp_stale', NULL, ?, 'stale@example.com', 'active', NULL, ?, ?, ?, 1, 0, 1, 1, 1, NULL)");
   // One could be used at once, the other has ended and cannot be renewed.
   account.run(STALE.fresh, "chatgpt", "Stale plan", "s1", seal(STALE.fresh, "chatgpt", "https://auth.openai.com"), 1, far);
   account.run(STALE.ended, "synthetic", "Stale other", "s2", seal(STALE.ended, "synthetic", "https://vendor.example"), 0, 1);

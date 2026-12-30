@@ -25,6 +25,7 @@ interface ErrorOptions {
   headers?: Record<string, string>;
   details?: ErrorDetails | null;
   untrusted?: boolean;
+  refused?: boolean;
   kind?: FailureKind;
   /** Required for a code that a provider chose. */
   category?: string;
@@ -45,11 +46,13 @@ export class GatewayError extends Error {
   readonly details: ErrorDetails | null;
   /** The texts come from a provider. Show them only through visibleError(). */
   readonly untrusted: boolean;
+  /** A provider refuses by policy, permission or billing. No other one is asked to get around that. */
+  readonly refused: boolean;
   readonly kind: FailureKind;
   /** For records: the code, or its fixed category if the code comes from a provider. The client gets the code. */
   readonly category: string;
 
-  constructor(status: number, code: string, message: string, { param = null, headers = {}, details = null, untrusted = false, kind = "terminal", category }: ErrorOptions = {}) {
+  constructor(status: number, code: string, message: string, { param = null, headers = {}, details = null, untrusted = false, refused = false, kind = "terminal", category }: ErrorOptions = {}) {
     super(message);
     this.status = status;
     this.code = code;
@@ -57,6 +60,7 @@ export class GatewayError extends Error {
     this.headers = headers;
     this.details = details;
     this.untrusted = untrusted;
+    this.refused = refused;
     this.kind = kind;
     this.category = category ?? code;
   }
@@ -78,11 +82,11 @@ export function invalidForProvider(param: string, problem: string): GatewayError
   return new GatewayError(400, "invalid_parameter", `"${param}" ${problem}.`, { param, kind: "candidate" });
 }
 
-/** Input that is sound in the client's protocol, as was checked before, but that this provider cannot get. */
+/** Input that is sound in the client's protocol, as was checked before, but that this provider cannot get, or refuses in its translated form. */
 export function asCandidateProblem(error: unknown): unknown {
   if (!(error instanceof GatewayError) || error.status !== 400 || error.kind !== "terminal") return error;
-  const { status, code, message, param } = error;
-  return new GatewayError(status, code, message, { param, kind: "candidate" });
+  const { status, code, message, param, headers, details, untrusted, refused, category } = error;
+  return new GatewayError(status, code, message, { param, headers, details, untrusted, refused, category, kind: "candidate" });
 }
 
 export function accountBound(param: string): GatewayError {

@@ -13,6 +13,7 @@ test("defaults come from the real configuration loader", () => {
 test("host and port are configurable, including the IPv6 wildcard", () => {
   assert.deepEqual(loadConfig({ TING_HOST: "::", TING_PORT: "8080", TING_DATA_DIR: "/srv/ting" }), {
     host: "::", port: 8080, tlsProxyPort: null, dataDir: "/srv/ting", historyDir: "/srv/ting", keyFile: "/srv/ting/provider.key", privateUpstreams: new Set(),
+    context: { path: "/srv/ting/context.db", maxBytes: 512 * 1024 * 1024, ttlMs: 7 * 24 * 60 * 60 * 1000 },
   });
   assert.equal(loadConfig({ TING_DATA_DIR: "/srv/ting", TING_HISTORY_DIR: "/mnt/history" }).historyDir, "/mnt/history");
   for (const host of ["localhost", "0.0.0.0", "192.168.1.4", "::1", "2001:db8::1"]) assert.equal(loadConfig({ TING_HOST: host }).host, host);
@@ -42,4 +43,21 @@ test("private upstreams are exact origins and the key file can live elsewhere", 
   for (const value of ["*", "127.0.0.1", "http://127.0.0.1/", "http://127.0.0.1/v1", "http://a@b", "socks5://a", "10.0.0.0/8"]) {
     assert.throws(() => loadConfig({ TING_PRIVATE_UPSTREAMS: value }), /TING_PRIVATE_UPSTREAMS/, value);
   }
+});
+
+test("the context store is in the data directory, in one of its own, or at an exact path, which wins", () => {
+  const path = (env: Record<string, string>) => loadConfig({ TING_DATA_DIR: "/srv/ting", ...env }).context.path;
+  assert.equal(path({}), "/srv/ting/context.db");
+  assert.equal(path({ TING_CONTEXT_DIR: "/mnt/context" }), "/mnt/context/context.db");
+  assert.equal(path({ TING_CONTEXT_DIR: "/mnt/context", TING_CONTEXT_DB: "/mnt/other/state.db" }), "/mnt/other/state.db");
+  assert.equal(path({ TING_CONTEXT_DIR: "./context" }), resolve("context/context.db"));
+  for (const name of ["TING_CONTEXT_DIR", "TING_CONTEXT_DB"]) assert.throws(() => loadConfig({ [name]: "" }), new RegExp(`${name} must not be empty`));
+});
+
+test("the limits of the context store are whole numbers in a range, and the message names both", () => {
+  const { context } = loadConfig({ TING_CONTEXT_MAX_MB: "64", TING_CONTEXT_TTL_DAYS: "30" });
+  assert.deepEqual([context.maxBytes, context.ttlMs], [64 * 1024 * 1024, 30 * 24 * 60 * 60 * 1000]);
+  for (const value of ["", "0", "-1", "1.5", "1e3", "0x10", " 5", "05", "abc", "1048577"]) assert.throws(() => loadConfig({ TING_CONTEXT_MAX_MB: value }), /TING_CONTEXT_MAX_MB must be a whole number between 1 and 1048576/, value);
+  for (const value of ["", "0", "-1", "7d", "3651", "99999999999999999999"]) assert.throws(() => loadConfig({ TING_CONTEXT_TTL_DAYS: value }), /TING_CONTEXT_TTL_DAYS must be a whole number between 1 and 3650/, value);
+  assert.equal(loadConfig({ TING_CONTEXT_MAX_MB: "1048576" }).context.maxBytes, 2 ** 40);
 });

@@ -2,13 +2,14 @@ import type { IncomingHttpHeaders } from "node:http";
 import type { Readable } from "node:stream";
 import type { Dispatcher } from "undici";
 import type { CredentialGuard } from "./credential-guard.ts";
-import { toEgressError, type Egress } from "./egress.ts";
+import { toEgressError, type Egress, type EgressRequest } from "./egress.ts";
 import { AppError } from "./errors.ts";
 import { GatewayError, invalidResponse, NO_RETRY, responseTooLarge, type FailureKind, type ProviderCategory } from "./inference/errors.ts";
 import { assertJsonLimits, isObject, parseJsonObject, type JsonObject } from "./inference/json.ts";
 import { closeBody } from "./inference/sse.ts";
-import { outboundHeaders } from "./outbound-headers.ts";
+import { headerRecord, resolveHeaders, type ResolvedHeader } from "./outbound-headers.ts";
 import type { ProviderTarget } from "./providers.ts";
+import { endpointUrl } from "./upstream-url.ts";
 
 const MAX_ERROR_BYTES = 64 * 1024;
 const MAX_MESSAGE = 500;
@@ -30,20 +31,45 @@ export interface ProviderCall {
 
 export type ProviderResponse = Dispatcher.ResponseData;
 
-/** Every request with a provider credential is made here. The URL is always below the configured base URL. */
-export async function callProvider(egress: Egress, target: ProviderTarget, call: ProviderCall): Promise<ProviderResponse> {
+/**
+ * A call with everything decided. It is frozen and copied from the target and
+ * the client, so what is found out about it is true of what is sent. It contains
+ * the credential: never serialize it or put it in a log.
+ */
+export interface PreparedCall {
+  readonly target: Readonly<Pick<ProviderTarget, "id" | "account" | "connectionId">>;
+  readonly request: Readonly<EgressRequest>;
+  /** Those of the request, with their origin. */
+  readonly headers: readonly Readonly<ResolvedHeader>[];
+}
+
+export function prepareCall({ id, account, connectionId, ...target }: ProviderTarget, call: ProviderCall): PreparedCall {
   // Nothing is sent without the credential that belongs to it.
-  if (target.account && (target.account.version === undefined || target.apiKey === null)) throw new AppError(503, "account_not_ready", "The account of this provider is not ready.");
+  if (account && (account.version === undefined || target.apiKey === null)) throw new AppError(503, "account_not_ready", "The account of this provider is not ready.");
   const { endpoint, search, body, stream = false, client, signal, headersTimeoutMs, idleTimeoutMs } = call;
-  const response = await egress.request({
-    url: { ...target.baseUrl, href: target.baseUrl.href + endpoint, ...(search ? { search } : {}) },
-    method: body === undefined ? "GET" : "POST",
-    headers: outboundHeaders(target, { ...(client ? { client } : {}), body: body !== undefined, stream }),
-    ...(body === undefined ? {} : { body }),
-    signal,
-    ...(headersTimeoutMs === undefined ? {} : { headersTimeoutMs }),
-    ...(idleTimeoutMs === undefined ? {} : { idleTimeoutMs }),
+  const headers = resolveHeaders(target, { ...(client ? { client } : {}), body: body !== undefined, stream });
+  return Object.freeze({
+    target: Object.freeze({ id, ...(account ? { account: Object.freeze({ ...account }) } : {}), ...(connectionId === undefined ? {} : { connectionId }) }),
+    request: Object.freeze({
+      url: Object.freeze(endpointUrl(target.baseUrl, endpoint, search)),
+      method: body === undefined ? "GET" : "POST",
+      headers: Object.freeze(headerRecord(headers)),
+      ...(body === undefined ? {} : { body }),
+      signal,
+      ...(headersTimeoutMs === undefined ? {} : { headersTimeoutMs }),
+      ...(idleTimeoutMs === undefined ? {} : { idleTimeoutMs }),
+    }),
+    headers: Object.freeze(headers.map((header) => Object.freeze(header))),
   });
+}
+
+/** Every request with a provider credential is made here or in sendCall(). The URL is always below the configured base URL. */
+export async function callProvider(egress: Egress, target: ProviderTarget, call: ProviderCall): Promise<ProviderResponse> {
+  return sendCall(egress, prepareCall(target, call));
+}
+
+export async function sendCall(egress: Egress, { request }: PreparedCall): Promise<ProviderResponse> {
+  const response = await egress.request(request);
   // Without a listener, a connection error after the headers would end the process.
   response.body.on("error", () => undefined);
   return response;
@@ -151,7 +177,7 @@ export function providerFailure(status: number | null, value: unknown, headers: 
   const message = typeof error.message === "string" && error.message !== "" ? error.message.replace(/\p{Cc}+/gu, " ") : "The provider reported an error without details.";
   const detail = isObject(error.details) ? label(error.details.error_code) : null;
   const param = typeof error.param === "string" && /^[\w.[\]-]{1,200}$/.test(error.param) ? error.param : null;
-  return new GatewayError(status ?? known ?? 502, code, message, { param, headers: isRefusal(error) ? { ...headers, ...NO_RETRY } : headers, details: detail === null ? null : { error_code: detail }, untrusted: true, kind: failureKind(status, error), category: categoryOf(status, error) });
+  return new GatewayError(status ?? known ?? 502, code, message, { param, headers: isRefusal(error) ? { ...headers, ...NO_RETRY } : headers, details: detail === null ? null : { error_code: detail }, untrusted: true, refused: isRefusal(error), kind: failureKind(status, error), category: categoryOf(status, error) });
 }
 
 /**
@@ -217,6 +243,7 @@ export function visibleError(error: GatewayError, guard: CredentialGuard): Gatew
     param: error.param !== null && intact(error.param) ? error.param : null,
     headers: safeHeaders(error.headers, guard),
     details: error.details && intact(error.details.error_code) ? error.details : null,
+    refused: error.refused,
     kind: error.kind,
     category: error.category,
   });

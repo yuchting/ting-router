@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
-import { openDatabase } from "../../server/database.ts";
+import { openDatabase, transaction } from "../../server/database.ts";
 import { SecretStore } from "../../server/secret-store.ts";
 import { tempDir } from "../support/temp.ts";
 
@@ -107,4 +107,48 @@ test("a readable, damaged or indirect key file is refused", () => {
   writeFileSync(keyFile, "short\n");
   assert.equal(secrets.state(), "unusable");
   assert.throws(() => secrets.seal("y", "c"), code("secret_key_unusable"));
+});
+
+test("binary values survive exactly, and text sealed by earlier releases is read as before", () => {
+  const bytes = Buffer.from([0, 255, 254, 128, 10, 0]);
+  const sealed = secrets.seal(bytes, "c");
+  assert.deepEqual(secrets.openBytes(sealed, "c"), bytes);
+  assert.throws(() => secrets.openBytes(sealed, "d"), code("secret_unavailable"));
+  const text = "\ufeffcaf\u00e9 \u{1f511}";
+  assert.equal(secrets.open(secrets.seal(text, "c"), "c"), text);
+  assert.deepEqual(secrets.openBytes(secrets.seal(text, "c"), "c"), Buffer.from(text));
+  assert.equal(secrets.seal("", "c").length, 37, "the format has not changed");
+});
+
+test("if two databases need the first key at once, both use the one that was there first", () => {
+  const second = openDatabase(join(dir.path, "second.db"));
+  const other = new SecretStore(second, keyFile);
+  let theirs: Uint8Array | undefined;
+  /** Another process, with the lock of another database, creates the key after this one has found none. */
+  class Late extends SecretStore {
+    override state() {
+      const state = super.state();
+      theirs ??= other.seal("theirs", "c");
+      return state;
+    }
+  }
+  try {
+    const ours = transaction(db, () => new Late(db, keyFile).seal("ours", "c"));
+    assert.deepEqual([secrets.open(ours, "c"), secrets.open(theirs!, "c")], ["ours", "theirs"]);
+    assert.deepEqual(readdirSync(dir.path).filter((name) => name.startsWith("provider.key")), ["provider.key"], "no draft is left");
+  } finally {
+    second.close();
+  }
+});
+
+test("a missing key is not replaced either while another store holds values that need it", () => {
+  let needed = true;
+  const shared = new SecretStore(db, keyFile, () => needed);
+  assert.equal(shared.state(), "unused", "the credentials themselves need none");
+  assert.throws(() => shared.seal(SECRET, "c"), (error: Error) => code("secret_key_missing")(error) && /context store.*purge-context --all --accept-context-loss/.test(error.message));
+  assert.equal(existsSync(keyFile), false);
+  needed = false;
+  assert.equal(shared.open(shared.seal(SECRET, "c"), "c"), SECRET);
+  needed = true;
+  assert.equal(shared.open(shared.seal("more", "c"), "c"), "more", "a key that is there can be used");
 });

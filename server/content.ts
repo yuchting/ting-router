@@ -2,9 +2,12 @@ import type { DatabaseSync } from "node:sqlite";
 import { isCallback, isClientId, isVendorId } from "./accounts/stored.ts";
 import { SESSION_SOURCES } from "./inference/downstream-session.ts";
 import { readDescriptors } from "./modifier-rules.ts";
+import { digestOfText, isPackRef, PACK_PRESETS, sourceUrlOf } from "./prompt-pack-presets.ts";
+import { packReference } from "./prompt-pack-rule.ts";
 import { ACCOUNT_LIMITS } from "../shared/account-types.ts";
-import { COMBO_LIMITS, isProfileName, MODIFIER_LIMITS, SESSION_LIMITS } from "../shared/combo-types.ts";
+import { COMBO_LIMITS, isProfileName, MODIFIER_LIMITS, SESSION_LIMITS, type RuleDescriptor } from "../shared/combo-types.ts";
 import { PRICE_LIMITS } from "../shared/pricing-types.ts";
+import { isPackSlug, isPackText, PACK_LIMITS } from "../shared/prompt-pack-types.ts";
 import { isModelAlias, isUpstreamModel, PROVIDER_LIMITS } from "../shared/provider-types.ts";
 import { parseStoredVendorHeaders } from "./outbound-headers.ts";
 
@@ -66,12 +69,40 @@ export function assertRoutingContent(db: DatabaseSync): void {
   for (const { total, last } of revisions.iterate()) check("context modifier revisions", () => Number(total) >= 1 && Number(total) <= MODIFIER_LIMITS.revisions && last === total);
   // The size first, so that nothing large is read or parsed.
   check("context modifier rules", () => none("SELECT 1 FROM modifier_revisions WHERE length(rules) > ?", MODIFIER_LIMITS.rulesBytes));
-  for (const { rules } of db.prepare("SELECT rules FROM modifier_revisions").iterate()) check("context modifier rules", () => readDescriptors(JSON.parse(String(rules))).length >= 0);
+  const digests = new Map(db.prepare("SELECT p.slug, v.version, v.sha256 FROM prompt_pack_versions v JOIN prompt_packs p ON p.id = v.pack_id").all().map(({ slug, version, sha256 }) => [`${String(slug)}@${Number(version)}`, sha256]));
+  for (const { rules } of db.prepare("SELECT rules FROM modifier_revisions").iterate()) {
+    let descriptors: RuleDescriptor[] = [];
+    check("context modifier rules", () => (descriptors = readDescriptors(JSON.parse(String(rules)))).length >= 0);
+    for (const descriptor of descriptors) {
+      check("reference to a prompt pack", () => {
+        const reference = packReference(descriptor);
+        return reference === null || digests.get(`${reference.pack}@${reference.version}`) === reference.sha256;
+      });
+    }
+  }
 
   // Foreign keys already tie each session to a key, a Combo and a revision that exist.
   check("source of a session", () => none(`SELECT 1 FROM session_bindings WHERE source NOT IN (${SESSION_SOURCES.map(() => "?").join(", ")})`, ...SESSION_SOURCES));
   check("session of a revoked API key", () => none("SELECT 1 FROM session_bindings b JOIN api_keys k ON k.id = b.key_id WHERE k.status = 'revoked'"));
   check("number of sessions", () => count("session_bindings") <= SESSION_LIMITS.total && none("SELECT 1 FROM session_bindings GROUP BY key_id HAVING count(*) > ?", SESSION_LIMITS.perKey));
+}
+
+/** Prompt packs beyond the SQL schema. The text of each version has to be the one that its digest names. */
+export function assertPackContent(db: DatabaseSync): void {
+  check("number of prompt packs", () => Number(db.prepare("SELECT count(*) AS total FROM prompt_packs").get()?.total) <= PACK_LIMITS.packs);
+  for (const row of db.prepare("SELECT * FROM prompt_packs").iterate()) {
+    check("prompt pack ID", () => UUID.test(String(row.id)));
+    check("prompt pack slug", () => isPackSlug(row.slug));
+    check("prompt pack name", () => isProfileName(String(row.name)));
+    const preset = PACK_PRESETS.find(({ slug }) => slug === row.slug);
+    check("source of a prompt pack", () => (preset ? row.id === preset.id && row.source_url === sourceUrlOf(preset) && row.source_path === preset.path : row.source_kind === "custom"));
+  }
+  const versions = db.prepare("SELECT p.active_version, count(v.version) AS total, max(v.version) AS last FROM prompt_packs p LEFT JOIN prompt_pack_versions v ON v.pack_id = p.id GROUP BY p.id");
+  for (const { active_version: active, total, last } of versions.iterate()) check("prompt pack versions", () => Number(total) >= 1 && Number(total) <= PACK_LIMITS.versions && last === total && Number(active) <= Number(total));
+  for (const { slug, upstream_ref: ref, sha256, content } of db.prepare("SELECT p.slug, v.upstream_ref, v.sha256, v.content FROM prompt_pack_versions v JOIN prompt_packs p ON p.id = v.pack_id").iterate()) {
+    const seed = PACK_PRESETS.find((preset) => preset.slug === slug)?.seed;
+    check("prompt pack version", () => isPackText(content) && digestOfText(content) === sha256 && (seed ? isPackRef(ref) && (ref !== seed.ref || sha256 === seed.sha256) : ref === null));
+  }
 }
 
 /** Prices beyond the SQL schema, which already limits every rate. */
@@ -95,8 +126,9 @@ export function assertAccountContent(db: DatabaseSync): void {
     check("registered application", () => isVendorId(vendor) && isClientId(clientId) && isCallback(callback));
   }
   check("number of accounts", () => Number(db.prepare("SELECT count(*) AS total FROM accounts").get()?.total) <= ACCOUNT_LIMITS.accounts);
-  for (const row of db.prepare("SELECT id, vendor, label, client_id, callback, subject, identity FROM accounts").iterate()) {
+  for (const row of db.prepare("SELECT id, vendor, label, client_id, callback, subject, identity, generation FROM accounts").iterate()) {
     check("account ID", () => UUID.test(String(row.id)));
+    check("generation of an account", () => row.generation === null || UUID.test(String(row.generation)));
     check("vendor of an account", () => isVendorId(row.vendor) && isClientId(row.client_id) && (row.callback === null || isCallback(row.callback)));
     check("name of an account", () => [row.label, row.identity ?? "-", row.subject ?? "-"].every((text) => String(text).length >= 1 && String(text).length <= 1_024 && !/\p{Cc}/u.test(String(text))));
   }

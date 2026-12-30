@@ -113,8 +113,11 @@ export function publish(snapshot: string, destination: string): void {
   linkSync(snapshot, destination);
 }
 
+/** The prompt packs that every new database has are no content. */
+const SEEDED: Partial<Record<string, string>> = { prompt_packs: "source_kind = 'custom'", prompt_pack_versions: "version > 1" };
+
 function hasContent(db: DatabaseSync): boolean {
-  return RESTORED_TABLES.some((table) => db.prepare(`SELECT 1 FROM main.${table} LIMIT 1`).get() !== undefined);
+  return RESTORED_TABLES.some((table) => db.prepare(`SELECT 1 FROM main.${table} WHERE ${SEEDED[table] ?? "true"} LIMIT 1`).get() !== undefined);
 }
 
 function activeProxy(db: DatabaseSync): string | null {

@@ -62,7 +62,18 @@ test("a Combo can be created, reordered, renamed, disabled and deleted", async (
   const patch = async (input: object) => (await admin.send("PATCH", `/api/combos/${id}`, input)).json;
   assert.deepEqual(order((await patch({ candidates: models("m1", "m3", "m2") })).combo), ["m1", "m3", "m2"]);
   const renamed = (await patch({ alias: "better", enabled: false, preferMatchingProtocol: true })).combo;
-  assert.deepEqual([renamed.id, renamed.alias, renamed.enabled, renamed.preferMatchingProtocol, order(renamed)], [id, "better", false, true, ["m1", "m3", "m2"]]);
+  assert.deepEqual([renamed.id, renamed.alias, renamed.enabled, renamed.preferMatchingProtocol, order(renamed)], [id, "better", false, false, ["m1", "m3", "m2"]], "the field of earlier releases is accepted without any effect");
+  // A Combo from such a release: it reports no preference, and saving it once ends the stored one.
+  const preference = () => ting.db.prepare("SELECT prefer_matching_protocol AS value FROM combos WHERE id = ?").get(id)!.value;
+  ting.db.prepare("UPDATE combos SET prefer_matching_protocol = 1 WHERE id = ?").run(id);
+  assert.equal((await admin.send("GET", "/api/combos")).json.combos[0].preferMatchingProtocol, false);
+  assert.equal(preference(), 1, "reading writes nothing");
+  assert.equal((await patch({ alias: "better" })).combo.preferMatchingProtocol, false);
+  assert.equal(preference(), 0);
+  const old = (await create({ alias: "old", candidates: models("m2"), preferMatchingProtocol: true })).json.combo;
+  assert.equal(old.preferMatchingProtocol, false);
+  assert.equal(ting.db.prepare("SELECT sum(prefer_matching_protocol) AS total FROM combos").get()!.total, 0);
+  assert.equal((await admin.send("DELETE", `/api/combos/${old.id}`)).status, 200);
   // The model behind a candidate is meant, not its name.
   providers.setModels(providerId, [{ upstreamModel: "m1", alias: "m3" }, { upstreamModel: "m3", alias: "m1" }, { upstreamModel: "m2", alias: "renamed" }]);
   assert.deepEqual(order((await admin.send("GET", "/api/combos")).json.combos[0]), ["m3", "m1", "renamed"]);
@@ -158,7 +169,7 @@ test("rules are validated by type, version, form and size", async () => {
   assert.equal((await admin.send("GET", "/api/modifiers")).json.profiles.length, 1);
   // This is what the released server offers.
   assert.throws(() => new Modifiers(ting.db).create({ name: "R", rules: [rule] }), code("invalid_rules"));
-  assert.deepEqual(new Modifiers(ting.db).available(), []);
+  assert.deepEqual(new Modifiers(ting.db).available().map(({ type, version }) => [type, version]), [["prompt-pack", 1]]);
 });
 
 test("an archived profile stays for whoever uses it, frees its name, and goes with the last use", async () => {

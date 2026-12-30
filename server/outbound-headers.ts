@@ -19,6 +19,12 @@ export interface HeaderOwner {
   headers: readonly ManagedHeaderValue[];
   vendorHeaders?: Readonly<Record<string, string>> | undefined;
   bearerAuth?: boolean | undefined;
+  /**
+   * The values among the vendor headers that this server has made for this
+   * request alone. A header counts as one of them only while it has this value,
+   * so never after somebody has replaced it.
+   */
+  generatedHeaders?: Readonly<Record<string, string>> | undefined;
 }
 
 export interface HeaderOptions {
@@ -26,6 +32,12 @@ export interface HeaderOptions {
   client?: IncomingHttpHeaders;
   body: boolean;
   stream: boolean;
+}
+
+/** A header as it is sent. */
+export interface ResolvedHeader extends EffectiveHeader {
+  /** Where the final value comes from, if that is the API key or token, or if it was made for this request alone. */
+  origin?: "credential" | "generated";
 }
 
 export const USER_AGENT = "ting-router";
@@ -58,20 +70,25 @@ const VALUE = /^[\x20-\x7e]+$/;
 
 /** Shared by inference, discovery and model tests, so the console describes what is really sent. */
 export function outboundHeaders(owner: HeaderOwner, options: HeaderOptions): Record<string, string> {
-  return Object.fromEntries(resolve(owner, options).map(({ name, value }) => [name, value]));
+  return headerRecord(resolveHeaders(owner, options));
+}
+
+export function headerRecord(headers: readonly ResolvedHeader[]): Record<string, string> {
+  return Object.fromEntries(headers.map(({ name, value }) => [name, value]));
 }
 
 export function describeHeaders(owner: HeaderOwner): EffectiveHeader[] {
   const client = Object.fromEntries(FROM_CLIENT[owner.format].map((name) => [name, "(sent by the client, if any)"]));
-  return resolve(owner, { client, body: true, stream: false }).map((header) => {
-    const secret = header.source === "managed" || header.name === "authorization" || header.name === "x-api-key";
-    return secret ? { ...header, value: "(hidden)" } : header;
+  return resolveHeaders(owner, { client, body: true, stream: false }).map(({ name, value, source }) => {
+    const secret = source === "managed" || name === "authorization" || name === "x-api-key";
+    return { name, value: secret ? "(hidden)" : value, source };
   });
 }
 
-function resolve({ format, apiKey, headers, vendorHeaders, bearerAuth }: HeaderOwner, { client = {}, body, stream }: HeaderOptions): EffectiveHeader[] {
-  const result = new Map<string, EffectiveHeader>();
-  const set = (source: EffectiveHeader["source"], name: string, value: string) => result.set(name, { name, value, source });
+/** The rules themselves. Whoever needs to know what is sent, or where it comes from, asks here. */
+export function resolveHeaders({ format, apiKey, headers, vendorHeaders, bearerAuth, generatedHeaders }: HeaderOwner, { client = {}, body, stream }: HeaderOptions): ResolvedHeader[] {
+  const result = new Map<string, ResolvedHeader>();
+  const set = (source: EffectiveHeader["source"], name: string, value: string, origin?: ResolvedHeader["origin"]) => result.set(name, { name, value, source, ...(origin ? { origin } : {}) });
 
   set("protocol", "accept", stream ? "text/event-stream" : "application/json");
   for (const [name, value] of Object.entries(DEFAULTS[format])) set("protocol", name, value);
@@ -93,13 +110,13 @@ function resolve({ format, apiKey, headers, vendorHeaders, bearerAuth }: HeaderO
         const merged = [...new Set([...value.split(","), ...result.get(name)!.value.split(",")].map((token) => token.trim()).filter(Boolean))].join(",");
         set("protected", name, merged);
       } else {
-        set("protected", name, value);
+        set("protected", name, value, generatedHeaders?.[name] === value ? "generated" : undefined);
       }
     }
   }
   if (apiKey !== null) {
-    if (format === "anthropic-messages" && !bearerAuth) set("protected", "x-api-key", apiKey);
-    else set("protected", "authorization", `Bearer ${apiKey}`);
+    if (format === "anthropic-messages" && !bearerAuth) set("protected", "x-api-key", apiKey, "credential");
+    else set("protected", "authorization", `Bearer ${apiKey}`, "credential");
   }
   if (body) set("protected", "content-type", "application/json");
   if (!result.has("user-agent")) set("protected", "user-agent", USER_AGENT);

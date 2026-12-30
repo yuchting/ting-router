@@ -13,6 +13,17 @@ export interface Config {
   keyFile: string;
   /** Exact origins that may use plain HTTP or a non-public address. */
   privateUpstreams: ReadonlySet<string>;
+  context: ContextSettings;
+}
+
+/** The store for the state of conversations. It can be deleted at any time without harm to the configuration. */
+export interface ContextSettings {
+  /** The file. It is created with the first entry, not before. */
+  path: string;
+  /** Limit of the encrypted payloads together. The file itself can be larger. */
+  maxBytes: number;
+  /** How long an entry is kept after its last use. */
+  ttlMs: number;
 }
 
 const HOSTNAME = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
@@ -34,7 +45,22 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     historyDir: resolve(env.TING_HISTORY_DIR ?? dataDir),
     keyFile: resolve(env.TING_KEY_FILE ?? join(dataDir, "provider.key")),
     privateUpstreams: parseOrigins("TING_PRIVATE_UPSTREAMS", env.TING_PRIVATE_UPSTREAMS ?? ""),
+    context: {
+      path: parsePath("TING_CONTEXT_DB", env.TING_CONTEXT_DB) ?? join(parsePath("TING_CONTEXT_DIR", env.TING_CONTEXT_DIR) ?? dataDir, "context.db"),
+      maxBytes: parseWhole("TING_CONTEXT_MAX_MB", env.TING_CONTEXT_MAX_MB ?? "512", 1_048_576) * 1024 * 1024,
+      ttlMs: parseWhole("TING_CONTEXT_TTL_DAYS", env.TING_CONTEXT_TTL_DAYS ?? "7", 3_650) * 24 * 60 * 60 * 1000,
+    },
   };
+}
+
+function parsePath(name: string, value: string | undefined): string | undefined {
+  if (value === "") throw new Error(`${name} must not be empty. Leave it out to use the default.`);
+  return value === undefined ? undefined : resolve(value);
+}
+
+function parseWhole(name: string, value: string, max: number): number {
+  if (!/^[1-9]\d{0,8}$/.test(value) || Number(value) > max) throw new Error(`${name} must be a whole number between 1 and ${max}.`);
+  return Number(value);
 }
 
 function parseOrigins(name: string, value: string): ReadonlySet<string> {

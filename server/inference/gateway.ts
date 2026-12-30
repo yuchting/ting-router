@@ -4,30 +4,36 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Accounts } from "../accounts/accounts.ts";
 import type { ApiKeys } from "../api-keys.ts";
 import type { ComboRoute, Combos } from "../combos.ts";
+import type { ContextAccess } from "../context-access.ts";
 import { CredentialGuard } from "../credential-guard.ts";
 import { toEgressError, EgressError, type Egress } from "../egress.ts";
 import { AppError } from "../errors.ts";
 import type { RequestContext } from "../http-boundary.ts";
-import { AVAILABLE_RULES, runRules, type ModifierRule } from "../modifier-rules.ts";
-import { answerHeaders, assertPlainEncoding, callProvider, failureOf, mediaType, providerFailure, readBounded, visibleError, type ProviderResponse } from "../provider-client.ts";
+import { AVAILABLE_RULES, runRules, Sidecars, type Rule, type RuleAudit } from "../modifier-rules.ts";
+import { answerHeaders, assertPlainEncoding, callProvider, failureOf, mediaType, prepareCall, providerFailure, readBounded, sendCall, visibleError, type PreparedCall, type ProviderResponse } from "../provider-client.ts";
 import type { Providers, ResolvedModel } from "../providers.ts";
+import type { PackSource } from "../rule-contract.ts";
+import type { SecretStore } from "../secret-store.ts";
 import type { SessionBindings } from "../session-bindings.ts";
 import type { Transport } from "../transport.ts";
 import type { ApiKey } from "../../shared/api-types.ts";
 import { isUpstreamModel, type Protocol } from "../../shared/provider-types.ts";
-import { anthropicMessages, stripUnsignedThinkingBlocks } from "./anthropic-messages.ts";
+import { anthropicMessages, checkCacheMarkers, hasClaudeCache, lacksSignedThinking, stripUnsignedThinkingBlocks } from "./anthropic-messages.ts";
+import { bestEffort, TARGETS, type Target } from "./best-effort.ts";
 import { BODY_COST, JsonWork, StreamState, WorkBudget, type Reservation, type StreamLimits } from "./budget.ts";
 import { accountReference } from "./account-state.ts";
 import { collectResponse, planBody } from "./chatgpt-plan.ts";
 import { claudeOAuthBody, stableOAuthSessionId } from "./claude-oauth.ts";
-import { orderCandidates, tryInOrder, type ComboLimits } from "./combo.ts";
+import { tryInOrder, type ComboLimits } from "./combo.ts";
+import { Continuity, type Passage, type Prepared } from "./continuity.ts";
 import { errorIn, sseMessage, type CoreEvent, type CoreRequest, type CoreResult, type Dialect, type EncodeOptions, type Ending, type StreamMessage, type StreamPhase } from "./core.ts";
 import { findSession, type DownstreamSession } from "./downstream-session.ts";
-import { accountBound, asCandidateProblem, busy, canceledByProvider, GatewayError, invalidParameter, invalidResponse, NO_RETRY, providerUnavailable, requestTooLarge, unknownKey, unknownModel, unsupportedParameter } from "./errors.ts";
+import { accountBound, asCandidateProblem, busy, canceledByProvider, GatewayError, invalidForProvider, invalidParameter, invalidResponse, NO_RETRY, providerUnavailable, requestTooLarge, unknownKey, unknownModel, unsupportedParameter } from "./errors.ts";
 import { CLOUDCODE_GENERATE_ENDPOINT, CLOUDCODE_STREAM_ENDPOINT, CloudCodeEventDecoder, decodeCloudCodeResult, encodeCloudCodeBody } from "./google-cloudcode.ts";
 import { collectInteractionsResult, encodeInteractionsBody, INTERACTIONS_ENDPOINT, InteractionsEventDecoder } from "./google-interactions.ts";
 import { isObject, JSON_LIMITS, type JsonObject } from "./json.ts";
 import { checkNativeThinkingCompat, openaiChat } from "./openai-chat.ts";
+import { hasOpaqueParts, withoutOpaque } from "./opaque-parts.ts";
 import { openaiResponses } from "./openai-responses.ts";
 import { closeBody, isComment, readMessages, release } from "./sse.ts";
 import { notify, type AttemptRecord, type DetailCapture, type Failure, type InferenceHooks, type RequestRecord } from "./telemetry.ts";
@@ -85,12 +91,16 @@ export interface InferenceServices {
   combos: Combos;
   sessions: SessionBindings;
   accounts: Accounts;
+  secrets: SecretStore;
+  packs: PackSource;
+  /** Whoever creates it also closes it, after the last request. */
+  context: ContextAccess;
 }
 
 export interface InferenceOptions {
   limits?: Partial<InferenceLimits> | undefined;
   /** Rules that context modifier profiles can contain. */
-  rules?: readonly ModifierRule[] | undefined;
+  rules?: readonly Rule[] | undefined;
   hooks?: InferenceHooks | undefined;
 }
 
@@ -107,11 +117,64 @@ export interface ClientRequest {
   keyId?: string | undefined;
   /** Recognized client session, used for cache-safe OAuth session stability. */
   session?: DownstreamSession | null;
+  /** The canonical form. It is made when an attempt first needs it, and shared by all attempts. */
+  core?: () => CoreRequest;
   /**
-   * Set for Combos. All attempts share one decoded form, and an answer that
-   * reports a failure, or no regular end, counts as a failed attempt.
+   * Set for Combos. An answer that reports a failure, or no regular end,
+   * counts as a failed attempt.
    */
-  combo?: { core(): CoreRequest };
+  combo?: ComboContext;
+}
+
+interface ComboContext {
+  id: string;
+  /** The session is pinned to a revision of a context modifier profile, also to one without rules, and not to none. */
+  profiled: boolean;
+  /** Decides about the parts of the history that only their issuer can read. */
+  continuity: Continuity;
+  /** The setting of the client. False if either its own request or the changed one says so. */
+  store: unknown;
+  /** Like "core", for providers of other protocols: without the parts that only their issuer can read. */
+  readable: () => CoreRequest;
+}
+
+/**
+ * Track 1 forwards the client's JSON as it is: to a provider of the same
+ * protocol, unless the session has a context modifier profile. Everything else
+ * is encoded from the canonical form (Track 2), also for a candidate of the same
+ * protocol, so that all candidates get the same modified request.
+ */
+function isForwarded(provider: Dialect, { dialect, combo }: ClientRequest): boolean {
+  return provider === dialect && !combo?.profiled;
+}
+
+function coreOf({ core, dialect, body }: ClientRequest): CoreRequest {
+  return core ? core() : dialect.decodeRequest(body);
+}
+
+/** The settings about which some models have limits of their own. */
+const REASONING_LIMITS: ReadonlySet<string | null> = new Set(["reasoning", "reasoning.summary", "thinking", "thinking.budget_tokens", "max_tokens"]);
+
+/**
+ * For a provider of another protocol than the client's. A direct model refuses
+ * what cannot be translated exactly. In a Combo that is no reason to pass a
+ * model over, so everything is translated that can be.
+ */
+function translate(request: ClientRequest, target: Target, json: JsonWork, encode: (core: CoreRequest) => JsonObject): JsonObject {
+  if (!request.combo) return encode(coreOf(request));
+  try {
+    const core = bestEffort(request.combo.readable(), target, json);
+    try {
+      return encode(core);
+    } catch (error) {
+      if (!(error instanceof GatewayError) || error.kind !== "candidate" || !REASONING_LIMITS.has(error.param)) throw error;
+      // This model does not have the level of thinking, or not with this limit or this history. It then thinks as it does by default.
+      return encode({ ...core, reasoning: undefined, reasoningDisplay: undefined });
+    }
+  } catch (error) {
+    // assertPortable() has found the form of the request sound, so another provider may well take it.
+    throw asCandidateProblem(error);
+  }
 }
 
 function tryFindSession(rawHeaders: readonly string[], protocol: Protocol, body: JsonObject): DownstreamSession | null {
@@ -193,9 +256,11 @@ interface Running {
  * Serves /v1. Clients choose a public model name; the provider, its URL and
  * its credentials come only from the stored configuration.
  */
-export function createInference({ keys, providers, egress, combos, sessions, accounts }: InferenceServices, { limits: overrides = {}, rules = AVAILABLE_RULES, hooks = {} }: InferenceOptions = {}) {
+export function createInference({ keys, providers, egress, combos, sessions, accounts, secrets, packs, context }: InferenceServices, { limits: overrides = {}, rules = AVAILABLE_RULES, hooks = {} }: InferenceOptions = {}) {
   const limits = { ...DEFAULT_LIMITS, ...overrides };
   const work = new WorkBudget(limits.maxWorkBytes);
+  const continuity = new Continuity({ context, secrets, work });
+  const sidecars = new Sidecars(work);
   let active = 0;
 
   /**
@@ -243,23 +308,29 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
    * changed body are determined once, before the first attempt. The memory of
    * a changed body belongs to the caller's reservation.
    */
-  const openCombo = async (route: ComboRoute, key: ApiKey, req: IncomingMessage, original: ClientRequest, text: string, memory: Reservation, record: RequestRecord, capture: DetailCapture | null): Promise<Running> => {
+  const openCombo = async (route: ComboRoute, key: ApiKey, req: IncomingMessage, original: ClientRequest, memory: Reservation, decoded: Reservation, translated: Reservation, record: RequestRecord, capture: DetailCapture | null): Promise<Running> => {
     const { dialect, model, signal } = original;
     assertPortable(dialect, original.body);
     const session = findSession(req.rawHeaders, dialect.protocol, original.body);
     const { rules: pinned, ...binding } = sessions.resolve(key.id, route.id, model, session);
     record.session = session?.source ?? null;
-    const { body, audit } = runRules(pinned, rules, { protocol: dialect.protocol, body: original.body }, text, memory, limits);
+    const audit: RuleAudit[] = [];
     record.modifier = { ...binding, rules: audit };
+    // The memory for a canonical form goes from the one that a rule has read to the next one.
+    const form = (current: JsonObject, own = decoded) => memoize(() => (own.release(), dialect.decodeRequest(current, own)));
+    const { body, core } = await runRules(pinned, rules, { protocol: dialect.protocol, body: original.body }, { memory, limits, signal, packs, sidecars, form, audit });
     // A rule must not add what a client may not send either.
     if (body !== original.body) {
       notify(() => capture?.modified(body));
       assertPortable(dialect, body);
     }
 
-    const request: ClientRequest = { ...original, body, session, combo: { core: memoize(() => dialect.decodeRequest(body)) } };
-    const ordered: ComboRoute = { ...route, candidates: orderCandidates(route, dialect.protocol) };
-    return tryInOrder(ordered, model, limits, signal, {
+    // A translation leaves signed thinking of the Messages protocol out by itself, and keeps the text next to the signature.
+    const portable = dialect.protocol === "openai-responses" ? withoutOpaque(dialect.protocol, body) : body;
+    const readable = portable === body ? core : memoize(() => dialect.decodeRequest(portable, translated));
+    const store = [original.body, body].some((sent) => sent.store === false) ? false : body.store;
+    const request: ClientRequest = { ...original, body, session, core, combo: { id: route.id, profiled: binding.profileId !== null, continuity, store, readable } };
+    return tryInOrder(route, model, limits, signal, {
       attempt: ({ modelId, providerId, open: openModel }, position, limited) => run(record, { position, modelId, providerId }, openModel, { ...request, signal: limited }, signal, capture),
       skipped: ({ modelId, providerId }, position, error) =>
         notify(() =>
@@ -278,6 +349,8 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
   const open = async (req: IncomingMessage, dialect: Dialect, beta: boolean, signal: AbortSignal, record: RequestRecord): Promise<Running> => {
     const reservation = work.reservation();
     const modified = work.reservation();
+    const decoded = work.reservation();
+    const translated = work.reservation();
     const parsed = new JsonWork(limits, work, "request");
     try {
       const text = await readBody(req, limits.maxRequestBytes, (size) => {
@@ -305,14 +378,16 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
         record.route = { kind: "model", id: modelId };
         record.alias = model;
         const session = tryFindSession(req.rawHeaders, dialect.protocol, body);
-        return await run(record, { position: 0, modelId, providerId: target.id }, () => resolved, { ...request, session }, signal, capture);
+        return await run(record, { position: 0, modelId, providerId: target.id }, () => resolved, { ...request, session, core: memoize(() => dialect.decodeRequest(body, decoded)) }, signal, capture);
       }
       const combo = combos.resolve(model);
       if (!combo) throw unknownModel(model);
       record.route = { kind: "combo", id: combo.id };
       record.alias = model;
-      return await openCombo(combo, key, req, request, text, modified, record, capture);
+      return await openCombo(combo, key, req, request, modified, decoded, translated, record, capture);
     } finally {
+      translated.release();
+      decoded.release();
       modified.release();
       parsed.release();
       reservation.release();
@@ -390,7 +465,9 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
   const state = new StreamState(limits, work);
   const memory = work.reservation();
   const parsedArguments = new JsonWork(limits, work, "request");
+  let passage: Passage | null = null;
   const giveBack = () => {
+    passage?.release();
     parsedArguments.release();
     memory.release();
     state.release();
@@ -402,15 +479,9 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
     const route = target.route ?? null;
     if (route === "google-ai-ultra" || route === "google-antigravity") {
       const isUltra = route === "google-ai-ultra";
-      let encoded: JsonObject;
-      try {
-        const core = request.combo ? request.combo.core() : request.dialect.decodeRequest(request.body);
-        encoded = isUltra
-          ? encodeInteractionsBody(core, upstreamModel)
-          : encodeCloudCodeBody(core, upstreamModel, { projectId: target.account?.meta?.googleProjectId, antigravity: true });
-      } catch (error) {
-        throw request.combo ? asCandidateProblem(error) : error;
-      }
+      const encoded = translate(request, TARGETS[isUltra ? "google-interactions" : "google-cloudcode"], parsedArguments, (core) =>
+        isUltra ? encodeInteractionsBody(core, upstreamModel) : encodeCloudCodeBody(core, upstreamModel, { projectId: target.account?.meta?.googleProjectId, antigravity: true }),
+      );
       const endpoint = isUltra ? INTERACTIONS_ENDPOINT : stream ? CLOUDCODE_STREAM_ENDPOINT : CLOUDCODE_GENERATE_ENDPOINT;
       const search = !isUltra && stream ? "?alt=sse" : undefined;
       parsedArguments.release();
@@ -467,48 +538,68 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
     }
     const native = provider === request.dialect;
     const encoded = encodeBody(provider, request, upstreamModel, parsedArguments, { thinkingCompat: target.thinkingCompat === true, baseUrl: target.baseUrl.href });
+    // After every change of the content. The adaptations below add no cache marker and move none.
+    const checkMarkers = (body: JsonObject) => {
+      if (provider.protocol === "anthropic-messages" && hasClaudeCache(target)) checkCacheMarkers(body);
+      return body;
+    };
     const isPlan = route === "chatgpt-plan";
     const isStreamedUpstream = stream || isPlan || route === "codex" || route === "xai-grok";
-    let effectiveTarget = target;
-    let body: string;
-    if (isPlan) {
-      body = JSON.stringify(planBody(encoded));
-    } else if (route === "codex") {
-      body = JSON.stringify(codexBody(encoded));
-      if (target.account?.id && request.keyId && request.session?.digest && !target.vendorHeaders?.session_id) {
-        const sessionId = stableOAuthSessionId("codex", target.account.id, request.keyId, request.session.digest);
-        effectiveTarget = { ...target, vendorHeaders: { ...target.vendorHeaders, session_id: sessionId } };
+    const search = route === "claude-oauth" || (native && request.beta) ? "?beta=true" : undefined;
+    const prepare = (from: JsonObject): Prepared => {
+      let effectiveTarget = target;
+      let final: JsonObject | null = from;
+      let body: string | null = null;
+      if (isPlan) {
+        final = planBody(from);
+      } else if (route === "codex") {
+        final = codexBody(from);
+        if (target.account?.id && request.keyId && request.session?.digest && !target.vendorHeaders?.session_id) {
+          const sessionId = stableOAuthSessionId("codex", target.account.id, request.keyId, request.session.digest);
+          effectiveTarget = { ...target, vendorHeaders: { ...target.vendorHeaders, session_id: sessionId } };
+        }
+      } else if (route === "xai-grok") {
+        final = xaiGrokBody(from);
+      } else if (route === "claude-oauth") {
+        const claude = claudeOAuthBody(from, target.account?.meta, { accountId: target.account?.id, keyId: request.keyId, sessionDigest: request.session?.digest });
+        body = claude.serialized;
+        final = null;
+        effectiveTarget = { ...target, vendorHeaders: { ...target.vendorHeaders, "x-claude-code-session-id": claude.sessionId } };
       }
-    } else if (route === "xai-grok") {
-      body = JSON.stringify(xaiGrokBody(encoded));
-    } else if (route === "claude-oauth") {
-      const claude = claudeOAuthBody(encoded, target.account?.meta, { accountId: target.account?.id, keyId: request.keyId, sessionDigest: request.session?.digest });
-      body = claude.serialized;
-      effectiveTarget = { ...target, vendorHeaders: { ...target.vendorHeaders, "x-claude-code-session-id": claude.sessionId } };
+      const call = prepareCall(effectiveTarget, {
+        endpoint: provider.endpoint,
+        ...(search ? { search } : {}),
+        body: body ?? JSON.stringify(final),
+        stream: isStreamedUpstream,
+        client: native ? request.headers : undefined,
+        signal,
+        headersTimeoutMs: limits.headersTimeoutMs,
+        idleTimeoutMs: limits.idleTimeoutMs,
+      });
+      return { call, final };
+    };
+    const { protocol } = provider;
+    let call: PreparedCall;
+    if (request.combo && native && hasOpaqueParts(protocol)) {
+      const { id: comboId, store, continuity } = request.combo;
+      // The prompt of a Claude account begins with a checksum over all of it, so no two turns have the same prompt before any part.
+      const session = route === "claude-oauth" ? undefined : request.session?.digest;
+      ({ call, passage } = await continuity.admit({ keyId: request.keyId, comboId, session, store, upstreamModel, protocol, signal }, encoded, { finish: (body) => checkMarkers(finishNative(protocol, body)), prepare }));
     } else {
-      body = JSON.stringify(encoded);
+      ({ call } = prepare(checkMarkers(encoded)));
     }
     parsedArguments.release();
     observed.begin(provider, request, upstreamModel);
-    const search = route === "claude-oauth" || request.beta ? "?beta=true" : undefined;
-    response = await callProvider(egress, effectiveTarget, {
-      endpoint: provider.endpoint,
-      ...(search ? { search } : {}),
-      body,
-      stream: isStreamedUpstream,
-      client: native ? request.headers : undefined,
-      signal,
-      headersTimeoutMs: limits.headersTimeoutMs,
-      idleTimeoutMs: limits.idleTimeoutMs,
-    });
+    response = await sendCall(egress, call);
+    passage?.sent();
     if (response.statusCode !== 200) throw await failureOf(response, (body) => observed.see("body", body, guard));
     const headers = answerHeaders(response, guard);
     if (!stream) {
-      const { content, end } = await readAnswer(response, provider, request, guard, limits, memory, state, observed, isStreamedUpstream);
+      const { content, end } = await readAnswer(response, provider, request, guard, limits, memory, state, observed, isStreamedUpstream, passage);
       return { kind: "json", headers, content, end: () => end, close: async () => giveBack() };
     }
-    const processor = native ? nativeStream(provider, request.model, guard, state, observed) : translatedStream(provider, request, guard, state, observed);
-    const rest = relay(response, processor, guard, state);
+    const processor = native ? nativeStream(provider, request.model, guard, state, observed, passage) : translatedStream(provider, request, guard, state, observed);
+    const rest = relay(response, processor, guard, state, passage);
     // Waiting for the first message turns an early failure into a proper error response.
     const first = await rest.next();
     if (first.done) throw invalidResponse();
@@ -516,7 +607,7 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
       kind: "stream",
       headers,
       first: first.value,
-      rest: visibleFailures(rest, guard),
+      rest: visibleFailures(rest, guard, passage),
       end: () => processor.outcome(),
       close: async () => {
         await rest.return(undefined);
@@ -524,10 +615,19 @@ export async function attempt(egress: Egress, { target, upstreamModel }: Resolve
       },
     };
   } catch (error) {
+    const failure = toGatewayError(error);
+    passage?.failed(failure, response?.statusCode);
     if (response) await closeBody(response.body);
     giveBack();
-    throw visibleError(toGatewayError(error), guard);
+    const visible = visibleError(failure, guard);
+    // The provider can object to the translation instead of the request, so the next model is asked.
+    throw request.combo && failure.untrusted && !failure.refused && isTranslated(target, request) ? asCandidateProblem(visible) : visible;
   }
+}
+
+/** The routes of Google have a protocol of their own, whatever format they are listed with. */
+function isTranslated({ format, route }: ResolvedModel["target"], { dialect }: ClientRequest): boolean {
+  return DIALECTS[format] !== dialect || route === "google-ai-ultra" || route === "google-antigravity";
 }
 
 /** Runs the function at most once and repeats its result or its error. */
@@ -550,7 +650,8 @@ function memoize<T>(run: () => T): () => T {
  * Refuses what no candidate may get, before a session is pinned or a provider
  * asked, and whatever protocol the candidates speak. Account state is refused
  * even if there is one provider: its address, key or headers can have changed
- * since, and nothing here records which account issued what.
+ * since, and nothing here records which account issued what. The exception are
+ * signed thinking and encrypted reasoning, about which each attempt decides.
  */
 function assertPortable(dialect: Dialect, body: JsonObject): void {
   dialect.checkNative(body);
@@ -564,37 +665,41 @@ function describe({ kind, status, category }: GatewayError): Failure {
   return { kind, status, code: category };
 }
 
-function encodeBody(provider: Dialect, { dialect, body, headers, beta, combo }: ClientRequest, upstreamModel: string, json: JsonWork, options?: EncodeOptions): JsonObject {
+function encodeBody(provider: Dialect, request: ClientRequest, upstreamModel: string, json: JsonWork, options?: EncodeOptions): JsonObject {
+  const { dialect, body, headers, beta, combo } = request;
   if (provider === dialect) {
     dialect.checkNative(body);
-    if (combo && provider.protocol === "anthropic-messages") {
-      try {
-        return { ...stripUnsignedThinkingBlocks(body), model: upstreamModel };
-      } catch (error) {
-        throw asCandidateProblem(error);
-      }
+    const encoded = isForwarded(provider, request) ? { ...body, model: upstreamModel } : provider.encodeRequest(coreOf(request), upstreamModel, json, options);
+    if (!combo) return encoded;
+    try {
+      if (provider.protocol === "openai-chat" && options?.thinkingCompat === true) checkNativeThinkingCompat(encoded, upstreamModel, options?.baseUrl);
+      return encoded;
+    } catch (error) {
+      throw asCandidateProblem(error);
     }
-    if (combo && provider.protocol === "openai-chat" && options?.thinkingCompat === true) {
-      try {
-        checkNativeThinkingCompat(body, upstreamModel, options?.baseUrl);
-      } catch (error) {
-        throw asCandidateProblem(error);
-      }
-    }
-    return { ...body, model: upstreamModel };
   }
-  if (headers["anthropic-beta"] !== undefined) throw unsupportedParameter("anthropic-beta");
-  if (beta) throw unsupportedParameter("beta");
-  if (!combo) return provider.encodeRequest(dialect.decodeRequest(body), upstreamModel, json, options);
+  // Neither reaches a provider of another protocol. Only a direct model has to say so.
+  if (!combo && headers["anthropic-beta"] !== undefined) throw unsupportedParameter("anthropic-beta");
+  if (!combo && beta) throw unsupportedParameter("beta");
+  return translate(request, TARGETS[provider.protocol], json, (core) => {
+    const encoded = provider.encodeRequest(core, upstreamModel, json, options);
+    if (combo && provider === anthropicMessages && lacksSignedThinking(encoded)) throw invalidForProvider("thinking", "needs the signed thinking of this provider before a tool call");
+    return encoded;
+  });
+}
+
+/** The last changes and checks for a Combo's provider of the client's own protocol, after its opaque parts are settled. */
+function finishNative(protocol: Protocol, body: JsonObject): JsonObject {
   try {
-    return provider.encodeRequest(combo.core(), upstreamModel, json, options);
+    if (protocol === "anthropic-messages") return stripUnsignedThinkingBlocks(body);
+    if (Array.isArray(body.input) && body.input.length === 0) throw invalidForProvider("input", "contains only encrypted reasoning that cannot be sent to the provider of this model");
+    return body;
   } catch (error) {
-    // assertPortable() has found the form of the request sound, so another provider may well take it.
     throw asCandidateProblem(error);
   }
 }
 
-async function readAnswer(response: ProviderResponse, provider: Dialect, { dialect, model, body: clientBody, combo }: ClientRequest, guard: CredentialGuard, limits: InferenceLimits, memory: Reservation, state: StreamState, observed: Observation, isStreamed: boolean): Promise<{ content: Buffer; end: AnswerEnd }> {
+async function readAnswer(response: ProviderResponse, provider: Dialect, { dialect, model, body: clientBody, combo }: ClientRequest, guard: CredentialGuard, limits: InferenceLimits, memory: Reservation, state: StreamState, observed: Observation, isStreamed: boolean, passage: Passage | null): Promise<{ content: Buffer; end: AnswerEnd }> {
   assertPlainEncoding(response);
   const { json } = state;
   const hold = (size: number) => {
@@ -622,6 +727,7 @@ async function readAnswer(response: ProviderResponse, provider: Dialect, { diale
   // A failed answer of the Responses protocol is a regular body with an error inside.
   if (native) shapeError(body, guard);
   guard.check(native || !isObject(body.error) ? body : { ...body, error: null });
+  passage?.see("body", body);
   let answer = body;
   if (native) renameModel(body, model);
   else answer = dialect.encodeResult(provider.decodeResult(body, json), model, clientBody, json);
@@ -630,6 +736,7 @@ async function readAnswer(response: ProviderResponse, provider: Dialect, { diale
   // Only the finished bytes outlive this function.
   json.release();
   if (!memory.hold(content.length)) throw busy({ billed: true });
+  passage?.complete(end.ending);
   return { content, end };
 }
 
@@ -655,7 +762,7 @@ interface StreamProcessor {
   outcome(): AnswerEnd;
 }
 
-function nativeStream(dialect: Dialect, model: string, guard: CredentialGuard, state: StreamState, observed: Observation): StreamProcessor {
+function nativeStream(dialect: Dialect, model: string, guard: CredentialGuard, state: StreamState, observed: Observation, passage: Passage | null): StreamProcessor {
   const monitor = dialect.createMonitor(state);
   let failure: Failure | null = null;
   return {
@@ -663,7 +770,12 @@ function nativeStream(dialect: Dialect, model: string, guard: CredentialGuard, s
       const value = state.json.parse(message.data);
       observed.see("event", value, guard);
       const phase = monitor.step(message, value);
-      if (phase === "done" && monitor.ending() === "failed") failure = describe(visibleError(providerFailure(null, errorIn(value?.response)), guard));
+      passage?.see("event", value);
+      if (phase === "done" && monitor.ending() === "failed") {
+        const reported = providerFailure(null, errorIn(value?.response));
+        passage?.failed(reported);
+        failure = describe(visibleError(reported, guard));
+      }
       const renamed = value !== null && renameModel(value, model);
       const shaped = isObject(value?.response) && shapeError(value.response, guard);
       const data = renamed || shaped ? JSON.stringify(value) : message.data;
@@ -726,7 +838,7 @@ function translatedStream(provider: Dialect, { dialect, model, body }: ClientReq
   };
 }
 
-async function* relay(response: ProviderResponse, processor: StreamProcessor, guard: CredentialGuard, state: StreamState): AsyncGenerator<string> {
+async function* relay(response: ProviderResponse, processor: StreamProcessor, guard: CredentialGuard, state: StreamState, passage: Passage | null = null): AsyncGenerator<string> {
   let complete = false;
   try {
     assertPlainEncoding(response);
@@ -756,6 +868,7 @@ async function* relay(response: ProviderResponse, processor: StreamProcessor, gu
       guard.settle();
       waiting = 0;
       complete = phase === "done";
+      if (complete) passage?.complete(processor.outcome().ending);
       if (held) {
         started = true;
         const text = held;
@@ -775,11 +888,13 @@ async function* relay(response: ProviderResponse, processor: StreamProcessor, gu
 }
 
 /** Errors after the first message carry provider texts as well. */
-async function* visibleFailures(source: AsyncGenerator<string>, guard: CredentialGuard): AsyncGenerator<string> {
+async function* visibleFailures(source: AsyncGenerator<string>, guard: CredentialGuard, passage: Passage | null = null): AsyncGenerator<string> {
   try {
     yield* source;
   } catch (error) {
-    throw visibleError(toGatewayError(error), guard);
+    const failure = toGatewayError(error);
+    passage?.failed(failure);
+    throw visibleError(failure, guard);
   }
 }
 

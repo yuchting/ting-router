@@ -23,6 +23,36 @@ export function parseJson(text: string): unknown {
   return JSON.parse(text, revive as (key: string, value: unknown) => unknown);
 }
 
+/**
+ * One text for one JSON value: object keys are sorted, and nothing else is
+ * changed. Digests are made from it. It is never sent, because the order of the
+ * keys in a schema can matter to a model.
+ */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((entry) => canonicalJson(entry)).join(",")}]`;
+  if (!isObject(value) || raw.isRawJSON(value)) return JSON.stringify(value) ?? "null";
+  const names = Object.keys(value).filter((name) => value[name] !== undefined);
+  return `{${names.sort().map((name) => `${JSON.stringify(name)}:${canonicalJson(value[name])}`).join(",")}}`;
+}
+
+/**
+ * Without recursion. The structure limit bounds the work. With "trusted", what
+ * is frozen already counts as deeply frozen and is not visited again.
+ */
+export function deepFreeze<T extends object>(root: T, trusted = false): T {
+  const open: object[] = [root];
+  for (let value = open.pop(); value; value = open.pop()) {
+    Object.freeze(value);
+    for (const child of Object.values(value) as unknown[]) if (typeof child === "object" && child !== null && !(trusted && Object.isFrozen(child))) open.push(child);
+  }
+  return root;
+}
+
+/** A number that parseJson() keeps as its text. It looks like an object, but has no members of the client. */
+export function isRawNumber(value: unknown): boolean {
+  return raw.isRawJSON(value);
+}
+
 export interface JsonLimits {
   /** Size of the structure of one JSON text, as countValues() counts them. */
   maxJsonValues: number;
@@ -83,6 +113,9 @@ interface NumberRange {
   integer?: boolean;
 }
 
+/** Gets a field that a translation cannot express, instead of the error being thrown. */
+export type OnUnsupported = (path: string, value: unknown, error: GatewayError) => void;
+
 /**
  * Reads an object field by field for translation. finish() refuses whatever
  * was not read, so that nothing can be dropped unnoticed.
@@ -92,10 +125,12 @@ export class Fields {
   private readonly object: JsonObject;
   private readonly unread: Set<string>;
   private readonly source: "request" | "output";
+  private readonly onUnsupported: OnUnsupported | undefined;
 
-  constructor(value: unknown, path: string, source: "request" | "output" = "request") {
+  constructor(value: unknown, path: string, source: "request" | "output" = "request", onUnsupported?: OnUnsupported) {
     this.path = path;
     this.source = source;
+    this.onUnsupported = onUnsupported;
     if (!isObject(value)) throw source === "request" ? invalidParameter(path || "body", "must be an object") : unsupportedOutput(path);
     this.object = value;
     this.unread = new Set(Object.keys(value));
@@ -141,7 +176,12 @@ export class Fields {
   /** An optional field that holds an object. */
   section(name: string): Fields | undefined {
     const value = this.take(name);
-    return value === undefined ? undefined : new Fields(value, this.at(name), this.source);
+    return value === undefined ? undefined : new Fields(value, this.at(name), this.source, this.onUnsupported);
+  }
+
+  /** A required field that holds an object. */
+  nested(name: string): Fields {
+    return new Fields(this.take(name), this.at(name), this.source, this.onUnsupported);
   }
 
   boolean(name: string): boolean | undefined {
@@ -152,7 +192,7 @@ export class Fields {
 
   /** An optional list of objects. */
   sections(name: string): Fields[] {
-    return this.list(name).map((entry, index) => new Fields(entry, `${this.at(name)}[${index}]`, this.source));
+    return this.list(name).map((entry, index) => new Fields(entry, `${this.at(name)}[${index}]`, this.source, this.onUnsupported));
   }
 
   list(name: string): unknown[] {
@@ -164,7 +204,13 @@ export class Fields {
   /** Accepts a field only while it asks for nothing beyond the default. */
   neutral(name: string, isNeutral: (value: unknown) => boolean): void {
     const value = this.take(name);
-    if (value !== undefined && !isNeutral(value)) throw this.unsupported(name);
+    if (value !== undefined && !isNeutral(value)) this.reject(name);
+  }
+
+  /** For a field whose value has no equivalent, while the rest of the object can still be read. */
+  reject(name: string, error = this.unsupported(name)): void {
+    if (!this.onUnsupported) throw error;
+    this.onUnsupported(this.at(name), this.object[name], error);
   }
 
   /** Informational fields without influence on the translated result. */
@@ -176,7 +222,7 @@ export class Fields {
     for (const name of this.unread) {
       const value = this.object[name];
       if (value === null || value === undefined || (this.source === "output" && isEmpty(value))) continue;
-      throw this.unsupported(name);
+      this.reject(name);
     }
   }
 

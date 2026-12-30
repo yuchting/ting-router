@@ -21,6 +21,8 @@ const RETAINED_COST = 12;
 /** Per character of output that waits for the next event. */
 const HELD_COST = 4;
 const ENTRY_COST = 512;
+/** Per message, part and tool that is read into the canonical form, and per slot in it with its digest. The values inside are those of the parsed request. */
+export const CANONICAL_COST = 256;
 
 /** A request body in all its forms, as open() in gateway.ts reserves them for the original. */
 export function bodyCost(bytes: number, values: number): number {

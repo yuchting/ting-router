@@ -6,7 +6,7 @@ import { COMBO_LIMITS, type CandidateState, type Combo, type ModifierProfile, ty
 import type { Protocol } from "../shared/provider-types.ts";
 import { Dialog } from "./dialog.tsx";
 import { usePanelLoading } from "./page-sections.tsx";
-import { Badge, Button, Card, DataTable, EmptyState, ErrorText, Field, LINK, SectionHeader, SectionTitle, Select, Switch, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
+import { Badge, Button, Card, DataTable, EmptyState, ErrorText, Field, LINK, SectionHeader, SectionTitle, Select, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
 
 interface ComboData {
@@ -102,7 +102,6 @@ function ComboForm({
 }) {
   const { busy, error, run } = useAction();
   const [order, setOrder] = useState<string[]>(() => combo?.candidates.map(({ modelId }) => modelId) ?? []);
-  const [preferMatchingProtocol, setPreferMatchingProtocol] = useState(combo?.preferMatchingProtocol ?? false);
   const [next, setNext] = useState("");
   const { models, profiles } = data;
   const known = new Map(models.map((model) => [model.id, model]));
@@ -123,8 +122,17 @@ function ComboForm({
   return (
     <>
       <p className="mb-200 text-body-sm text-ink-subtle">
-        Clients use a Combo like a model. Its models are tried from top to bottom. The next one is used only for a temporary failure, or if a model is unavailable or cannot express the request, and only before the client has received anything.
+        Clients use a Combo like a model. Its models are tried from top to bottom. The next one is used only for a temporary failure, if a model is unavailable, or if a model of another format refuses the translated request, and only before the client has received anything.
       </p>
+      <div data-testid="protocol-guidance" className="mb-200 max-w-form-lg space-y-100 rounded-md border border-line bg-surface-sunken p-150 text-body-sm text-ink-subtle">
+        <p className="text-body-md font-medium text-ink">Models that suit your client</p>
+        <ul className="list-disc space-y-050 pl-300">
+          <li><strong className="font-medium text-ink">Claude Code</strong> sends Anthropic Messages. It works best with models of Anthropic-compatible providers.</li>
+          <li><strong className="font-medium text-ink">Codex CLI</strong> sends OpenAI Responses. It works best with models of providers in the OpenAI Responses format.</li>
+        </ul>
+        <p>A model in the format of your client supports more of its features. The format never changes the order below: a model of another format is tried when its turn comes, with a translated request.</p>
+        <p>A translation can leave out what only the format of the client has, such as prompt cache markers, signed thinking, server tools and beta features.</p>
+      </div>
       <form
         method="post"
         className="max-w-form-lg space-y-200"
@@ -134,7 +142,6 @@ function ComboForm({
           const input = {
             alias: formValue(form, "alias").trim(),
             profileId: formValue(form, "profileId") || null,
-            ...(!combo || preferMatchingProtocol !== combo.preferMatchingProtocol ? { preferMatchingProtocol } : {}),
           };
           // An unchanged list is not sent: it can contain removed models, which the server accepts in no new list.
           if (combo) void patch(reordered ? { ...input, candidates: order } : input);
@@ -186,18 +193,6 @@ function ComboForm({
             </div>
           )}
         </fieldset>
-        <div className="space-y-100 rounded-md border border-line bg-surface-sunken p-150">
-          <div className="flex flex-wrap items-center justify-between gap-100">
-            <span className="text-body-md font-medium text-ink">Prefer matching protocol</span>
-            <Switch checked={preferMatchingProtocol} onChange={setPreferMatchingProtocol} ariaLabel="Prefer matching protocol" />
-          </div>
-          <p className="text-body-sm text-ink-subtle">
-            Off by default: models are tried strictly from top to bottom. When enabled, models whose provider format matches the client endpoint (OpenAI Chat, OpenAI Responses, or Anthropic Messages) are tried first in their listed order, and cross-protocol models act as fallback. This never round-robins across models.
-          </p>
-          <p className="text-body-sm text-ink-subtle">
-            Useful when one upstream (such as DeepSeek) is configured under both OpenAI- and Anthropic-compatible providers inside the same Combo so Claude Code, Codex, and OpenAI SDK clients automatically use their native protocol without translation loss and with stable prompt caching. Note: this overrides top-to-bottom priority whenever a lower-listed model matches the client protocol.
-          </p>
-        </div>
         <Select label="Context modifier profile" name="profileId" defaultValue={combo?.profileId ?? ""}>
           <option value="">None</option>
           {profiles.filter(({ id, status }) => status !== "archived" || id === combo?.profileId).map(({ id }) => <option key={id} value={id}>{profileName(profiles, id)}</option>)}
@@ -249,12 +244,7 @@ function ComboList({ combos, profiles, onCreate }: { combos: Combo[]; profiles: 
               <td className={`${TABLE_CELL} font-medium whitespace-nowrap`}><a className={LINK} href={`./combos?id=${combo.id}`}>{combo.alias}</a></td>
               <td className={TABLE_CELL}>{combo.candidates.map(({ alias, state }) => (state === "available" ? alias : `${alias ?? "removed model"} (skipped)`)).join(", ")}</td>
               <td className={`${TABLE_CELL} text-ink-subtle`}>{profileName(profiles, combo.profileId)}</td>
-              <td className={TABLE_CELL}>
-                <div className="flex flex-wrap gap-075">
-                  <Badge tone={combo.enabled ? "success" : "neutral"}>{combo.enabled ? "enabled" : "disabled"}</Badge>
-                  {combo.preferMatchingProtocol && <Badge tone="neutral" dot={false}>Protocol affinity</Badge>}
-                </div>
-              </td>
+              <td className={TABLE_CELL}><Badge tone={combo.enabled ? "success" : "neutral"}>{combo.enabled ? "enabled" : "disabled"}</Badge></td>
             </tr>
           ))}
         </DataTable>

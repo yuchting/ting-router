@@ -25,8 +25,8 @@ export interface Combo {
   id: string;
   alias: string;
   enabled: boolean;
-  /** When true, candidates matching the client protocol are tried first in configured order. */
-  preferMatchingProtocol: boolean;
+  /** Always false. Earlier releases had this option, and their clients expect the field. It has no effect. */
+  preferMatchingProtocol: false;
   /** In the order in which they are tried. */
   candidates: CandidateView[];
   profileId: string | null;

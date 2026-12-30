@@ -79,11 +79,11 @@ test("a fallback records each attempt with its own counts, and the request once"
   const [row] = await recorded(setup.ting, 1);
   assert.deepEqual([row!.input, row!.output, row!.unknownAttempts, row!.provider], ["70", "8", 1, "c"]);
 
-  // Not contacted: disabled, and a request that this format cannot express.
+  // Not contacted: disabled, and a prompt of which nothing is left in this format.
   setup.providers.update(setup.providerId("a"), { enabled: false });
   setup.replies.b = json(TOOL_ANSWER[CHAT].body);
   setup.combos.update(setup.combo.id, { candidates: ["a", "c", "b"].map(setup.modelId) });
-  assert.equal((await setup.ask(CHAT, { seed: 5 })).status, 200);
+  assert.equal((await setup.ask(CHAT, { messages: [{ role: "user", content: [{ type: "input_audio", input_audio: { data: "AA==", format: "wav" } }] }] })).status, 200);
   assert.deepEqual((await newest(setup.ting, 2)).attempts.map(({ outcome, contacted, usage, upstreamModel, cost }) => [outcome, contacted, usage, upstreamModel, cost.state]), [
     ["skipped", false, null, null, null], ["failed", false, null, "real-c", null], ["completed", true, "final", "real-b", "unknown"],
   ]);

@@ -27,6 +27,9 @@ const REJECTED_MS = 60_000;
 /** How long an admin waits for the vendor when disconnecting. The attempt then goes on without them. */
 const DISCONNECT_WAIT_MS = 8_000;
 
+/** Vendor headers that vendorRequestProfile() makes anew each time. They say nothing about the account. */
+const GENERATED_HEADERS = ["x-request-id"];
+
 const PROBLEMS = {
   disconnected: "Disconnected by an admin.",
   revocation_pending: "Disconnected here. Ending the sign-in at the vendor is still in progress.",
@@ -60,6 +63,8 @@ export interface Access {
   token: string;
   /** Changes with every new token. */
   version: number;
+  /** Changes only with a new sign-in. Null if it is not known. */
+  generation: string | null;
   vendor: VendorAdapter;
   grant: Grant;
 }
@@ -160,14 +165,16 @@ export class Accounts {
       }
       const id = known ? String(known.id) : randomUUID();
       const sealed = usable ? this.seal(id, vendor, tokens) : null;
+      // Random, because after a restore a counter would give the number of a later sign-in again.
+      const generation = randomUUID();
       if (known) {
         this.db
-          .prepare("UPDATE accounts SET client_id = ?, callback = ?, subject = ?, identity = ?, status = ?, problem = ?, credential = ?, renewable = ?, expires_at = ?, checked_at = ?, renewing_until = 0, version = version + 1, updated_at = ? WHERE id = ?")
-          .run(clientId, redirect, tokens.subject, tokens.identity, usable ? "active" : "authentication_required", usable ? null : "permission_missing", sealed, usable && tokens.refreshToken !== null ? 1 : 0, usable ? tokens.expiresAt : null, now, now, id);
+          .prepare("UPDATE accounts SET client_id = ?, callback = ?, subject = ?, identity = ?, status = ?, problem = ?, credential = ?, renewable = ?, expires_at = ?, checked_at = ?, renewing_until = 0, version = version + 1, updated_at = ?, generation = ? WHERE id = ?")
+          .run(clientId, redirect, tokens.subject, tokens.identity, usable ? "active" : "authentication_required", usable ? null : "permission_missing", sealed, usable && tokens.refreshToken !== null ? 1 : 0, usable ? tokens.expiresAt : null, now, now, generation, id);
       } else {
         this.db
-          .prepare("INSERT INTO accounts (id, vendor, label, client_id, callback, subject, identity, status, problem, credential, renewable, expires_at, checked_at, renewing_until, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)")
-          .run(id, vendor.info.id, label, clientId, redirect, tokens.subject, tokens.identity, usable ? "active" : "authentication_required", usable ? null : "permission_missing", sealed, usable && tokens.refreshToken !== null ? 1 : 0, usable ? tokens.expiresAt : null, now, now, now);
+          .prepare("INSERT INTO accounts (id, vendor, label, client_id, callback, subject, identity, status, problem, credential, renewable, expires_at, checked_at, renewing_until, version, created_at, updated_at, generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?)")
+          .run(id, vendor.info.id, label, clientId, redirect, tokens.subject, tokens.identity, usable ? "active" : "authentication_required", usable ? null : "permission_missing", sealed, usable && tokens.refreshToken !== null ? 1 : 0, usable ? tokens.expiresAt : null, now, now, now, generation);
       }
       const account = this.get(id);
       assertPermitted();
@@ -193,11 +200,14 @@ export class Accounts {
    */
   async prepare(target: ProviderTarget): Promise<ProviderTarget> {
     if (!target.account) return target;
-    const { token, version, vendor, grant } = await this.access(target.account.id);
+    const { token, version, generation, vendor, grant } = await this.access(target.account.id);
     if (!vendor.inference) throw unsupported();
     const { format, route } = vendor.inference;
     const profile = vendorRequestProfile(vendor, grant);
-    const vendorHeaders = applyVendorHeaderConfig(profile.vendorHeaders ?? {}, this.vendorHeaders(vendor.info.id));
+    const config = this.vendorHeaders(vendor.info.id);
+    const vendorHeaders = applyVendorHeaderConfig(profile.vendorHeaders ?? {}, config);
+    // What an operator has set under such a name is a setting like any other.
+    const generated = Object.entries(vendorHeaders).filter(([name]) => GENERATED_HEADERS.includes(name) && !Object.keys(config?.overrides ?? {}).some((set) => set.toLowerCase() === name));
     return {
       id: target.id,
       format,
@@ -205,8 +215,9 @@ export class Accounts {
       apiKey: token,
       headers: [],
       ...(Object.keys(vendorHeaders).length > 0 ? { vendorHeaders } : {}),
+      ...(generated.length > 0 ? { generatedHeaders: Object.fromEntries(generated) } : {}),
       ...(profile.bearerAuth ? { bearerAuth: profile.bearerAuth } : {}),
-      account: { id: target.account.id, version, ...(grant.meta ? { meta: grant.meta } : {}) },
+      account: { id: target.account.id, version, vendor: vendor.info.id, ...(generation === null ? {} : { generation }), ...(grant.meta ? { meta: grant.meta } : {}) },
       route,
     };
   }
@@ -593,7 +604,7 @@ export class Accounts {
         hasEarliestRefreshAt: merged.meta?.earliestRefreshAt !== undefined,
       });
       this.logger.history("oauth.refreshed", { vendor: vendor.info.id });
-      return { token: merged.accessToken, version: Number(row.version) + 1, vendor, grant: merged };
+      return { token: merged.accessToken, version: Number(row.version) + 1, generation: row.generation as string | null, vendor, grant: merged };
     } finally {
       resolve(left);
       this.exchanges.delete(key);
@@ -683,7 +694,7 @@ export class Accounts {
     const grant = this.unseal(row, vendor);
     // The column can bring the end forward, never put it off.
     if (grant.expiresAt <= this.now()) throw authenticationRequired();
-    return { token: grant.accessToken, version: Number(row.version), vendor, grant };
+    return { token: grant.accessToken, version: Number(row.version), generation: row.generation as string | null, vendor, grant };
   }
 
   private vendor(row: Row): VendorAdapter {

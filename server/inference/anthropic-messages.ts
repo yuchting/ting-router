@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
-  assertNotEmpty, checkContent, checkFunction, compactTexts, count, errorIn, finishCalls, isReasoningLevel, readText, readTexts, reasoningToBudget, reasoningToEffort, refuseFields, shouldOmitThinking, sseMessage, textBlocks, ToolSequence, usageOf,
-  type CoreEvent, type CoreFinish, type CoreReasoning, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type ReasoningDisplay, type ReasoningLevel, type StreamDecoder, type StreamMonitor, type TextBlock, type ThinkingBlock, type ToolCall, type ToolResult,
+  assertReadable, checkContent, checkFunction, compactTexts, count, encodeNative, errorIn, finishCalls, isReasoningLevel, isSlot, onlyTexts, portable, readText, reasoningToBudget, reasoningToEffort, refuseFields, RequestReader, shouldOmitThinking, sseMessage, textBlocks, ToolSequence, usageOf, withSlots,
+  type CoreEvent, type CoreFinish, type CoreReasoning, type CoreRequest, type CoreResult, type CoreTool, type CoreTurn, type CoreUsage, type Dialect, type Ending, type MediaBlock, type OpaqueSlot, type PortableRequest, type ReasoningDisplay, type ReasoningLevel, type StreamDecoder, type StreamMonitor, type TextBlock, type ThinkingBlock, type ToolCall, type ToolResult,
 } from "./core.ts";
-import type { JsonWork, StreamState } from "./budget.ts";
+import type { JsonWork, Reservation, StreamState } from "./budget.ts";
 import { incompleteStream, invalidForProvider, invalidParameter, invalidResponse, unsupportedOutput, type GatewayError } from "./errors.ts";
 import { Fields, isEmpty, isObject, type JsonObject } from "./json.ts";
 import { providerFailure } from "../provider-client.ts";
+import type { ProviderTarget } from "../providers.ts";
 
 /** This protocol requires an output limit; clients of the others may leave it out. */
 export const DEFAULT_MAX_TOKENS = 8_192;
@@ -176,27 +177,37 @@ function checkInput(body: JsonObject): void {
   for (const name of ["thinking", "metadata", "output_config"]) fields.section(name);
 }
 
-function decodeRequest(body: JsonObject): CoreRequest {
-  const fields = new Fields(body, "");
-  fields.skip("model");
-  const maxTokens = fields.number("max_tokens", { min: 1, max: 100_000_000, integer: true });
-  if (maxTokens === undefined) throw invalidParameter("max_tokens", "is required");
-  const stop = fields.list("stop_sequences");
-  if (!stop.every((entry): entry is string => typeof entry === "string")) throw fields.invalid("stop_sequences", "must contain strings");
+function decodeRequest(body: JsonObject, memory?: Reservation): CoreRequest {
+  const reader = new RequestReader("anthropic-messages", body, memory);
+  const maxTokens = reader.setting("max_tokens", (fields) => {
+    const limit = fields.number("max_tokens", { min: 1, max: 100_000_000, integer: true });
+    if (limit === undefined) throw invalidParameter("max_tokens", "is required");
+    return limit;
+  });
+  const stop = reader.setting("stop_sequences", (fields) => {
+    const list = fields.list("stop_sequences");
+    if (!list.every((entry): entry is string => typeof entry === "string")) throw fields.invalid("stop_sequences", "must contain strings");
+    return list;
+  }) ?? [];
   const request: CoreRequest = {
-    stream: fields.boolean("stream") ?? false,
-    system: readTexts(fields, "system", ["text"]),
-    turns: fields.list("messages").flatMap((message, index) => decodeMessage(new Fields(message, `messages[${index}]`))),
-    tools: fields.list("tools").map((tool, index) => decodeTool(new Fields(tool, `tools[${index}]`))),
+    stream: reader.setting("stream", (fields) => fields.boolean("stream")) ?? false,
+    system: reader.setting("system", (fields) => reader.texts(fields, "system", ["text"])) ?? [],
+    turns: reader.list("messages").flatMap((message, index) => {
+      const turns = reader.entry(message, () => decodeMessage(reader, message, `messages[${index}]`));
+      return isSlot(turns) ? [{ role: "opaque" as const, blocks: [turns] }] : turns;
+    }),
+    tools: reader.list("tools").map((tool, index) => reader.entry(tool, () => decodeTool(reader, tool, `tools[${index}]`))),
     maxTokens,
-    temperature: fields.number("temperature", { min: 0, max: 1 }),
-    topP: fields.number("top_p", { min: 0, max: 1 }),
+    temperature: reader.setting("temperature", (fields) => fields.number("temperature", { min: 0, max: 1 })),
+    topP: reader.setting("top_p", (fields) => fields.number("top_p", { min: 0, max: 1 })),
     ...(stop.length > 0 ? { stop } : {}),
   };
-  if (request.turns.length === 0) throw invalidParameter("messages", "must not be empty");
-  const choiceValue = fields.take("tool_choice");
-  if (choiceValue !== undefined) {
-    const choice = new Fields(choiceValue, "tool_choice");
+  reader.setting("messages", () => {
+    if (request.turns.length === 0) throw invalidParameter("messages", "must not be empty");
+  });
+  reader.setting("tool_choice", (fields) => {
+    if (fields.take("tool_choice") === undefined) return;
+    const choice = fields.nested("tool_choice");
     const type = choice.take("type");
     if (type === "tool") request.toolChoice = { name: choice.string("name") };
     else if (type === "auto" || type === "none") request.toolChoice = type;
@@ -205,55 +216,45 @@ function decodeRequest(body: JsonObject): CoreRequest {
     const single = choice.boolean("disable_parallel_tool_use");
     if (single !== undefined) request.parallelTools = !single;
     choice.finish();
-  }
-  const thinking = fields.section("thinking");
-  let thinkingReasoning: CoreReasoning | undefined;
-  let thinkingDisplay: ReasoningDisplay | undefined;
-  if (thinking) {
-    const type = thinking.take("type");
-    if (type === "disabled") {
-      thinkingReasoning = { mode: "none" };
-    } else if (type === "enabled") {
-      const budgetTokens = thinking.number("budget_tokens", { min: 1024, max: 100_000_000, integer: true });
-      const display = thinking.optionalString("display");
-      if (display !== undefined && display !== "summarized" && display !== "omitted") throw thinking.unsupported("display");
-      thinkingDisplay = display;
-      thinkingReasoning = budgetTokens !== undefined
-        ? { mode: "budget", budgetTokens }
-        : { mode: "auto" };
-    } else if (type === "adaptive") {
-      const display = thinking.optionalString("display");
-      if (display !== undefined && display !== "summarized" && display !== "omitted") throw thinking.unsupported("display");
-      thinkingDisplay = display;
-      thinkingReasoning = { mode: "auto" };
-    } else {
-      throw thinking.unsupported("type");
-    }
-    thinking.finish();
-  }
-  const outputConfig = fields.section("output_config");
-  let outputReasoning: CoreReasoning | undefined;
-  if (outputConfig) {
-    const effort = outputConfig.take("effort");
-    if (effort === "none") outputReasoning = { mode: "none" };
-    else if (effort !== undefined) {
-      if (!isReasoningLevel(effort)) throw outputConfig.unsupported("effort");
-      outputReasoning = { mode: "level", level: effort };
-    }
-    outputConfig.finish();
-  }
+  });
+  const thinking = reader.setting("thinking", (fields) => decodeThinking(fields.section("thinking")));
+  const outputReasoning = reader.setting("output_config", (fields): CoreReasoning | undefined => {
+    const outputConfig = fields.section("output_config");
+    const effort = outputConfig?.take("effort");
+    if (effort !== undefined && effort !== "none" && !isReasoningLevel(effort)) outputConfig!.reject("effort");
+    outputConfig?.finish();
+    return effort === "none" ? { mode: "none" } : isReasoningLevel(effort) ? { mode: "level", level: effort } : undefined;
+  });
   const reasoning: CoreReasoning | undefined =
-    thinkingReasoning?.mode === "none"
-      ? thinkingReasoning
-      : outputReasoning ?? thinkingReasoning;
+    thinking?.reasoning.mode === "none"
+      ? thinking.reasoning
+      : outputReasoning ?? thinking?.reasoning;
   if (reasoning) request.reasoning = reasoning;
-  if (thinkingDisplay && reasoning?.mode !== "none") request.reasoningDisplay = thinkingDisplay;
-  fields.neutral("metadata", isEmpty);
-  fields.finish();
-  return request;
+  if (thinking?.display && reasoning?.mode !== "none") request.reasoningDisplay = thinking.display;
+  reader.fields.neutral("metadata", isEmpty);
+  return reader.finish(request);
 }
 
-function decodeMessage(message: Fields): CoreTurn[] {
+function decodeThinking(thinking: Fields | undefined): { reasoning: CoreReasoning; display?: ReasoningDisplay | undefined } | undefined {
+  if (!thinking) return undefined;
+  const type = thinking.take("type");
+  if (type === "disabled") {
+    thinking.finish();
+    return { reasoning: { mode: "none" } };
+  }
+  if (type !== "enabled" && type !== "adaptive") throw thinking.unsupported("type");
+  const budgetTokens = type === "enabled" ? thinking.number("budget_tokens", { min: 1024, max: 100_000_000, integer: true }) : undefined;
+  const display = thinking.optionalString("display");
+  const isKnown = display === "summarized" || display === "omitted";
+  // How thinking is shown says nothing about how much of it there is.
+  if (display !== undefined && !isKnown) thinking.reject("display");
+  thinking.finish();
+  return { reasoning: budgetTokens === undefined ? { mode: "auto" } : { mode: "budget", budgetTokens }, display: isKnown ? display : undefined };
+}
+
+function decodeMessage(reader: RequestReader, entry: unknown, at: string): CoreTurn[] {
+  const opaque: OpaqueSlot[] = [];
+  const message = reader.open(entry, at, opaque);
   const role = message.take("role");
   if (role !== "user" && role !== "assistant") throw message.unsupported("role");
   const content = message.take("content");
@@ -261,52 +262,75 @@ function decodeMessage(message: Fields): CoreTurn[] {
   const path = message.at("content");
   if (typeof content === "string") {
     if (content === "") throw invalidParameter(path, "must not be empty");
-    return [{ role, blocks: textBlocks([content]) }];
+    return [{ role, blocks: textBlocks([content]), ...withSlots(opaque) }];
   }
   if (!Array.isArray(content) || content.length === 0) throw invalidParameter(path, "must be a non-empty string or list");
 
-  const results: ToolResult[] = [];
-  const texts: TextBlock[] = [];
-  const assistant: (ThinkingBlock | TextBlock | ToolCall)[] = [];
-  for (const [index, entry] of (content as unknown[]).entries()) {
-    const block = new Fields(entry, `${path}[${index}]`);
-    const type = isObject(entry) ? entry.type : undefined;
-    if (type === "text") {
-      const [read] = textBlocks([readText(block, ["text"])]);
-      if (read!.text !== "") (role === "user" ? texts : assistant).push(read!);
-      continue;
-    }
-    block.skip("type");
-    if (type === "tool_use" && role === "assistant") {
-      const input = block.take("input") ?? {};
-      if (!isObject(input)) throw block.invalid("input", "must be an object");
-      block.neutral("caller", (value) => isObject(value) && value.type === "direct");
-      assistant.push({ type: "tool_call", id: block.string("id"), name: block.string("name"), arguments: JSON.stringify(input) });
-    } else if (type === "thinking" && role === "assistant") {
-      const text = block.optionalString("thinking") ?? "";
-      block.optionalString("signature");
-      if (text !== "") assistant.push({ type: "thinking", text });
-    } else if (type === "redacted_thinking" && role === "assistant") {
-      block.optionalString("data");
-    } else if (type === "tool_result" && role === "user") {
-      if (texts.length > 0) throw invalidParameter(block.path, "must come before the text of its message");
-      block.neutral("is_error", (value) => value === false);
-      results.push({ type: "tool_result", id: block.string("tool_use_id"), texts: readTexts(block, "content", ["text"]) });
-    } else {
-      throw block.unsupported("type");
-    }
-    block.finish();
+  const results: (ToolResult<OpaqueSlot> | OpaqueSlot)[] = [];
+  const texts: (TextBlock | OpaqueSlot)[] = [];
+  const assistant: (ThinkingBlock | TextBlock | ToolCall | OpaqueSlot)[] = [];
+  const others = role === "user" ? texts : assistant;
+  for (const [index, raw] of (content as unknown[]).entries()) {
+    const at = `${path}[${index}]`;
+    const block = reader.entry(raw, () => decodeBlock(reader, raw, at, role, texts.length > 0));
+    if (isSlot(block)) (block.tag === "tool_result" && role === "user" && texts.length === 0 ? results : others).push(block);
+    else if (block.type === "tool_result") results.push(block);
+    else if (block.type !== "text") assistant.push(block);
+    else if (block.text !== "" || block.opaque) others.push(block);
   }
   if (role === "assistant") {
-    assertNotEmpty(assistant, message);
-    return [{ role, blocks: assistant }];
+    assertReadable(assistant, message);
+    return [{ role, blocks: assistant, ...withSlots(opaque) }];
   }
-  assertNotEmpty([...results, ...texts], message);
-  return [...(results.length > 0 ? [{ role: "tool" as const, blocks: results }] : []), ...(texts.length > 0 ? [{ role: "user" as const, blocks: texts }] : [])];
+  assertReadable([...results, ...texts], message);
+  return [
+    ...(results.length > 0 ? [{ role: "tool" as const, blocks: results, ...withSlots(opaque) }] : []),
+    ...(texts.length > 0 ? [{ role: "user" as const, blocks: texts, ...withSlots(results.length > 0 ? [] : opaque) }] : []),
+  ];
 }
 
-function decodeTool(tool: Fields): CoreTool {
-  tool.neutral("type", (value) => value === "custom");
+function decodeBlock(reader: RequestReader, raw: unknown, path: string, role: "user" | "assistant", hasText: boolean): ThinkingBlock | TextBlock | ToolCall | ToolResult<OpaqueSlot> | OpaqueSlot {
+  const type = isObject(raw) ? raw.type : undefined;
+  if (type === "text") return reader.text(raw, path, ["text"]);
+  const opaque: OpaqueSlot[] = [];
+  const block = reader.open(raw, path, opaque);
+  block.skip("type");
+  if (type === "tool_use" && role === "assistant") {
+    const input = block.take("input") ?? {};
+    if (!isObject(input)) throw block.invalid("input", "must be an object");
+    block.neutral("caller", (value) => isObject(value) && value.type === "direct");
+    const call = { type: "tool_call" as const, id: block.string("id"), name: block.string("name"), arguments: JSON.stringify(input) };
+    block.finish();
+    return { ...call, ...withSlots(opaque) };
+  }
+  if (type === "thinking" && role === "assistant") {
+    const text = block.optionalString("thinking") ?? "";
+    // Kept, but no reason to refuse the block: it means nothing to another provider.
+    const signature = block.optionalString("signature");
+    if (signature) opaque.push(reader.slot("signature", signature));
+    block.finish();
+    return { type: "thinking", text, ...withSlots(opaque) };
+  }
+  if (type === "redacted_thinking" && role === "assistant") {
+    block.optionalString("data");
+    block.finish();
+    return reader.slot(type, raw);
+  }
+  if (type === "tool_result" && role === "user") {
+    if (hasText) throw invalidParameter(block.path, "must come before the text of its message");
+    block.neutral("is_error", (value) => value === false);
+    const result = { type: "tool_result" as const, id: block.string("tool_use_id"), texts: reader.texts(block, "content", ["text"]) };
+    block.finish();
+    return { ...result, ...withSlots(opaque) };
+  }
+  throw block.unsupported("type");
+}
+
+function decodeTool(reader: RequestReader, raw: unknown, path: string): CoreTool {
+  const opaque: OpaqueSlot[] = [];
+  const tool = reader.open(raw, path, opaque);
+  // The definition of a server tool is not that of a function with more fields.
+  if ((tool.take("type") ?? "custom") !== "custom") throw tool.unsupported("type");
   const description = tool.take("description");
   if (description !== undefined && typeof description !== "string") throw tool.invalid("description", "must be a string");
   const parameters = tool.take("input_schema");
@@ -314,15 +338,17 @@ function decodeTool(tool: Fields): CoreTool {
   const strict = tool.boolean("strict");
   const result: CoreTool = { name: tool.string("name"), parameters, ...(description === undefined ? {} : { description }), ...(strict === undefined ? {} : { strict }) };
   tool.finish();
-  return result;
+  return { ...result, ...withSlots(opaque) };
 }
 
-function encodeRequest(request: CoreRequest, model: string, json: JsonWork): JsonObject {
+function encodeRequest(core: CoreRequest, model: string, json: JsonWork): JsonObject {
+  if (core.native?.protocol === "anthropic-messages") return encodeNative(core.native, model);
+  const request = portable(core);
   if ((request.temperature ?? 0) > 1) throw invalidForProvider("temperature", "must be at most 1 for the provider of this model");
   const messages: { role: string; content: JsonObject[] }[] = [];
   for (const turn of request.turns) {
     const role = turn.role === "assistant" ? "assistant" : "user";
-    const content = turn.blocks.filter((block): block is TextBlock | ToolCall | ToolResult => block.type !== "thinking").map((block) => encodeBlock(block, json));
+    const content = turn.blocks.filter((block): block is TextBlock | MediaBlock | ToolCall | ToolResult => block.type !== "thinking").map((block) => encodeBlock(block, json));
     if (content.length === 0) continue;
     const last = messages.at(-1);
     // Tool results and the text after them belong to one user message here.
@@ -351,6 +377,7 @@ function encodeRequest(request: CoreRequest, model: string, json: JsonWork): Jso
     }
   }
   const reasoningFields = encodeReasoningFields(request.reasoning, request.reasoningDisplay, request.maxTokens, model);
+  const outputConfig = { ...reasoningFields.outputConfig, ...(request.format?.type === "json_schema" ? { format: { type: "json_schema", schema: request.format.schema } } : {}) };
   return {
     model,
     max_tokens: reasoningFields.maxTokens,
@@ -359,7 +386,7 @@ function encodeRequest(request: CoreRequest, model: string, json: JsonWork): Jso
     ...(tools.length > 0 ? { tools } : {}),
     ...encodeToolChoice(request),
     ...(reasoningFields.thinking ? { thinking: reasoningFields.thinking } : {}),
-    ...(reasoningFields.outputConfig ? { output_config: reasoningFields.outputConfig } : {}),
+    ...(isEmpty(outputConfig) ? {} : { output_config: outputConfig }),
     ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
     ...(request.topP === undefined ? {} : { top_p: request.topP }),
     ...(request.stop === undefined ? {} : { stop_sequences: request.stop }),
@@ -381,6 +408,15 @@ function startsWithSignedThinking(blocks: readonly unknown[]): boolean {
     isObject(blocks[0]) &&
     ((blocks[0].type === "thinking" && typeof blocks[0].signature === "string" && blocks[0].signature !== "") || blocks[0].type === "redacted_thinking")
   );
+}
+
+/**
+ * Whether a translated request asks for thinking with a budget in the middle of
+ * a tool loop. That needs the signed thinking before the call, which no other
+ * protocol has; see stripUnsignedThinkingBlocks().
+ */
+export function lacksSignedThinking({ thinking, messages }: JsonObject): boolean {
+  return isObject(thinking) && thinking.budget_tokens !== undefined && Array.isArray(messages) && isToolResultMessage(messages.at(-1));
 }
 
 interface MergedRawTurn {
@@ -463,6 +499,71 @@ export function stripUnsignedThinkingBlocks(body: JsonObject): JsonObject {
     }
   }
   return changed ? { ...body, messages: outputMessages } : body;
+}
+
+const MAX_BREAKPOINTS = 4;
+const CLAUDE_API_ORIGIN = "https://api.anthropic.com";
+
+/**
+ * Whether the provider is known to follow the documented rules for cache
+ * markers: a Claude account, or the Claude API itself. The name of a model
+ * proves nothing, and any other server with this protocol can have its own rules.
+ */
+export function hasClaudeCache({ route, baseUrl }: Pick<ProviderTarget, "route" | "baseUrl">): boolean {
+  return route === "claude-oauth" || baseUrl.origin === CLAUDE_API_ORIGIN;
+}
+
+/** The lifetime that a tool, a block or the request itself asks for, or null without a marker. */
+function cacheLifetime(holder: JsonObject): unknown {
+  const { cache_control: marker } = holder;
+  return isObject(marker) && marker.type === "ephemeral" ? (marker.ttl ?? "5m") : null;
+}
+
+/** Thinking and empty texts. The automatic breakpoint goes to the block before them. */
+function isUncacheable(block: JsonObject): boolean {
+  return block.type === "thinking" || block.type === "redacted_thinking" || (block.type === "text" && block.text === "");
+}
+
+/**
+ * Refuses cache markers that the Claude API is documented to refuse: more than
+ * four breakpoints, 1h after 5m, and one on a tool that is loaded later. It
+ * changes nothing, since only the client knows which marker it can do without.
+ *
+ * Left to the provider: markers inside a block, lifetimes that are not known
+ * here, the settings of toolsets, and an automatic breakpoint for a block that
+ * has one already. The documentation does not settle all of these.
+ */
+export function checkCacheMarkers(body: JsonObject): void {
+  let count = 0;
+  let hasShort = false;
+  /** Of the last block that can have a breakpoint. */
+  let last: unknown = null;
+  const add = (path: string, lifetime: unknown) => {
+    count += 1;
+    if (count > MAX_BREAKPOINTS) throw invalidForProvider(path, `is one cache breakpoint too many: the provider of this model accepts at most ${MAX_BREAKPOINTS}`);
+    if (lifetime === "1h" && hasShort) throw invalidForProvider(path, 'must not have the ttl "1h" after a cache breakpoint of 5 minutes');
+    hasShort ||= lifetime === "5m";
+  };
+  const visit = (blocks: unknown, path: string) => {
+    if (typeof blocks === "string" && blocks !== "") last = null;
+    if (!Array.isArray(blocks)) return;
+    for (const [index, block] of (blocks as unknown[]).entries()) {
+      if (!isObject(block)) continue;
+      const lifetime = cacheLifetime(block);
+      if (lifetime !== null) add(`${path}[${index}].cache_control`, lifetime);
+      if (!isUncacheable(block)) last = lifetime;
+    }
+  };
+  if (Array.isArray(body.tools)) {
+    const deferred = (body.tools as unknown[]).findIndex((tool) => isObject(tool) && tool.defer_loading === true && cacheLifetime(tool) !== null);
+    if (deferred !== -1) throw invalidForProvider(`tools[${deferred}].cache_control`, 'must not be set on a tool with "defer_loading"');
+  }
+  // The order in which the provider puts the prompt together.
+  visit(body.tools, "tools");
+  visit(body.system, "system");
+  if (Array.isArray(body.messages)) for (const [index, message] of (body.messages as unknown[]).entries()) if (isObject(message)) visit(message.content, `messages[${index}].content`);
+  const automatic = cacheLifetime(body);
+  if (automatic !== null && automatic !== last) add("cache_control", automatic);
 }
 
 type AnthropicThinkingModel =
@@ -564,17 +665,25 @@ function encodeReasoningFields(
   return { maxTokens, thinking: { type: "enabled", budget_tokens: budgetTokens, ...displayField } };
 }
 
-function encodeToolChoice({ toolChoice, parallelTools, tools }: CoreRequest): JsonObject {
+function encodeToolChoice({ toolChoice, parallelTools, tools }: PortableRequest): JsonObject {
   if (toolChoice === undefined && (parallelTools !== false || tools.length === 0)) return {};
   if (toolChoice === "none") return { tool_choice: { type: "none" } };
   const choice = toolChoice === undefined || toolChoice === "auto" ? { type: "auto" } : toolChoice === "required" ? { type: "any" } : { type: "tool", ...toolChoice };
   return { tool_choice: { ...choice, ...(parallelTools === false ? { disable_parallel_tool_use: true } : {}) } };
 }
 
-function encodeBlock(block: TextBlock | ToolCall | ToolResult, json: JsonWork): JsonObject {
+function encodeBlock(block: TextBlock | MediaBlock | ToolCall | ToolResult, json: JsonWork): JsonObject {
   if (block.type === "text") return block;
+  if (block.type === "media") {
+    const { kind: type, source, name } = block;
+    return { type, source: "url" in source ? { type: "url", url: source.url } : { type: "base64", media_type: source.mimeType, data: source.data }, ...(type === "document" && name !== undefined ? { title: name } : {}) };
+  }
   if (!/^[A-Za-z0-9_-]+$/.test(block.id)) throw invalidForProvider("tool call ID", "may contain only letters, digits, '_' and '-' for the provider of this model");
-  if (block.type === "tool_result") return { type: "tool_result", tool_use_id: block.id, content: compactTexts(block.texts, "text") };
+  if (block.type === "tool_result") {
+    const texts = onlyTexts(block.texts);
+    const content = texts.length === block.texts.length ? compactTexts(texts, "text") : block.texts.map((part) => (typeof part === "string" ? { type: "text", text: part } : encodeBlock(part, json)));
+    return { type: "tool_result", tool_use_id: block.id, content };
+  }
   const input = block.arguments.trim() === "" ? {} : json.parse(block.arguments);
   if (!input) throw invalidForProvider("tool call arguments", "must be a JSON object");
   return { type: "tool_use", id: block.id, name: block.name, input };

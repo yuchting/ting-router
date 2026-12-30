@@ -89,6 +89,7 @@ Provider API keys, header values, the proxy credential, and the tokens of [accou
   ```sh
   npm run admin -- discard-provider-secrets --accept-secret-loss
   ```
+  If the [context store](../README.md#context-store) has entries, they need the lost key too, and no new key is created for new credentials until they are deleted with `purge-context --all --accept-context-loss`.
 - If a proxy credential is deleted this way, the proxy is **blocked**: provider requests are neither sent directly nor through the proxy without its credential, even if the proxy would accept that. This survives restarts, backups, and restores. To end it, open the Settings page and enter the credential again, or choose "This proxy needs no credential". Turning the proxy off is also possible and means that requests go out directly.
 
 ## Client endpoints
@@ -108,20 +109,21 @@ One redundant `/v1` prefix is collapsed on inference routes, so `/v1/v1/messages
 
 ### Same protocol on both sides
 
-The request is forwarded with only the model name changed, and the answer with only the public name put back. Unknown fields, numbers, stream event names, and event order are kept. SSE comments are shortened, and SSE `id` and `retry` fields are dropped.
+The request is forwarded with only the model name changed, and the answer with only the public name put back. The one exception is the request of a Combo session that is pinned to a [context modifier](combos.md#context-modifiers) profile, with or without rules; its answer is passed on in the same way. Unknown fields, numbers, stream event names, and event order are kept. SSE comments are shortened, and SSE `id` and `retry` fields are dropped.
 
 A stream is forwarded once the provider has sent a valid beginning: `message_start`, `response.created` (or `queued`, `in_progress`), or a chunk whose choice has a `delta` or a finish reason. Heartbeats and unknown events before that wait, so that an early failure still becomes a normal error response. The end is checked as well: a stop reason, a final event that matches its status, and no open tool call. A stream that violates this ends with an error instead of a completion marker. A single Responses answer that is still `queued` or `in_progress` is refused as well. An answer that reports its own failure, such as `response.failed`, is passed on as it is, without secrets.
 
-Refused, because this server cannot honor them:
+Refused, because this server cannot honor them or the provider is known to refuse them:
 
 - Responses: `previous_response_id`, `conversation`, `background`, `prompt`, and `item_reference` items. They refer to state in one provider account.
 - All protocols: `models`, `provider`, `route`, `fallbacks`, `base_url`, `api_base`, `api_key`, `headers`, and `extra_headers`. Some servers let a request choose another model, route, or account with them.
+- Messages, only for a provider with the origin `https://api.anthropic.com` and for a Claude account: `cache_control` markers that the Claude API is documented to refuse. That is more than 4 cache breakpoints, where one at the top level of the request counts as well, a `ttl` of `1h` after a breakpoint of 5 minutes in the order `tools`, `system`, `messages`, and a marker on a tool with `defer_loading`. The markers are never changed. A Combo skips the model. Every other provider can have rules of its own, so it gets the markers unchecked, even if its address is similar or its model has a Claude name. What the documentation leaves open is up to the provider as well: markers inside a content block such as a tool result, the defaults of MCP toolsets, and a top-level marker for a last block that already has one with the same `ttl`.
 
 Everything else is up to the provider, including media, reasoning, structured output, and server tools. File, container, and similar IDs belong to the provider account, which all clients of that provider share. Model names nested inside provider tools are not checked.
 
 ### Different protocols
 
-Any of the three client protocols works with any of the three provider formats, for this subset:
+Any of the three client protocols works with any of the three provider formats. **For a direct model,** this subset is translated, and anything else is refused. **A Combo** refuses hardly anything: it leaves out what has no equivalent and keeps to its order; see [Models of another protocol](combos.md#models-of-another-protocol).
 
 | Feature | Translated |
 | --- | --- |
@@ -141,7 +143,7 @@ Any of the three client protocols works with any of the three provider formats, 
 | Tool results marked as errors (`is_error`) | refused |
 | History items of a Responses client with the status `in_progress` or `incomplete`, or encrypted reasoning items | refused |
 
-"Refused" means status 400 that names the field, or status 502 if the provider's answer cannot be expressed. Nothing is left out silently, with these documented exceptions:
+"Refused" means status 400 that names the field, or status 502 if the provider's answer cannot be expressed. For a direct model, nothing is left out silently, with these documented exceptions:
 
 - Thinking and reasoning blocks **without readable text** are skipped, and readable reasoning blocks in **outbound cross-protocol assistant history** are omitted by default so target APIs never reject foreign or unsigned thinking state. For OpenAI Chat custom providers that require echoed `reasoning_content` on multi-turn tool loops (such as DeepSeek, Kimi/Moonshot, GLM, and MiniMax), enable **Thinking history compatibility** (`thinkingCompat`) on the provider; when enabled, real `reasoning_content` is echoed (including default-on mode and non-tool assistant turns on tool-bearing requests), missing thinking history is refused with status 400 rather than replaced with a fabricated placeholder, and native Combo OpenAI Chat passthrough also validates `reasoning_content` pre-outbound using vendor toggle precedence (`thinking.type` over `reasoning_effort` on DeepSeek/GLM/Kimi, never OR-ing conflicting enable/disable switches) so incompatible candidates are skipped cleanly. The console auto-enables it for new matching providers while preserving saved choices when switching formats in Edit.
 - OpenAI Responses reasoning summaries are opt-in: translated JSON and SSE outputs emit reasoning summary items/events only when `reasoning.summary` (or legacy `generate_summary`) is explicitly set to `"auto"`, `"concise"`, or `"detailed"`, while `output_tokens_details.reasoning_tokens` is still reported. Explicit `summary: null` preserves omitted display independently of `effort`. On Anthropic targets without `effort`, always-on adaptive Claude models (Fable, Mythos, 5.5+) forward `thinking: { type: "adaptive", display }` without altering effort; off-by-default Claude models and DeepSeek Messages leave `thinking` omitted for `summary: null` and refuse display-only `summary: "auto" | "concise" | "detailed"` with status 400 instead of enabling thinking or inventing a budget.
@@ -211,15 +213,19 @@ WebSocket, `/v1/messages/count_tokens`, stored responses, batches, files, embedd
 | What | Reserved | Until |
 | --- | --- | --- |
 | Request | 8 bytes per byte, 192 per JSON value | the provider has answered: the complete response, or the first event of a stream. A Combo reserves this once for all its attempts. |
-| Copy of a request that a context modifier changed | the same. While a rule runs, also the largest result it can have. | the same |
-| Response that is not streamed | the same, then the size of the finished answer | the client has received it |
+| Copy of a request that a context modifier changed | the same. While a rule runs, also the largest result it can have. The texts of all [prompt packs](combos.md#prompt-packs) of the session, before they are read and until the last rule has run. | the same |
+| Canonical form of a request, which a translation and a context modifier need | 256 bytes for each message, content part, and tool that is read, and for each field, message, tool, and part that is kept as it came. A Combo makes it once for all its attempts. | the same |
+| Thinking and reasoning of earlier turns in a Combo | 2 bytes per character of the request, 2 MiB while the stored parts are listed and then 512 bytes for each, and for each part that is put back 4 MiB while it is read and then as for a request. Without room, these parts are left out and the request goes on. | the provider has answered |
+| The same in a new answer | 4 bytes per character of the block that is received, and 2 per byte of each part | the answer has ended |
+| Digests for `store: false` | 512 bytes for each of at most 8,192 | they expire |
+| Response that is not streamed | the same as a request, then the size of the finished answer | the client has received it |
 | Stream event | 12 bytes per character, 192 per JSON value | it was processed and its output taken; the JSON values only while it is processed |
 | Text and tool arguments kept in a stream | 12 bytes per character, 512 per remembered item | the stream ends |
 | Request settings that a translated Responses stream repeats | 12 bytes per character, 192 per JSON value | the stream ends |
 | Output held back until a later event | 4 bytes per character | it is sent |
 | Tool arguments that a translation has to parse | 2 bytes per character, 192 per JSON value | they were translated |
 
-When the allowance is used up, new requests get status 503 `server_busy` with `retry-after`. An answer that no longer fits is refused with the same code but `x-should-retry: false`, because the provider has already billed it. A stream that no longer fits ends with that error. The share is returned when the answer was delivered, failed, or was canceled. The largest request and the largest response fit together, but then almost nothing else does.
+When the allowance is used up, new requests get status 503 `server_busy` with `retry-after`. An answer that no longer fits is refused with the same code but `x-should-retry: false`, because the provider has already billed it. A stream that no longer fits ends with that error. The share is returned when the answer was delivered, failed, or was canceled. The largest request and the largest response fit together, but then almost nothing else does, and a translated request of that size only if it does not consist of very many small parts.
 
 These numbers decide what is admitted. They are estimates on the high side of measurements with Node 24, not a limit on the memory of the process. Garbage that is not collected yet, the base memory of Node, and network buffers come on top, and the garbage collector decides when memory is returned. Error responses of providers (at most 64 KiB) and the model list and test in the console (at most 4 MiB and 1 MiB) have the structure limit but are not part of the allowance. Give the process at least 2 GB, or start Node with a larger `--max-old-space-size` if it handles many large requests.
 

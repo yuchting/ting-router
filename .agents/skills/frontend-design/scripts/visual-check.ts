@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import OpenAI from "openai";
@@ -8,14 +8,17 @@ import { OAuthClient } from "../../../../server/accounts/oauth-client.ts";
 import { openaiCodex, PRODUCTION_VENDORS } from "../../../../server/accounts/providers.ts";
 import { ApiKeys } from "../../../../server/api-keys.ts";
 import { Combos } from "../../../../server/combos.ts";
+import { ContextStore } from "../../../../server/context-store.ts";
 import { Egress } from "../../../../server/egress.ts";
 import { Modifiers } from "../../../../server/modifiers.ts";
 import { createNextRenderer } from "../../../../server/next-renderer.ts";
 import { Pricing } from "../../../../server/pricing.ts";
+import { PromptPacks } from "../../../../server/prompt-packs.ts";
 import { Providers } from "../../../../server/providers.ts";
 import { SecretStore } from "../../../../server/secret-store.ts";
 import { PAGES } from "../../../../shared/pages.ts";
 import { launchOptions } from "../../../../tests/support/browser.ts";
+import { configIn } from "../../../../tests/support/context.ts";
 import { json, startUpstream } from "../../../../tests/support/fake-upstream.ts";
 import { PASSWORD, startTing } from "../../../../tests/support/ting.ts";
 
@@ -205,9 +208,9 @@ async function auditDom(page: Page, vp: ViewportSpec, theme: ThemeMode, path: st
   );
 }
 
-/** Views without a page of their own. The dialogs are opened, but nothing in them is sent. */
-const STATES: readonly { name: string; page: string; path: string; open?: string }[] = [
-  { name: "provider-detail", page: "/providers", path: "/providers?id=" },
+/** Views without a page of their own. The dialogs are opened, but nothing in them is sent. "newest" names the table whose newest ID completes the path. */
+const STATES: readonly { name: string; page: string; path: string; newest?: "providers" | "combos" | "modifier_profiles" | "prompt_packs"; open?: string }[] = [
+  { name: "provider-detail", page: "/providers", path: "/providers?id=", newest: "providers" },
   { name: "vendor-accounts", page: "/providers", path: "/providers?vendor=codex" },
   { name: "vendor-ultra", page: "/providers", path: "/providers?vendor=google-ai-ultra" },
   { name: "dialog-anthropic", page: "/providers", path: "/providers", open: "Add Anthropic Compatible" },
@@ -216,8 +219,14 @@ const STATES: readonly { name: string; page: string; path: string; open?: string
   { name: "dialog-create-key", page: "/endpoint", path: "/endpoint", open: "Create key" },
   { name: "dialog-create-combo", page: "/combos", path: "/combos", open: "Create Combo" },
   { name: "dialog-create-profile", page: "/modifiers", path: "/modifiers", open: "Create profile" },
+  { name: "dialog-create-pack", page: "/modifiers", path: "/modifiers", open: "Create prompt pack" },
+  { name: "dialog-upgrade-pack", page: "/modifiers", path: "/modifiers", open: "Upgrade Caveman" },
+  { name: "dialog-clear-context", page: "/modifiers", path: "/modifiers", open: "Clear context store" },
+  { name: "profile-detail", page: "/modifiers", path: "/modifiers?id=", newest: "modifier_profiles" },
+  { name: "pack-detail", page: "/modifiers", path: "/modifiers?pack=", newest: "prompt_packs" },
+  { name: "dialog-read-version", page: "/modifiers", path: "/modifiers?pack=", newest: "prompt_packs", open: "Read version 1" },
   { name: "dialog-add-price", page: "/pricing", path: "/pricing", open: "Add price" },
-  { name: "combo-detail", page: "/combos", path: "/combos?id=" },
+  { name: "combo-detail", page: "/combos", path: "/combos?id=", newest: "combos" },
 ];
 
 /** Two accounts of one vendor, as if they had signed in and their models had been refreshed. No vendor is contacted. */
@@ -261,6 +270,17 @@ async function seedInstance(ting: Awaited<ReturnType<typeof startTing>>, upstrea
 
   const modifiers = new Modifiers(ting.db);
   const profile = modifiers.create({ name: "default-passthrough" });
+  // A custom pack whose profile still has an earlier version than the active one.
+  const packs = new PromptPacks(ting.db);
+  const pack = packs.create({ slug: "house-rules", name: "House rules", content: "Answer in short sentences.\nName the file before you change it." });
+  const terse = modifiers.create({ name: "terse-sessions", rules: [{ type: "prompt-pack", version: 1, options: { pack: "caveman" } }] });
+  modifiers.update(terse.id, { rules: [{ type: "prompt-pack", version: 1, options: { pack: "caveman" } }, { type: "prompt-pack", version: 1, options: { pack: "house-rules" } }] });
+  packs.update(pack.id, { content: "Answer in short sentences.\nName the file before you change it.\nRun the tests afterwards." });
+
+  // Synthetic entries of conversations that never took place.
+  const store = new ContextStore(configIn(ting.dataDir), secrets);
+  for (const id of ["one", "two", "three"]) store.put("response_chains", { key_id: "k", route_id: "r", response_id: id }, { parent_response_id: null, turn_count: 1 }, Buffer.alloc(40_000, "synthetic "));
+  store.close();
 
   const combos = new Combos(ting.db, providers);
   const primaryModelIds = combos.selectable().filter((m) => m.provider === "primary-openai").map((m) => m.id);
@@ -365,22 +385,33 @@ async function main(): Promise<void> {
             await capture(entry.path, `${seeded.origin}${entry.path}`, true);
           }
 
-          if (theme === "light" || vp.name === "desktop") {
-            for (const { name, path, open } of STATES.filter(({ page: owner }) => shouldVisit(owner))) {
-              const id = path.endsWith("?id=") ? String(seeded.db.prepare(`SELECT id FROM ${name === "combo-detail" ? "combos" : "providers"} ORDER BY created_at DESC, id LIMIT 1`).get()!.id) : "";
-              await capture(path, `${seeded.origin}${path}${id}`, true, name);
-              if (!open) continue;
-              await page.getByRole("button", { name: open }).click();
-              await page.getByRole("dialog").waitFor();
-              const issues = await page.evaluate(() => {
-                const box = document.querySelector("dialog")!.getBoundingClientRect();
-                const isInside = box.left >= 0 && box.right <= window.innerWidth && box.top >= 0 && box.bottom <= window.innerHeight;
-                return [...(isInside ? [] : [`dialog exceeds the viewport: ${JSON.stringify(box)}`]), ...(document.documentElement.scrollWidth > window.innerWidth + 1 ? ["horizontal overflow with a dialog open"] : [])];
-              });
-              const last = results.at(-1)!;
-              await page.screenshot({ path: last.screenshot });
-              last.issues.push(...problems.filter((problem) => !last.issues.includes(problem)), ...issues);
-            }
+          for (const { name, path, newest, open } of STATES.filter(({ page: owner }) => shouldVisit(owner))) {
+            const id = newest ? String(seeded.db.prepare(`SELECT id FROM ${newest} ORDER BY created_at DESC, id LIMIT 1`).get()!.id) : "";
+            await capture(path, `${seeded.origin}${path}${id}`, true, name);
+            if (!open) continue;
+            await page.getByRole("button", { name: open }).click();
+            await page.getByRole("dialog").waitFor();
+            await page.waitForLoadState("networkidle");
+            const issues = await page.evaluate(() => {
+              const dialog = document.querySelector("dialog")!;
+              const box = dialog.getBoundingClientRect();
+              const isInside = box.left >= 0 && box.right <= window.innerWidth && box.top >= 0 && box.bottom <= window.innerHeight;
+              return [
+                ...(isInside ? [] : [`dialog exceeds the viewport: ${JSON.stringify(box)}`]),
+                ...(document.documentElement.scrollWidth > window.innerWidth + 1 ? ["horizontal overflow with a dialog open"] : []),
+                ...(dialog.scrollWidth > dialog.clientWidth ? ["horizontal overflow inside the dialog"] : []),
+              ];
+            });
+            const last = results.at(-1)!;
+            await page.screenshot({ path: last.screenshot });
+            last.issues.push(...problems.filter((problem) => !last.issues.includes(problem)), ...issues);
+            // The rest of a dialog that is longer than the screen.
+            const isLong = await page.evaluate(() => {
+              const dialog = document.querySelector("dialog")!;
+              dialog.scrollTo(0, dialog.scrollHeight);
+              return dialog.scrollTop > 0;
+            });
+            if (isLong) await page.screenshot({ path: last.screenshot.replace(/\.png$/, "-end.png") });
           }
 
           // Capture open navigation drawer on mobile.
@@ -409,7 +440,7 @@ async function main(): Promise<void> {
     await renderer.close();
   }
 
-  writeFileSync(join(outDir, "report.json"), JSON.stringify({ outDir, results }, null, 2));
+  writeFileSync(join(outDir, "report.json"), JSON.stringify({ outDir, buildId: readFileSync(join(process.cwd(), ".next/BUILD_ID"), "utf8"), results }, null, 2));
   const failed = results.filter((item) => item.issues.length > 0);
   console.log(`Captured ${results.length} screenshots to ${outDir}`);
   if (failed.length > 0) {

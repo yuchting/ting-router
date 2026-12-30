@@ -75,6 +75,7 @@ test("the description matches what is sent and never contains entered values", (
   assert.equal(JSON.stringify(described).includes("entered-value"), false);
   const sent = outboundHeaders({ format: "anthropic-messages", apiKey: KEY, headers }, { client: CLIENT, body: true, stream: false });
   assert.deepEqual(described.map((header) => header.name).sort(), Object.keys(sent).sort());
+  for (const header of described) assert.deepEqual(Object.keys(header), ["name", "value", "source"]);
   assert.equal(described.find((header) => header.name === "x-team")?.source, "managed");
   assert.equal(described.find((header) => header.name === "x-api-key")?.source, "protected");
   assert.equal(described.find((header) => header.name === "anthropic-beta")?.source, "client");

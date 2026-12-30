@@ -9,7 +9,7 @@ import { transaction } from "./database.ts";
 import { AppError } from "./errors.ts";
 import { USER_AGENT } from "./outbound-headers.ts";
 import type { SecretStore } from "./secret-store.ts";
-import { assertReachable, parseProxyUrl, parseUpstreamUrl, publicLookup, type ProxyUrl, type ResolveAll, type UpstreamUrl } from "./upstream-url.ts";
+import { assertReachable, parseProxyUrl, parseUpstreamUrl, publicLookup, requestTarget, type ProxyUrl, type ResolveAll, type UpstreamUrl } from "./upstream-url.ts";
 import type { EgressState, EgressTestResult } from "../shared/provider-types.ts";
 
 export const DEFAULT_TEST_URL = "https://www.google.com";
@@ -158,12 +158,10 @@ export class Egress {
       assertReachable(url, this.privateOrigins);
       const transport = this.currentTransport();
       viaProxy = transport.viaProxy;
-      const { pathname } = new URL(url.href);
       const dispatcher = this.privateOrigins.has(url.origin) ? transport.forPrivate : transport.forPublic;
       // undici connects within the call that sends the request, so the connector sees this map.
       const response = await this.opened.run(opened, () => dispatcher.request({
-        origin: url.origin,
-        path: pathname + (url.search ?? ""),
+        ...requestTarget(url),
         method,
         headers,
         body: body ?? null,

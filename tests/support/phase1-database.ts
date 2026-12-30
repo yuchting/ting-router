@@ -257,6 +257,17 @@ export const SCHEMA_8 = `
     CHECK (prefer_matching_protocol IN (0, 1));
   `;
 
+export const SCHEMA_9 = `
+  ALTER TABLE providers ADD COLUMN thinking_compat INTEGER NOT NULL DEFAULT 0
+    CHECK (thinking_compat IN (0, 1));
+  `;
+
+export const SCHEMA_10 = `
+  ALTER TABLE accounts ADD COLUMN generation TEXT CHECK (length(generation) = 36);
+  UPDATE accounts SET generation = lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-'
+    || substr('89ab', 1 + abs(random() % 4), 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)));
+  `;
+
 export const PHASE_1 = { password: "synthetic-password-1", key: "tr_synthetic-phase-1-key", revokedKey: "tr_synthetic-phase-1-revoked", session: "p".repeat(43), publicUrl: "https://example.com/ting" };
 
 export async function createPhase1Database(path: string): Promise<void> {

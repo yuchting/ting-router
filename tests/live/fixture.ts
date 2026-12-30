@@ -12,8 +12,10 @@ import type { Json } from "./plan.ts";
  * - wrong: answers with another text.
  * - no-tool: claims to have read the file, without having called the tool.
  * - echo-error, echo-answer: repeats the credential.
+ * - no-reasoning: omits the low-effort reasoning before the tool call.
+ * - late-reasoning: Responses only. The reasoning before the tool call is in the final output alone, without events of its own.
  */
-export type Fault = "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | { status: number };
+export type Fault = "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | { status: number };
 
 export interface Fixture extends Pick<FakeUpstream, "origin" | "requests" | "close"> {
   fault: Fault | null;
@@ -36,46 +38,97 @@ function nextStep(protocol: Protocol, body: Json, fault: Fault | null): Step {
     const [field] = (schema ?? parameters).required as string[];
     return { call: { name, input: { [field!]: path ?? "note.txt" } } };
   }
+  const readParts = isResult ? /RIGHT: ([0-9A-F]{10})[\s\S]*?LEFT: ([0-9A-F]{10})/.exec(text) : null;
+  if (readParts) return { text: `${readParts[2]}-${readParts[1]}` };
   const parts = /"([0-9A-F]+)" and "([0-9A-F]+)"/.exec(text);
   return { text: parts ? `${parts[1]}-${parts[2]}` : (/[0-9A-F]{6,}-[0-9A-F]{6,}/.exec(text)?.[0] ?? "I have read it.") };
 }
 
+const THOUGHTS = ["I will read ", "the file."];
+const THINKING = THOUGHTS.join("");
+const SIGNATURE = "Zml4dHVyZS1zaWduYXR1cmU=";
+const ENCRYPTED = "Zml4dHVyZS1lbmNyeXB0ZWQ=";
+
 let calls = 0;
 
-function events(protocol: Protocol, model: string, step: Step, isShort: boolean): string[] {
+function events(protocol: Protocol, body: Json, step: Step, fault: Fault | null, isOpenRouter: boolean): string[] {
+  const { model } = body;
+  const input = 50;
+  const read = 7;
+  const write = isOpenRouter ? 11 : 0;
+  const output = 9;
+  const uncached = input - read - write;
+  const inputDetails = { cached_tokens: read, ...(isOpenRouter ? { cache_write_tokens: write } : {}) };
+  const isShort = fault === "endless";
+  const reasoning = (fault !== "no-reasoning" || !("call" in step)) && (protocol === "anthropic-messages" ? body.thinking?.type === "adaptive" && body.output_config?.effort === "low" : body.reasoning?.effort === "low");
+  const summarized = body.thinking?.display === "summarized";
   const id = `call_${(calls += 1)}`;
   const call = "call" in step ? { id, name: step.call.name, input: step.call.input, text: JSON.stringify(step.call.input) } : null;
   const text = "text" in step ? step.text : "";
   if (protocol === "openai-chat") {
     const delta = call ? { role: "assistant", content: null, tool_calls: [{ index: 0, id, type: "function", function: { name: call.name, arguments: call.text } }] } : { role: "assistant", content: text };
-    return [chatChunk(delta, null, { model }), chatChunk({}, isShort ? "length" : call ? "tool_calls" : "stop", { model, usage: { prompt_tokens: 50, completion_tokens: 9, total_tokens: 59 } }), data("[DONE]")];
+    // Both shape and placement follow the providers' Chat Completions usage docs.
+    const usage = {
+      prompt_tokens: input, completion_tokens: output, total_tokens: input + output, prompt_tokens_details: inputDetails,
+      ...(isOpenRouter ? { completion_tokens_details: { reasoning_tokens: reasoning ? 3 : 0 }, cost: 0.000123 } : { prompt_cache_hit_tokens: read, prompt_cache_miss_tokens: uncached }),
+    };
+    return [
+      // The complete reasoning is all chunks in their order, see OpenRouter's "Streaming Behavior Notes".
+      ...(reasoning ? [
+        ...THOUGHTS.map((summary) => ({ reasoning: summary, reasoning_details: [{ type: "reasoning.summary", summary, id: `rs_${id}`, index: 0 }] })),
+        { reasoning_details: [{ type: "reasoning.encrypted", data: ENCRYPTED, id: `rs_${id}`, index: 1 }] },
+      ].map((part) => chatChunk({ role: "assistant", ...part }, null, { model })) : []),
+      chatChunk(delta, null, { model }),
+      chatChunk({}, isShort ? "length" : call ? "tool_calls" : "stop", { model, usage }),
+      data("[DONE]"),
+    ];
   }
   if (protocol === "anthropic-messages") {
     const block = call ? { type: "tool_use", id, name: call.name, input: {} } : { type: "text", text: "" };
     const delta = call ? { type: "input_json_delta", partial_json: call.text } : { type: "text_delta", text };
+    const usage = { input_tokens: uncached, cache_read_input_tokens: read, cache_creation_input_tokens: write };
+    // DeepSeek always reports zero writes. OpenRouter reports the TTL split and does not document cost on streamed Messages.
+    const initialUsage = { ...usage, output_tokens: 1, service_tier: "standard", ...(isOpenRouter ? { cache_creation: { ephemeral_5m_input_tokens: 5, ephemeral_1h_input_tokens: 6 }, inference_geo: null, output_tokens_details: null, server_tool_use: null } : {}) };
+    // OpenRouter's schema requires these fields at the end too, where null means that the first report still holds.
+    const finalUsage = isOpenRouter ? { input_tokens: null, cache_read_input_tokens: null, cache_creation_input_tokens: null, output_tokens: output, output_tokens_details: { thinking_tokens: reasoning ? 3 : 0 }, server_tool_use: null } : { ...usage, output_tokens: output, service_tier: "standard" };
     return [
-      { type: "message_start", message: { id: `msg_${id}`, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 50, output_tokens: 1 } } },
-      { type: "content_block_start", index: 0, content_block: block },
-      { type: "content_block_delta", index: 0, delta },
-      { type: "content_block_stop", index: 0 },
-      { type: "message_delta", delta: { stop_reason: isShort ? "max_tokens" : call ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 9 } },
+      { type: "message_start", message: { id: `msg_${id}`, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: initialUsage } },
+      ...(reasoning ? [
+        { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: summarized ? THINKING : "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: SIGNATURE } },
+        { type: "content_block_stop", index: 0 },
+      ] : []),
+      { type: "content_block_start", index: Number(reasoning), content_block: block },
+      { type: "content_block_delta", index: Number(reasoning), delta },
+      { type: "content_block_stop", index: Number(reasoning) },
+      { type: "message_delta", delta: { stop_reason: isShort ? "max_tokens" : call ? "tool_use" : "end_turn", stop_sequence: null }, usage: finalUsage },
       { type: "message_stop" },
     ].map((event) => named(event as never));
   }
   const status = isShort ? "incomplete" : "completed";
   const item = call ? { id: `fc_${id}`, type: "function_call", call_id: id, name: call.name, arguments: call.text, status } : { id: `msg_${id}`, type: "message", role: "assistant", status, content: [{ type: "output_text", text, annotations: [] }] };
-  const response = (state: string, output: Json[]) => ({
-    id: `resp_${id}`, object: "response", created_at: 1, status: state, model, output, error: null, incomplete_details: state === "incomplete" ? { reason: "max_output_tokens" } : null, usage: output.length > 0 ? { input_tokens: 50, output_tokens: 9, total_tokens: 59 } : null,
+  const usage = {
+    input_tokens: input, input_tokens_details: inputDetails, output_tokens: output, total_tokens: input + output,
+    output_tokens_details: { reasoning_tokens: reasoning ? 3 : 0 }, ...(isOpenRouter ? { cost: 0.000456 } : {}),
+  };
+  const response = (state: string, items: Json[]) => ({
+    id: `resp_${id}`, object: "response", created_at: 1, status: state, model, output: items, error: null, incomplete_details: state === "incomplete" ? { reason: "max_output_tokens" } : null, usage: state === "in_progress" ? null : usage,
   });
-  const at = { output_index: 0, item_id: item.id };
+  const reasoningItem = { type: "reasoning", id: `rs_${id}`, summary: [], status: "completed", encrypted_content: ENCRYPTED };
+  const at = { output_index: Number(reasoning), item_id: item.id };
   return [
     { type: "response.created", response: response("in_progress", []) },
-    { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", ...(call ? { arguments: "" } : { content: [] }) } },
+    ...(reasoning && !(fault === "late-reasoning" && call) ? [
+      { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: reasoningItem.id, summary: [], status: "in_progress" } },
+      { type: "response.output_item.done", output_index: 0, item: reasoningItem },
+    ] : []),
+    { type: "response.output_item.added", output_index: at.output_index, item: { ...item, status: "in_progress", ...(call ? { arguments: "" } : { content: [] }) } },
     ...(call
       ? [{ type: "response.function_call_arguments.delta", ...at, delta: call.text }, { type: "response.function_call_arguments.done", ...at, arguments: call.text }]
       : [{ type: "response.content_part.added", ...at, content_index: 0, part: { type: "output_text", text: "", annotations: [] } }, { type: "response.output_text.delta", ...at, content_index: 0, delta: text }, { type: "response.output_text.done", ...at, content_index: 0, text }]),
-    { type: "response.output_item.done", output_index: 0, item },
-    { type: `response.${status}`, response: response(status, [item]) },
+    { type: "response.output_item.done", output_index: at.output_index, item },
+    { type: `response.${status}`, response: response(status, reasoning ? [reasoningItem, item] : [item]) },
   ].map((event, index) => named({ ...event, sequence_number: index } as never));
 }
 
@@ -88,7 +141,9 @@ function answer(res: ServerResponse, request: RecordedRequest, fault: Fault | nu
   if (typeof fault === "object" && fault !== null) return json({ error: { type: "synthetic", message: "Synthetic failure." } }, fault.status)(res, request);
   const body = request.body as Json;
   const step = fault === "echo-answer" ? { text: `Your key is ${credential}, is it not?` } : nextStep(protocol, body, fault);
-  const all = events(protocol, body.model as string, step, fault === "endless");
+  // Direct client probes also use /v1; only the gateway uses DeepSeek's unversioned or /anthropic paths.
+  const isOpenRouter = /^\/(?:api\/)?v1\//.test(request.url);
+  const all = events(protocol, body, step, fault, isOpenRouter);
   // Comments are allowed at any place, and real providers send them while they wait.
   return sse([": waiting\n\n", ...(fault === "cut" ? all.slice(0, -2) : all)])(res, request);
 }

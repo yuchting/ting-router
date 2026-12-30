@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { listenLoopback } from "../support/proxy.ts";
 import { tempDir } from "../support/temp.ts";
 import { ALIAS, type Gateway } from "./gateway.ts";
-import { MAX_OUTPUT_TOKENS, UsageError, type CaseSpec, type ClientName, type Contract, type Json } from "./plan.ts";
+import { UsageError, type CaseSpec, type ClientName, type Contract, type Json } from "./plan.ts";
 
 /** The only file that a client may read. */
 export const NOTE = "note.txt";
@@ -17,6 +17,7 @@ export const TOOL: Record<ClientName, string> = { claude: "Read", opencode: "rea
 interface Program {
   label: string;
   variable: string;
+  install: string;
   /** What "--version" prints, with the version as its only group. */
   version: RegExp;
   /** The version whose requests and events this test was written for. */
@@ -24,8 +25,8 @@ interface Program {
 }
 
 const PROGRAMS: Record<ClientName, Program> = {
-  claude: { label: "Claude Code", variable: "TING_CLAUDE", version: /^(\d+\.\d+\.\d+) \(Claude Code\)$/, tested: "2.1.358" },
-  opencode: { label: "OpenCode", variable: "TING_OPENCODE", version: /^opencode v(\d+\.\d+\.\d+)$/, tested: "2.6.7" },
+  claude: { label: "Claude Code", variable: "TING_CLAUDE", install: "npm install -g @anthropic-ai/claude-code", version: /^(\d+\.\d+\.\d+) \(Claude Code\)$/, tested: "2.1.358" },
+  opencode: { label: "OpenCode", variable: "TING_OPENCODE", install: "npm install -g @opencode/cli", version: /^opencode v(\d+\.\d+\.\d+)$/, tested: "2.6.7" },
 };
 
 export interface Client {
@@ -57,12 +58,28 @@ function isProgram(path: string): boolean {
   }
 }
 
-/** The program from the variable, or else the first one in PATH. There is no replacement for a missing one. */
+/** The program from the variable, or else the first one in PATH. There is no replacement for a missing override. */
+function programPath(name: ClientName, env: NodeJS.ProcessEnv): string | undefined {
+  const chosen = env[PROGRAMS[name].variable];
+  if (chosen) return isAbsolute(chosen) && isProgram(chosen) ? chosen : undefined;
+  return (env.PATH ?? "").split(delimiter).filter(isAbsolute).map((directory) => join(directory, name)).find(isProgram);
+}
+
+function missingProgram(name: ClientName): string {
+  const { label, variable, install } = PROGRAMS[name];
+  return `${label} was not found. Install with ${install}, or set ${variable} to the absolute path of its executable.`;
+}
+
+/** Discover all missing executables without running a client or opening its profile. */
+export function assertClientsPresent(names: Iterable<ClientName>, env: NodeJS.ProcessEnv): void {
+  const missing = [...names].filter((name) => programPath(name, env) === undefined);
+  if (missing.length > 0) throw new UsageError(missing.map(missingProgram).join("\n"));
+}
+
 export async function findClient(name: ClientName, env: NodeJS.ProcessEnv): Promise<Client> {
   const { label, variable, version: pattern, tested } = PROGRAMS[name];
-  const chosen = env[variable];
-  const path = chosen ? chosen : (env.PATH ?? "").split(delimiter).filter(isAbsolute).map((directory) => join(directory, name)).find(isProgram);
-  if (path === undefined || !isAbsolute(path) || !isProgram(path)) throw new UsageError(`${label} was not found. Install it, or set ${variable} to the absolute path of its executable.`);
+  const path = programPath(name, env);
+  if (path === undefined) throw new UsageError(missingProgram(name));
   const home = tempDir();
   try {
     const { status, output } = await launch([path, "--version"], { env: baseEnv(home.path), cwd: home.path, timeoutMs: 30_000, signal: new AbortController().signal });
@@ -221,8 +238,8 @@ const claude: Setup = ({ spec, contract, gateway, directory, prompt }) => ({
   ],
   env: {
     CLAUDE_CONFIG_DIR: join(directory, "claude"), ANTHROPIC_BASE_URL: gateway.origin, ANTHROPIC_API_KEY: gateway.secret,
-    CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(MAX_OUTPUT_TOKENS), CLAUDE_CODE_EXTRA_BODY: JSON.stringify(contract.settings), CLAUDE_CODE_EFFORT_LEVEL: "unset",
-    CLAUDE_CODE_MAX_RETRIES: "0", CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1", DISABLE_COMPACT: "1", DISABLE_PROMPT_CACHING: "1", CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1", CLAUDE_CODE_ATTRIBUTION_HEADER: "0",
+    CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(spec.outputCap), CLAUDE_CODE_EXTRA_BODY: JSON.stringify(contract.settings), CLAUDE_CODE_EFFORT_LEVEL: "unset",
+    CLAUDE_CODE_MAX_RETRIES: "0", CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1", DISABLE_COMPACT: "1", CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1", CLAUDE_CODE_ATTRIBUTION_HEADER: "0",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_DISABLE_FEATURE_FLAGS: "1", CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1", DISABLE_UPDATES: "1",
   },
 });
@@ -238,7 +255,7 @@ const openCode: Setup = ({ spec, contract, gateway, directory, prompt }) => {
     settings: { baseURL: `${gateway.origin}/v1`, apiKey: gateway.secret, ...(spec.protocol === "openai-responses" ? { transport: "http" } : {}) },
     body: contract.settings,
     ...(spec.protocol === "openai-chat" ? { compatibility: { maxTokensField: contract.cap } } : {}),
-    models: { [ALIAS]: { name: ALIAS, limit: { context: 100_000, output: MAX_OUTPUT_TOKENS } } },
+    models: { [ALIAS]: { name: ALIAS, limit: { context: 100_000, output: spec.outputCap } } },
   };
   writeFileSync(join(config, "opencode.json"), JSON.stringify({
     $schema: "https://opencode.ai/config.json", update: "disable", snapshots: false, formatter: false, lsp: false, compaction: { auto: false },

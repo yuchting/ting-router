@@ -4,7 +4,10 @@ import { isDeepStrictEqual } from "node:util";
 import { Egress, EgressError, type EgressRequest } from "../../server/egress.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
 import { TOOL } from "./clients.ts";
-import { MAX_OUTPUT_TOKENS, UsageError, type CaseSpec, type Contract, type Json, type Plan } from "./plan.ts";
+import { contractOf, UsageError, type CaseSpec, type Contract, type Json, type Plan } from "./plan.ts";
+import { ReasoningWitness, type ReasoningReplay } from "./reasoning.ts";
+import { OpenRouterCostObserver } from "./reported-cost.ts";
+import { StreamWitness } from "./stream-witness.ts";
 
 /** Where admitted requests go. Only the two functions below make one, so that a real key and a local address never meet. */
 export type Transport = { readonly mode: "live"; readonly credential: string; readonly origin: null } | { readonly mode: "fixture"; readonly credential: string; readonly origin: string };
@@ -28,6 +31,9 @@ export interface CaseGate {
   readonly refused: readonly Refusal[];
   /** The bodies of those let through. In memory only, for the checks of the case. */
   readonly bodies: readonly Json[];
+  /** Only OpenRouter: USD charge reported for each admitted request, in admission order. */
+  readonly reportedCosts: readonly (number | null)[];
+  reasoningReplay(callId: string | null): ReasoningReplay;
   close(): void;
 }
 
@@ -35,9 +41,13 @@ interface Open {
   spec: CaseSpec;
   contract: Contract;
   onRefusal: () => void;
+  onSent: (sentAt: number) => void;
+  reasoning: ReasoningWitness | null;
+  reasoningStream: StreamWitness | null;
   posts: number;
   refused: Refusal[];
   bodies: Json[];
+  reportedCosts: (number | null)[];
 }
 
 /** The fields that the clients send with the settings of clients.ts. Any other one could cost more, or choose another model or tool. */
@@ -63,8 +73,9 @@ export class Gate {
     return this.total;
   }
 
-  open(spec: CaseSpec, onRefusal: () => void = () => undefined): CaseGate {
-    const own: Open = { spec, contract: this.plan.vendor.contracts[spec.protocol], onRefusal, posts: 0, refused: [], bodies: [] };
+  open(spec: CaseSpec, onRefusal: () => void = () => undefined, onSent: (sentAt: number) => void = () => undefined): CaseGate {
+    const reasoning = spec.task === "read" && spec.reasoning === "low" ? new ReasoningWitness(spec.protocol) : null;
+    const own: Open = { spec, contract: contractOf(this.plan.vendor, spec), onRefusal, onSent, reasoning, reasoningStream: null, posts: 0, refused: [], bodies: [], reportedCosts: [] };
     this.current = own;
     return {
       get posts() {
@@ -72,6 +83,12 @@ export class Gate {
       },
       refused: own.refused,
       bodies: own.bodies,
+      reportedCosts: own.reportedCosts,
+      reasoningReplay: (id) => {
+        if (!reasoning) return "not_applicable";
+        if (own.reasoningStream?.failed) return "observation_failed";
+        return id === null ? "not_observed" : reasoning.replayed(own.bodies[1], id);
+      },
       close: () => {
         if (this.current === own) this.current = null;
       },
@@ -96,10 +113,12 @@ export class Gate {
     const body = this.planned(request, own);
     if (!body) throw refuse("unplanned_request");
     if (own.posts >= own.spec.maxPosts) throw refuse("case_budget");
-    if (this.total >= this.plan.maxPosts) throw refuse("run_budget");
+    if (this.total >= Math.min(this.plan.maxPosts, this.plan.vendor.maxRunPosts)) throw refuse("run_budget");
     own.posts += 1;
     this.total += 1;
     own.bodies.push(body);
+    if (this.plan.vendor.id === "openrouter") own.reportedCosts.push(null);
+    own.onSent(Date.now());
     const { origin } = this.transport;
     if (origin === null) return request;
     return { ...request, url: { ...request.url, origin, hostname: "127.0.0.1", href: origin + new URL(request.url.href).pathname } };
@@ -109,8 +128,39 @@ export class Gate {
   install(): () => void {
     const original = Egress.prototype.request;
     const admit = (request: EgressRequest) => this.admit(request);
+    const observe = () => {
+      const own = this.current!;
+      const index = own.posts - 1;
+      const reasoning = index === 0 ? own.reasoning : null;
+      const cost = this.plan.vendor.id === "openrouter" ? new OpenRouterCostObserver(own.spec.protocol) : null;
+      if (!reasoning && !cost) return null;
+      const stream = new StreamWitness((frame) => {
+        reasoning?.observe(frame);
+        cost?.observe(frame);
+      });
+      if (reasoning) own.reasoningStream = stream;
+      const recordCost = () => { if (cost) own.reportedCosts[index] = stream.failed ? null : cost.amount; };
+      return { stream, recordCost };
+    };
     Egress.prototype.request = async function (this: Egress, request) {
-      return original.call(this, admit(request));
+      const admitted = admit(request);
+      const observation = observe();
+      const response = await original.call(this, admitted);
+      if (observation && response.statusCode === 200) {
+        // Observe chunks as the server pulls them. Keep its original bytes, backpressure and body lifecycle.
+        const { stream, recordCost } = observation;
+        const iterator = response.body.iterator.bind(response.body);
+        response.body.iterator = async function* (options) {
+          for await (const chunk of iterator(options)) {
+            stream.feed(chunk as Buffer);
+            recordCost();
+            yield chunk;
+          }
+          stream.end();
+          recordCost();
+        } as typeof response.body.iterator;
+      }
+      return response;
     };
     return () => void (Egress.prototype.request = original);
   }
@@ -151,10 +201,10 @@ export class Gate {
     };
     const isPlanned =
       Object.keys(body).every((name) => known.includes(name)) &&
-      body.model === this.plan.model &&
+      body.model === spec.model &&
       body.stream === true &&
       (body.store ?? false) === false &&
-      Number.isInteger(limit) && (limit as number) > 0 && (limit as number) <= MAX_OUTPUT_TOKENS &&
+      limit === spec.outputCap &&
       Object.entries(settings).every(([name, value]) => isDeepStrictEqual(body[name], value)) &&
       Array.isArray(tools) && tools.length <= (spec.task === "read" ? 1 : 0) && tools.every(isTool);
     return isPlanned ? body : null;

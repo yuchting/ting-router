@@ -20,6 +20,9 @@ export interface Gateway {
   /** What the server itself recorded about each request and each attempt. Without content. */
   requests: RequestRecord[];
   attempts: AttemptRecord[];
+  /** Gate admission times, keyed by server trace rather than attempt completion order. */
+  sentAtByTrace: ReadonlyMap<string, number>;
+  markSent(sentAt: number): void;
   stop(): Promise<void>;
 }
 
@@ -27,6 +30,12 @@ export interface Gateway {
 export async function startGateway(plan: Plan, spec: CaseSpec, transport: Transport, directory: string, onAttempt: (record: AttemptRecord) => void = () => undefined): Promise<Gateway> {
   const requests: RequestRecord[] = [];
   const attempts: AttemptRecord[] = [];
+  const sentAtByTrace = new Map<string, number>();
+  let pendingTrace: string | null = null;
+  const markSent = (sentAt: number) => {
+    if (pendingTrace !== null) sentAtByTrace.set(pendingTrace, sentAt);
+    pendingTrace = null;
+  };
   // Plain HTTP and loopback are allowed for the fixture alone. In a live run the server is as strict as in production.
   const privateUpstreams = new Set(transport.origin === null ? [] : [transport.origin]);
   const ting = await startTing({
@@ -34,7 +43,20 @@ export async function startGateway(plan: Plan, spec: CaseSpec, transport: Transp
     bootstrapped: false,
     privateUpstreams,
     limits: { headersTimeoutMs: 120_000, idleTimeoutMs: 90_000 },
-    hooks: { request: (record) => void requests.push(record), attempt: (record) => (attempts.push(record), onAttempt(record)) },
+    hooks: {
+      request: (record) => void requests.push(record),
+      attempt: (record) => (attempts.push(record), onAttempt(record)),
+      // Do not retain any content. The direct-model gateway calls attempt()
+      // and enters Egress.request() in the same turn. Only admission consumes
+      // the trace; refused and unsent attempts never enter the usage totals.
+      capture: (traceId) => ({
+        original() {}, modified() {}, failed() {}, answer() {},
+        attempt() {
+          pendingTrace = traceId;
+          queueMicrotask(() => { if (pendingTrace === traceId) pendingTrace = null; });
+        },
+      }),
+    },
   });
   try {
     // Before there is a credential in it, so that nobody else on this machine can become its admin.
@@ -42,8 +64,8 @@ export async function startGateway(plan: Plan, spec: CaseSpec, transport: Transp
     const { secret } = new ApiKeys(ting.db).create("live smoke");
     const providers = new Providers(ting.db, new SecretStore(ting.db, join(ting.dataDir, "provider.key")), privateUpstreams);
     const { id } = providers.create({ name: plan.vendor.label, format: spec.protocol, baseUrl: plan.vendor.contracts[spec.protocol].base, apiKey: transport.credential });
-    providers.setModels(id, [{ upstreamModel: plan.model, alias: ALIAS }]);
-    return { origin: ting.origin, secret, requests, attempts, stop: ting.stop };
+    providers.setModels(id, [{ upstreamModel: spec.model, alias: ALIAS }]);
+    return { origin: ting.origin, secret, requests, attempts, sentAtByTrace, markSent, stop: ting.stop };
   } catch (error) {
     await ting.stop();
     throw error;

@@ -1,7 +1,7 @@
 import type { ProviderResponse } from "../provider-client.ts";
 import { mediaType } from "../provider-client.ts";
 import type { StreamState } from "./budget.ts";
-import type { CoreEvent, CoreFinish, CoreRequest, CoreResult, CoreUsage, StreamMessage } from "./core.ts";
+import { onlyTexts, portable, type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreUsage, type MediaBlock, type StreamMessage } from "./core.ts";
 import { incompleteStream, invalidForProvider, invalidResponse } from "./errors.ts";
 import { classifyGeminiThinking, resolveGeminiThinkingLevel } from "./google-thinking.ts";
 import { isObject, type JsonObject } from "./json.ts";
@@ -24,11 +24,12 @@ const FINISH_MAP: Record<string, CoreFinish> = {
 };
 
 /** Translates a portable CoreRequest into a stateless Gemini Interactions API body. */
-export function encodeInteractionsBody(request: CoreRequest, model: string): JsonObject {
+export function encodeInteractionsBody(core: CoreRequest, model: string): JsonObject {
+  const request = portable(core);
   const input: JsonObject[] = [];
   for (const turn of request.turns) {
     if (turn.role === "user") {
-      const content = turn.blocks.map((block) => ({ type: "text", text: block.text }));
+      const content = turn.blocks.map((block) => encodeContent(block.type === "text" ? block.text : block));
       if (content.length > 0) input.push({ type: "user_input", content });
     } else if (turn.role === "assistant") {
       for (const block of turn.blocks) {
@@ -49,13 +50,14 @@ export function encodeInteractionsBody(request: CoreRequest, model: string): Jso
           });
         }
       }
-    } else {
+    } else if (turn.role === "tool") {
       for (const block of turn.blocks) {
+        const texts = onlyTexts(block.texts);
         input.push({
           type: "function_result",
           call_id: block.id,
-          result: block.texts.join("\n"),
-          is_error: false,
+          result: texts.length === block.texts.length ? texts.join("\n") : block.texts.map(encodeContent),
+          is_error: block.isError === true,
         });
       }
     }
@@ -104,9 +106,16 @@ export function encodeInteractionsBody(request: CoreRequest, model: string): Jso
     stream: true,
     ...(systemText ? { system_instruction: systemText } : {}),
     ...(tools.length > 0 ? { tools } : {}),
+    ...(request.format?.type === "json_schema" ? { response_format: { type: "text", mime_type: "application/json", schema: request.format.schema } } : {}),
     generation_config: generationConfig,
     input,
   };
+}
+
+function encodeContent(part: string | MediaBlock): JsonObject {
+  if (typeof part === "string") return { type: "text", text: part };
+  const { kind: type, source } = part;
+  return { type, ...("url" in source ? { uri: source.url } : { data: source.data, mime_type: source.mimeType }) };
 }
 
 export function interactionsTestBody(model: string): JsonObject {

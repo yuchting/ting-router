@@ -436,6 +436,41 @@ test("Claude paste URL & code#state, exact JSON key order, Axios UA, profile/rol
   assert.ok(mock.to("/api/oauth/claude_cli/roles").length === 1);
 });
 
+test("a Claude account follows the documented rules for cache markers because of its route, not of an address or a model name", async () => {
+  const mock = await startMock();
+  cleanups.push(() => mock.close());
+  mock.setHandler((req, res) => {
+    if (req.path === "/v1/oauth/token") return sendJson(res, { access_token: "synthetic-at", refresh_token: "synthetic-rt", expires_in: 8 * 3600, scope: "user:profile user:inference" });
+    if (req.path === "/api/oauth/profile") return sendJson(res, { account: { uuid: "synthetic-uuid", email: "synthetic@example.com" }, organization: { uuid: "org-1" } });
+    if (req.path === "/api/oauth/claude_cli/roles") return sendJson(res, { roles: ["user"] });
+    if (req.path === "/v1/messages") return sendJson(res, { id: "msg_1", type: "message", role: "assistant", model: req.json.model, content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 4, output_tokens: 2 } });
+    res.writeHead(404).end();
+  });
+  const { admin, secret, ting } = await setup([claudeCode({ authOrigin: mock.origin, tokenOrigin: mock.origin, apiOrigin: mock.origin })], [mock.origin]);
+  const started = (await admin.send("POST", "/api/accounts/authorizations", { vendor: "claude", flow: "paste", label: "Claude", confirmed: true })).json.authorization;
+  const done = (await admin.send("POST", `/api/accounts/authorizations/${started.id}/complete`, { pasted: `synthetic-code#${new URL(started.url).searchParams.get("state")}` })).json.authorization;
+  assert.equal(done.state, "completed");
+  const { provider } = (await admin.send("POST", `/api/accounts/${done.accountId}/provider`, { name: "Claude account" })).json;
+  await admin.send("PUT", `/api/providers/${provider.id}/models`, { models: [{ upstreamModel: "my-model", alias: "account-model" }] });
+
+  const system = (count: number) => Array.from({ length: count }, (_, index) => ({ type: "text", text: `t${index}`, cache_control: { type: "ephemeral" } }));
+  const ask = (count: number) =>
+    fetch(`${ting.origin}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${secret}`, "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ model: "account-model", max_tokens: 16, system: system(count), messages: [{ role: "user", content: "hi" }] }),
+    });
+  const refused = await ask(5);
+  assert.equal(refused.status, 400);
+  assert.match(((await refused.json()) as any).error.message, /^"system\[4\]\.cache_control" /);
+  assert.equal(mock.to("/v1/messages").length, 0);
+  assert.equal((await ask(4)).status, 200);
+  const [sent] = mock.to("/v1/messages");
+  assert.match(sent!.json.system[0].text, /^x-anthropic-billing-header:/);
+  assert.equal("cache_control" in sent!.json.system[0], false);
+  assert.deepEqual(sent!.json.system.slice(1), system(4));
+});
+
 test("Google AI Ultra enforces DPoP proof, nonce/clock-skew retry, non-DPoP revoke, and Interactions billing fence", async () => {
   const mock = await startMock();
   cleanups.push(() => mock.close());

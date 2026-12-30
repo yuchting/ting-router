@@ -1,0 +1,169 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import { transaction } from "./database.ts";
+import type { Egress } from "./egress.ts";
+import { AppError } from "./errors.ts";
+import { digestOfText, isPackRef, PACK_PRESETS } from "./prompt-pack-presets.ts";
+import { fetchPackText } from "./prompt-pack-source.ts";
+import type { PackSnapshot, PackSource } from "./rule-contract.ts";
+import { isProfileName } from "../shared/combo-types.ts";
+import { isPackSlug, isPackText, PACK_LIMITS, type PromptPack, type PromptPackVersion } from "../shared/prompt-pack-types.ts";
+
+type Row = Record<string, SQLOutputValue>;
+
+/**
+ * Prompt packs and their versions. A version never changes, and cannot be
+ * removed while any revision of a profile refers to it. A new version changes
+ * no rule: an admin has to save the rule again, which makes a new revision, and
+ * that one is for new sessions only.
+ */
+export class PromptPacks implements PackSource {
+  private readonly db: DatabaseSync;
+  private readonly now: () => number;
+  private upgrading = false;
+
+  constructor(db: DatabaseSync, now: () => number = Date.now) {
+    this.db = db;
+    this.now = now;
+  }
+
+  list(): PromptPack[] {
+    return this.db.prepare("SELECT * FROM prompt_packs ORDER BY source_kind = 'custom', slug").all().map(viewOf);
+  }
+
+  get(id: string): PromptPack {
+    const row = this.db.prepare("SELECT * FROM prompt_packs WHERE id = ?").get(id);
+    if (!row) throw new AppError(404, "not_found", "Prompt pack not found.");
+    return viewOf(row);
+  }
+
+  /** Newest first, without the texts. */
+  versions(id: string): PromptPackVersion[] {
+    this.get(id);
+    return this.db.prepare("SELECT version, upstream_ref, sha256, octet_length(content) AS bytes, created_at FROM prompt_pack_versions WHERE pack_id = ? ORDER BY version DESC").all(id).map((row) => ({
+      version: Number(row.version), upstreamRef: row.upstream_ref as string | null, sha256: String(row.sha256), bytes: Number(row.bytes), createdAt: Number(row.created_at),
+    }));
+  }
+
+  size(slug: string, version: number, sha256: string): number | null {
+    const row = this.db.prepare("SELECT octet_length(v.content) AS bytes FROM prompt_packs p JOIN prompt_pack_versions v ON v.pack_id = p.id WHERE p.slug = ? AND v.version = ? AND v.sha256 = ?").get(slug, version, sha256);
+    return row ? Number(row.bytes) : null;
+  }
+
+  /** Not cached: a restore can replace a version by another one with the same number. */
+  snapshot(slug: string, version?: number): PackSnapshot | null {
+    const row = this.db
+      .prepare("SELECT v.version, v.sha256, v.content FROM prompt_packs p JOIN prompt_pack_versions v ON v.pack_id = p.id WHERE p.slug = ? AND v.version = coalesce(?, p.active_version)")
+      .get(slug, version ?? null);
+    return row ? { slug, version: Number(row.version), sha256: String(row.sha256), text: String(row.content) } : null;
+  }
+
+  create({ slug, name, content }: Record<string, unknown>): PromptPack {
+    if (!isPackSlug(slug)) throw new AppError(422, "invalid_slug", "Enter a short name of 1 to 40 lowercase letters, digits and inner hyphens.");
+    const [label, text] = [parseName(name), parseText(content)];
+    const id = randomUUID();
+    const now = this.now();
+    return transaction(this.db, () => {
+      if (Number(this.db.prepare("SELECT count(*) AS total FROM prompt_packs").get()?.total) >= PACK_LIMITS.packs) throw new AppError(409, "too_many_packs", `At most ${PACK_LIMITS.packs} prompt packs can exist.`);
+      if (this.db.prepare("SELECT 1 FROM prompt_packs WHERE slug = ?").get(slug)) throw new AppError(409, "slug_taken", "Another prompt pack already has this short name.");
+      this.db.prepare("INSERT INTO prompt_packs (id, slug, name, source_kind, active_version, created_at, updated_at) VALUES (?, ?, ?, 'custom', 1, ?, ?)").run(id, slug, label, now, now);
+      this.addVersion(id, 1, text, null);
+      return this.get(id);
+    });
+  }
+
+  /** Omitted fields stay as they are. */
+  update(id: string, { name, content }: Record<string, unknown>): PromptPack {
+    const label = name === undefined ? null : parseName(name);
+    const text = content === undefined ? null : parseText(content);
+    return transaction(this.db, () => {
+      if (this.get(id).sourceKind === "preset") throw isPreset();
+      if (label !== null) this.db.prepare("UPDATE prompt_packs SET name = ?, updated_at = ? WHERE id = ?").run(label, this.now(), id);
+      if (text !== null) this.activate(id, text, null);
+      return this.get(id);
+    });
+  }
+
+  remove(id: string): void {
+    transaction(this.db, () => {
+      if (this.get(id).sourceKind === "preset") throw isPreset();
+      try {
+        this.db.prepare("DELETE FROM prompt_pack_versions WHERE pack_id = ?").run(id);
+      } catch (error) {
+        // The database decides, so that it holds for every process.
+        if (!(error instanceof Error) || !error.message.includes("prompt pack version is in use")) throw error;
+        throw new AppError(409, "pack_in_use", "A revision of a context modifier profile refers to this prompt pack. It has to stay for the sessions that use it.");
+      }
+      this.db.prepare("DELETE FROM prompt_packs WHERE id = ?").run(id);
+    });
+  }
+
+  /**
+   * Fetches the file of a preset at the given commit or tag and makes it the
+   * active version. confirm() runs once it is there, and can still refuse.
+   */
+  async upgrade(id: string, { ref }: Record<string, unknown>, egress: Egress, signal: AbortSignal, confirm: () => void): Promise<{ pack: PromptPack; changed: boolean }> {
+    // The place comes from this release, and never from the database.
+    const { slug } = this.get(id);
+    const preset = PACK_PRESETS.find((entry) => entry.slug === slug);
+    if (!preset) throw new AppError(409, "pack_is_custom", "Only a preset pack has a source to fetch it from.");
+    if (!isPackRef(ref)) throw new AppError(422, "invalid_ref", "Enter a full commit SHA, or a release tag such as v1.2.3.");
+    if (this.upgrading) throw new AppError(409, "pack_upgrade_running", "Another upgrade is still running.");
+    this.upgrading = true;
+    try {
+      const text = await fetchPackText(egress, preset, ref, signal);
+      if (signal.aborted) throw new AppError(409, "canceled", "The upgrade was canceled.");
+      confirm();
+      return transaction(this.db, () => {
+        const { activeVersion } = this.get(id);
+        this.activate(id, text, ref);
+        const pack = this.get(id);
+        return { pack, changed: pack.activeVersion !== activeVersion };
+      });
+    } finally {
+      this.upgrading = false;
+    }
+  }
+
+  /** Makes this text the active version: the one that has it already, or a new one. Call it inside a transaction. */
+  private activate(id: string, text: string, ref: string | null): void {
+    const known = this.db.prepare("SELECT version FROM prompt_pack_versions WHERE pack_id = ? AND sha256 = ?").get(id, digestOfText(text));
+    const version = known ? Number(known.version) : 1 + Number(this.db.prepare("SELECT max(version) AS last FROM prompt_pack_versions WHERE pack_id = ?").get(id)?.last);
+    if (!known) this.addVersion(id, version, text, ref);
+    this.db.prepare("UPDATE prompt_packs SET active_version = ?, updated_at = ? WHERE id = ? AND active_version <> ?").run(version, this.now(), id, version);
+  }
+
+  private addVersion(id: string, version: number, text: string, ref: string | null): void {
+    if (version > PACK_LIMITS.versions) throw new AppError(409, "too_many_versions", `A prompt pack can have at most ${PACK_LIMITS.versions} versions.`);
+    this.db.prepare("INSERT INTO prompt_pack_versions (pack_id, version, upstream_ref, sha256, content, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(id, version, ref, digestOfText(text), text, this.now());
+  }
+}
+
+function viewOf(row: Row): PromptPack {
+  return {
+    id: String(row.id),
+    slug: String(row.slug),
+    name: String(row.name),
+    sourceKind: row.source_kind as PromptPack["sourceKind"],
+    sourceUrl: row.source_url as string | null,
+    sourcePath: row.source_path as string | null,
+    activeVersion: Number(row.active_version),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function isPreset(): AppError {
+  return new AppError(409, "pack_is_preset", "A preset pack cannot be edited or removed. Create a custom pack instead.");
+}
+
+function parseName(value: unknown): string {
+  const name = typeof value === "string" ? value.trim() : "";
+  if (!isProfileName(name)) throw new AppError(422, "invalid_name", "Enter a name of 1 to 80 characters.");
+  return name;
+}
+
+function parseText(value: unknown): string {
+  if (!isPackText(value)) throw new AppError(422, "invalid_content", `Enter a plain text of at most ${PACK_LIMITS.contentBytes} bytes. Line breaks must be \\n. Other control characters except tabs, and tags that begin with "ting-router-", are not possible.`);
+  return value;
+}

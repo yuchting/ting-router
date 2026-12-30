@@ -6,9 +6,9 @@ It runs as a single Node.js process backed by SQLite, exposing OpenAI- and Anthr
 
 ## Features
 
-- **Unified OpenAI and Anthropic endpoints**: Exposes `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, and `POST /v1/messages` with same-protocol passthrough and explicit cross-protocol translation for text and function tools. Unsupported options are refused with clear errors rather than silently dropped.
+- **Unified OpenAI and Anthropic endpoints**: Exposes `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, and `POST /v1/messages` with same-protocol passthrough and explicit cross-protocol translation for text and function tools. A direct model refuses unsupported options with clear errors; a Combo keeps to its order and leaves them out for a model of another protocol, [as documented](docs/combos.md#models-of-another-protocol).
 - **API providers and OAuth accounts**: Connect API-key providers with model discovery, manual model entry, live model tests, and custom header rules. Sign in to 7 OAuth vendor routes via device code or `localhost`-redirect URL paste (most unofficial subscription routes show a risk notice), refresh the models of each account, and check on-demand limits in the Quota tracker.
-- **Ordered Combos and session-pinned Context Modifiers**: Alias an ordered fallback list of models under one public name; once output starts, a Combo never switches models. Context Modifier profiles, immutable revisions, and per-session pinning are active (built-in compression rules are not included in this release).
+- **Ordered Combos and session-pinned Context Modifiers**: Alias an ordered fallback list of models under one public name. The order is the same for every client, whatever protocol it speaks; once output starts, a Combo never switches models. Context Modifier profiles, immutable revisions, and per-session pinning are active with prompt packs (`caveman`, `ponytail`, or your own text) that are added to the instructions of a session. There are no compression rules.
 - **Runtime public URL and path prefix**: Serve the same build at `/`, `/ting`, or another prefix, and switch at runtime from `/setup`, Settings, or the CLI. `/setup` stays reachable at the server root for recovery.
 - **Usage, pricing, and bounded logs**: Tracks requests and individual Combo attempts separately, estimates costs from versioned USD prices you enter (reporting unknown counts and prices as unknown, never zero), records a structured Console log, and stores opt-in redacted Detail logs in a separate `history.db`.
 - **Security and egress control**: Single-admin password auth with a mandatory change of the initial password, scoped inference API keys, AES-256-GCM encrypted credentials using a separate `provider.key` file, response credential-leak protection, and an optional global SOCKS5 or HTTPS outgoing proxy with no direct fallback.
@@ -360,7 +360,7 @@ const message = await client.messages.create({
 for (const block of message.content) if (block.type === "text") process.stdout.write(block.text);
 ```
 
-Cross-protocol translation supports text and function tools; features that cannot be translated exactly are refused with an error. For full details:
+Cross-protocol translation supports text and function tools. For a direct model, features that cannot be translated exactly are refused with an error; a Combo leaves them out for models of another protocol. For full details:
 
 - [Providers and inference](docs/providers.md) — protocol matrix, outgoing proxy, address rules, credential storage, and limits.
 - [Accounts and quotas](docs/accounts.md) — the 7 OAuth vendor routes, authorization flows (device code and `localhost` URL paste), risk notice, and Quota tracker.
@@ -383,13 +383,15 @@ npm run admin -- backup /path/to/ting-backup.db
 npm run admin -- restore /path/to/ting-backup.db --accept-credential-rollback
 ```
 
-Both work online. Backups contain settings, password hash, API-key digests, Combos, context modifier profiles, pinned sessions, and prices — keep them private. They omit admin sessions and [sign-ins of accounts](docs/accounts.md#security-and-transport-guarantees) (sign in again after restore). Provider credentials are encrypted, and **`provider.key` is not included** — store a separate copy (see [Stored credentials](docs/providers.md#stored-credentials)).
+Both work online. Backups contain settings, password hash, API-key digests, Combos, context modifier profiles, prompt packs, pinned sessions, and prices — keep them private. They omit admin sessions and [sign-ins of accounts](docs/accounts.md#security-and-transport-guarantees) (sign in again after restore). Provider credentials are encrypted, and **`provider.key` is not included** — store a separate copy (see [Stored credentials](docs/providers.md#stored-credentials)).
 
 **Usage and logs live in `history.db`**, untouched by `backup`/`restore`. Use `backup-usage` and `restore-usage` for usage records (see [Backup of usage records](docs/usage.md#backup-of-usage-records)). Detail logs and the console log are not backed up.
 
 Backups from earlier releases can be restored and upgrade automatically on start, after which older releases refuse the database. See [Upgrade](docs/deployment.md#upgrade) and [Rollback](docs/deployment.md#rollback).
 
 **Restore rolls credentials and config back to backup time** (revoked keys work again, newer keys stop working, older passwords return, and proxy settings revert — a foundation-release backup removes any proxy and sends requests directly). The CLI validates every table, constraint, URL, Combo, modifier, and proxy setting first, saves the existing DB to `ting.db.before-restore-<time>`, and replaces contents in one transaction.
+
+**`context.db` is in no backup.** See [Context store](#context-store).
 
 If providers must only be reached through a proxy:
 
@@ -400,6 +402,31 @@ If providers must only be reached through a proxy:
 5. Reopen client access, rotate the password, and revoke any leaked keys.
 
 If the server refuses its own database on startup, move `ting.db`, `ting.db-wal`, and `ting.db-shm` aside together before restoring.
+
+## Context store
+
+`context.db` is a separate file for encrypted state of conversations. Combos keep [signed thinking and encrypted reasoning](docs/combos.md#thinking-and-reasoning-of-earlier-turns) in it, for sessions that they recognize, and never for Responses requests with `store: false`. It is created with the first entry. Deleting it costs only what is stored for conversations, never settings, keys, or usage.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `TING_CONTEXT_DIR` | the data directory | Directory of `context.db` |
+| `TING_CONTEXT_DB` | `context.db` in that directory | Exact path of the file. Wins over `TING_CONTEXT_DIR`. |
+| `TING_CONTEXT_MAX_MB` | `512` | Limit of all encrypted payloads together, in MiB (1–1048576). The oldest entries are deleted first. |
+| `TING_CONTEXT_TTL_DAYS` | `7` | Days that an entry is kept after it was stored (1–3650). Sending a part again does not extend this. |
+
+- **The limit covers the payloads, not the file.** Indexes, free pages, and `context.db-wal` come on top, so leave more space than that on the disk. One entry can have at most 32 MiB.
+- Use absolute paths, and the same ones for the server and the CLI. The path must be a file of its own: `ting.db`, `history.db`, the key file, links to them, and any other existing file are refused and not changed. The systemd unit allows writes to the data directory only. **`.env` for `sop.sh` does not accept these four variables yet**; it uses the defaults.
+- Payloads are encrypted with the same `provider.key` as the credentials. That shows changes inside an entry, but not that an entry was deleted or that an older copy of it, or of the whole file, was put back. Without the right key nothing is read or written, and no new key is created while entries need the old one. If the key is lost, delete the entries with `--all`.
+
+```sh
+npm run admin -- context-stats
+npm run admin -- purge-context --expired
+npm run admin -- purge-context --all --accept-context-loss
+```
+
+The Context modifiers page of the console shows the same numbers, and can delete all entries after a confirmation. It works on the store that the server uses.
+
+The commands create no file and are safe while the server runs. `context-stats` counts without decrypting anything. The server deletes expired entries itself about once an hour. If the file is damaged, stop the server and delete `context.db`, `context.db-wal`, and `context.db-shm` together.
 
 ## Security notes
 
@@ -422,6 +449,8 @@ If the server refuses its own database on startup, move `ting.db`, `ting.db-wal`
 ## Credits
 
 The idea was informed by [9router](https://github.com/decolua/9router) and [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI). No code from either project is included.
+
+The preset prompt packs are unchanged files of [caveman](https://github.com/JuliusBrussee/caveman) (Copyright (c) 2026 Julius Brussee) and [ponytail](https://github.com/DietrichGebert/ponytail) (Copyright (c) 2026 DietrichGebert). Both are under the MIT License; the texts are in `server/prompt-packs/`.
 
 ## License
 

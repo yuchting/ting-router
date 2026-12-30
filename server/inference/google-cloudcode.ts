@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { CoreEvent, CoreFinish, CoreRequest, CoreResult, CoreUsage, StreamMessage } from "./core.ts";
+import { onlyTexts, portable, type CoreEvent, type CoreFinish, type CoreRequest, type CoreResult, type CoreUsage, type StreamMessage } from "./core.ts";
 import { incompleteStream, invalidForProvider, invalidResponse } from "./errors.ts";
 import { classifyGeminiThinking, resolveGeminiThinkingBudget, resolveGeminiThinkingLevel } from "./google-thinking.ts";
 import { isObject, type JsonObject } from "./json.ts";
@@ -19,12 +19,13 @@ const FINISH_MAP: Record<string, CoreFinish> = {
 };
 
 /** Translates a portable CoreRequest into a Google Cloud Code v1internal envelope. */
-export function encodeCloudCodeBody(request: CoreRequest, model: string, options: { projectId?: string | undefined; antigravity: boolean }): JsonObject {
+export function encodeCloudCodeBody(core: CoreRequest, model: string, options: { projectId?: string | undefined; antigravity: boolean }): JsonObject {
+  const request = portable(core);
   const contents: JsonObject[] = [];
   const callNames = new Map<string, string>();
   for (const turn of request.turns) {
     if (turn.role === "user") {
-      const parts = turn.blocks.map((block) => ({ text: block.text }));
+      const parts = turn.blocks.flatMap((block) => (block.type === "text" ? [{ text: block.text }] : []));
       if (parts.length > 0) contents.push({ role: "user", parts });
     } else if (turn.role === "assistant") {
       const parts: JsonObject[] = [];
@@ -38,12 +39,12 @@ export function encodeCloudCodeBody(request: CoreRequest, model: string, options
         }
       }
       if (parts.length > 0) contents.push({ role: "model", parts });
-    } else {
+    } else if (turn.role === "tool") {
       const parts = turn.blocks.map((block) => ({
         functionResponse: {
           id: block.id,
           name: callNames.get(block.id) ?? block.id,
-          response: { result: block.texts.join("\n") },
+          response: { result: onlyTexts(block.texts).join("\n") },
         },
       }));
       if (parts.length > 0) contents.push({ role: "user", parts });

@@ -8,6 +8,8 @@ import type { AdminAuth, Admission } from "./admin-auth.ts";
 import type { ApiKeys } from "./api-keys.ts";
 import { routeCombos } from "./combo-api.ts";
 import type { Combos } from "./combos.ts";
+import type { ContextAdmin } from "./context-admin.ts";
+import { routeContextStore } from "./context-api.ts";
 import type { DraftTests } from "./draft-tests.ts";
 import type { Egress } from "./egress.ts";
 import { AppError } from "./errors.ts";
@@ -15,6 +17,8 @@ import type { History } from "./history/history.ts";
 import { sendError, sendJson, type RequestContext } from "./http-boundary.ts";
 import type { Modifiers } from "./modifiers.ts";
 import type { Pricing } from "./pricing.ts";
+import { routePromptPacks } from "./prompt-pack-api.ts";
+import type { PromptPacks } from "./prompt-packs.ts";
 import { routeProviders } from "./provider-api.ts";
 import type { Providers } from "./providers.ts";
 import { parsePublicUrl, type PublicUrlSetting } from "./public-url.ts";
@@ -39,6 +43,8 @@ export interface Services {
   egress: Egress;
   combos: Combos;
   modifiers: Modifiers;
+  packs: PromptPacks;
+  contextAdmin: ContextAdmin;
   sessions: SessionBindings;
   pricing: Pricing;
   history: History;
@@ -213,6 +219,8 @@ async function route(services: Services, limiter: AttemptLimiter, context: Reque
   if (await routeAccounts(services, context, requester, recheck)) return;
   if (await routeProviders(services, context, recheck)) return;
   if (await routeCombos(services, context, recheck)) return;
+  if (await routePromptPacks(services, context, recheck)) return;
+  if (await routeContextStore(services, context, recheck)) return;
   if (await routeUsage(services, context, recheck)) return;
   throw notFound();
 }

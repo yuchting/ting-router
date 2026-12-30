@@ -8,7 +8,9 @@ type Visit = (entry: JsonObject, path: string) => Found;
 /**
  * Finds input that only the provider account which issued it can use: IDs of
  * files, containers and stored items, approvals, and signed or encrypted parts
- * of an earlier answer. It looks only where the protocols, as typed by the
+ * of an earlier answer. Thinking and reasoning in the turns of the assistant
+ * are not reported, because continuity.ts decides about them for each provider.
+ * It looks only where the protocols, as typed by the
  * pinned SDKs, place such values. Tool arguments, schemas and texts are data
  * of the client and never searched, whatever their field names are.
  */
@@ -27,7 +29,7 @@ export function accountReference(protocol: Protocol, body: JsonObject): Found {
         idIn(body.thread, "thread", "previous_message_id") ??
         idIn(body.diagnostics, "diagnostics", "previous_message_id") ??
         inBlocks(body.system, "system") ??
-        first(body.messages, "messages", (message, path) => inBlocks(message.content, `${path}.content`))
+        first(body.messages, "messages", (message, path) => (message.role === "assistant" && Array.isArray(message.content) ? first(message.content, `${path}.content`, inAnswer) : inBlocks(message.content, `${path}.content`)))
       );
   }
 }
@@ -69,7 +71,8 @@ const inItem: Visit = (item, path) => {
   if (isReference && isId(id)) return `${path}.id`;
   const updates = type === "configuration_update" && isObject(tools) ? tools : {};
   return (
-    idIn(item, path, "encrypted_content", "approval_request_id", "container_id", "file_id", "fingerprint") ??
+    (type === "reasoning" ? null : idIn(item, path, "encrypted_content")) ??
+    idIn(item, path, "approval_request_id", "container_id", "file_id", "fingerprint") ??
     first(item.acknowledged_safety_checks, `${path}.acknowledged_safety_checks`, (check, at) => idIn(check, at, "id")) ??
     first(item.results, `${path}.results`, (result, at) => idIn(result, at, "file_id")) ??
     inEnvironment(item.environment, `${path}.environment`) ??
@@ -131,6 +134,12 @@ const inBlock: Visit = (block, path) => {
     (isObject(source) ? inBlocks(source.content, `${path}.source.content`) : null) ??
     inBlocks(block.content, `${path}.content`)
   );
+};
+
+/** Everything but the one field that makes thinking of the assistant opaque. */
+const inAnswer: Visit = (block, path) => {
+  const own = block.type === "thinking" ? "signature" : block.type === "redacted_thinking" ? "data" : null;
+  return inBlock(own === null ? block : { ...block, [own]: null }, path);
 };
 
 /** Results of server tools hold one object, which can have content itself. The limit on levels bounds the recursion. */

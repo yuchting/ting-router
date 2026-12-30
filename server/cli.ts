@@ -3,7 +3,8 @@ import { Accounts } from "./accounts/accounts.ts";
 import { OAuthClient } from "./accounts/oauth-client.ts";
 import { AdminAuth } from "./admin-auth.ts";
 import { backupDatabase, restoreDatabase } from "./backup.ts";
-import { loadConfig } from "./config.ts";
+import { loadConfig, type Config } from "./config.ts";
+import { contextStats, purgeContext } from "./context-store.ts";
 import { assertUsable, openDatabase, openExistingDatabase, transaction } from "./database.ts";
 import { Egress } from "./egress.ts";
 import { HISTORY_FILE } from "./history/format.ts";
@@ -35,16 +36,28 @@ const USAGE = `Usage: npm run admin -- <command>
                          credentials and block what needed them until it is set up again.
   forget-sessions <days> --accept-session-loss
                          Delete pinned client sessions that were not used for that many
-                         days. If one continues, it gets the current context modifier.`;
+                         days. If one continues, it gets the current context modifier.
+  context-stats          Show how much the context store holds; reads no content, changes nothing
+  purge-context --expired
+                         Delete the entries of the context store that have expired
+  purge-context --all --accept-context-loss
+                         Delete all of them; safe while the server runs. Conversations go on
+                         without what was stored for them. Needed if the key file is lost.`;
 
 const CONFIRM = "--confirm";
 const ACCEPT_ROLLBACK = "--accept-credential-rollback";
 const ACCEPT_LOSS = "--accept-secret-loss";
 const ACCEPT_SESSIONS = "--accept-session-loss";
+const ACCEPT_CONTEXT = "--accept-context-loss";
 
 process.umask(0o077);
 
 async function main([command, argument, ...rest]: string[]): Promise<void> {
+  if (command === "purge-context") {
+    const isAll = argument === "--all" && rest.length === 1 && rest[0] === ACCEPT_CONTEXT;
+    if (!isAll && !(argument === "--expired" && rest.length === 0)) throw new Error(USAGE);
+    return purge(loadConfig(process.env), isAll);
+  }
   const acceptCredentialRollback = command === "restore" && rest[0] === ACCEPT_ROLLBACK;
   if (acceptCredentialRollback) rest.shift();
   if (command === "forget-sessions" && rest.shift() !== ACCEPT_SESSIONS) throw new Error(USAGE);
@@ -118,9 +131,34 @@ async function main([command, argument, ...rest]: string[]): Promise<void> {
       return withDatabase(openDatabase(databasePath), (db) => {
         console.log(`${new SessionBindings(db).forget(Number(argument))} sessions deleted.`);
       });
+    case "context-stats":
+      return showContext(config);
     default:
       throw new Error(USAGE);
   }
+}
+
+function purge(config: Config, isAll: boolean): void {
+  const deleted = purgeContext(config, isAll ? Infinity : Date.now());
+  console.log(deleted ? `${deleted.entries} entries with ${deleted.bytes} bytes were deleted from ${config.context.path}.` : noContext(config));
+}
+
+function showContext(config: Config): void {
+  const stats = contextStats(config);
+  if (!stats) return console.log(noContext(config));
+  const { path, maxBytes, ttlMs } = config.context;
+  const { rows } = stats;
+  console.log(`Context store: ${path}`);
+  console.log(`Encrypted payloads: ${stats.payloadBytes} of ${maxBytes} bytes`);
+  console.log(`Files on disk: ${stats.fileBytes} bytes. They also hold indexes and free space, so they can be larger than the limit of the payloads.`);
+  console.log(`Entries: ${rows.signature_sidecar} signatures, ${rows.response_chains} response chains, ${rows.prefix_snapshots} prefix snapshots, ${rows.prefix_lineages} prefix lineages; ${stats.expired} of them expired`);
+  console.log(`Kept for ${ttlMs / (24 * 60 * 60 * 1000)} days after the last use`);
+  const isUsable = stats.key === "ready" || stats.key === "unused";
+  console.log(`Key file: ${stats.key}${isUsable ? "" : `. The entries cannot be used. Put the original file back at ${config.keyFile}, or purge them`}`);
+}
+
+function noContext(config: Config): string {
+  return `There is no context store at ${config.context.path}. It is created with the first entry.`;
 }
 
 function withDatabase(db: ReturnType<typeof openDatabase>, use: (db: ReturnType<typeof openDatabase>) => void): void {

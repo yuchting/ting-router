@@ -29,7 +29,7 @@ const tools = (...list: object[]) => ({ tools: list });
 
 /** Positions as the pinned SDK types define them, with the field that is reported. */
 const ACCOUNT_BOUND: [Protocol, object, string][] = [
-  [RESPONSES, input({ type: "reasoning", id: "rs_1", summary: [], encrypted_content: "opaque" }), "input[1].encrypted_content"],
+  [RESPONSES, input({ type: "reasoning", id: "rs_1", summary: [], encrypted_content: "opaque", content: [{ type: "input_file", file_id: "file_1" }] }), "input[1].content[0].file_id"],
   [RESPONSES, input({ type: "reasoning", id: "rs_1", summary: [] }), "input[1].id"],
   [RESPONSES, input({ type: "compaction", encrypted_content: "opaque" }), "input[1].encrypted_content"],
   [RESPONSES, input({ type: "vendor_item", encrypted_content: "opaque" }), "input[1].encrypted_content"],
@@ -62,8 +62,12 @@ const ACCOUNT_BOUND: [Protocol, object, string][] = [
   [CHAT, chat({ role: "user", content: [{ type: "file", file: { file_id: "file_1" } }] }), "messages[1].content[0].file.file_id"],
   [CHAT, chat({ role: "assistant", audio: { id: "audio_1" } }), "messages[1].audio.id"],
   [CHAT, { modalities: ["text", "audio"], audio: { format: "wav", voice: { id: "voice_1" } } }, "audio.voice.id"],
-  [MESSAGES, blocks("assistant", { type: "thinking", thinking: "", signature: "opaque" }), "messages[1].content[0].signature"],
-  [MESSAGES, blocks("assistant", { type: "redacted_thinking", data: "opaque" }), "messages[1].content[0].data"],
+  // Thinking is decided about for each provider, but only in a turn of the assistant, and only its own field.
+  [MESSAGES, blocks("user", { type: "thinking", thinking: "", signature: "opaque" }), "messages[1].content[0].signature"],
+  [MESSAGES, blocks("user", { type: "redacted_thinking", data: "opaque" }), "messages[1].content[0].data"],
+  [MESSAGES, blocks("assistant", { type: "thinking", thinking: "", signature: "opaque", file_id: "file_1" }), "messages[1].content[0].file_id"],
+  [MESSAGES, blocks("assistant", { type: "redacted_thinking", data: "opaque", encrypted_content: "opaque" }), "messages[1].content[0].encrypted_content"],
+  [MESSAGES, blocks("assistant", { type: "vendor_result", content: [{ type: "thinking", thinking: "", signature: "opaque" }] }), "messages[1].content[0].content[0].signature"],
   [MESSAGES, blocks("assistant", { type: "compaction", content: "x", signature: "opaque" }), "messages[1].content[0].signature"],
   [MESSAGES, blocks("assistant", { type: "text", text: "x", citations: [{ type: "web_search_result_location", encrypted_index: "opaque" }] }), "messages[1].content[0].citations[0].encrypted_index"],
   [MESSAGES, blocks("assistant", { type: "web_search_tool_result", tool_use_id: "t", content: [{ type: "web_search_result", encrypted_content: "opaque" }] }), "messages[1].content[0].content[0].encrypted_content"],
@@ -131,11 +135,12 @@ test("tool arguments, schemas, prose and self-contained media are never taken fo
   setup = undefined as never;
 });
 
-test("after a fallback the opaque part of an answer cannot return, whatever changed at the provider, while readable history can", async () => {
+test("without a session the opaque part of an answer never returns, whatever changed at the provider, while readable history does", async () => {
   setup = await startCombo([MESSAGES, MESSAGES, CHAT]);
   const signed = { type: "thinking", thinking: "", signature: "opaque-of-b" };
   setup.replies.a = json({ error: { type: "overloaded_error", message: "x" } }, 529);
   setup.replies.b = json({ ...TOOL_ANSWER[MESSAGES].body, content: [signed, { type: "text", text: "Hello" }], stop_reason: "end_turn" });
+  setup.replies.moved = setup.replies.b;
   const anthropic = new Anthropic({ apiKey: setup.secret, baseURL: setup.ting.origin, maxRetries: 0 });
   const user = (content: string) => ({ role: "user" as const, content });
   const first = await anthropic.messages.create({ model: "best", max_tokens: 9, messages: [user("hi")] });
@@ -152,8 +157,9 @@ test("after a fallback the opaque part of an answer cannot return, whatever chan
   for (const change of changes) {
     change();
     setup.reset();
-    await assert.rejects(follow(first.content), (error: any) => error.status === 400 && /direct model/.test(error.message));
-    assert.deepEqual(setup.tried(), []);
+    await follow(first.content);
+    assert.ok(setup.tried().length > 0);
+    for (const { body } of setup.upstream.requests) assert.deepEqual(body.messages[1].content, [{ type: "text", text: "Hello" }]);
   }
   // The direct model keeps its contract: the block goes to the provider unchanged.
   setup.providers.update(id, { baseUrl: `${setup.upstream.origin}/b` });

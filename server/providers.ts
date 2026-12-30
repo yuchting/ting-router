@@ -18,8 +18,11 @@ export interface ProviderTarget extends HeaderOwner {
   /**
    * Set when the provider uses an account instead of an API key. Without a
    * version the target is not ready: Accounts.prepare() fills in the token.
+   * "generation" stands for the sign-in and is missing if that is not known.
    */
-  account?: { id: string; version?: number; meta?: GrantMeta | undefined };
+  account?: { id: string; version?: number; vendor?: string; generation?: string; meta?: GrantMeta | undefined };
+  /** The connection that the API key, or the lack of one, belongs to. */
+  connectionId?: string;
   /** Special rules of the endpoint for account-backed vendors. */
   route?: VendorRoute | null;
 }
@@ -371,6 +374,7 @@ export class Providers {
     const baseUrl = parseUpstreamUrl(row.base_url);
     return {
       id: providerId,
+      connectionId,
       baseUrl,
       format: row.format as Protocol,
       apiKey: conn.secret === null ? null : this.secrets.open(conn.secret as Uint8Array, context("key", providerId, baseUrl)),
@@ -533,6 +537,7 @@ export class Providers {
     const baseUrl = parseUpstreamUrl(row.base_url);
     const account = this.accountOf(id);
     let apiKey: string | null;
+    let connectionId: string | null = null;
     if (account !== null) {
       apiKey = null;
     } else {
@@ -551,12 +556,14 @@ export class Providers {
           chosen = enabled[cursor % enabled.length]!;
           this.rrCursor.set(id, (cursor + 1) >>> 0);
         }
+        connectionId = String(chosen.id);
         apiKey = chosen.secret === null ? null : this.secrets.open(chosen.secret as Uint8Array, context("key", id, baseUrl));
       }
     }
     return {
       id,
       ...(account === null ? {} : { account: { id: account.id } }),
+      ...(connectionId === null ? {} : { connectionId }),
       ...(account === null && row.thinking_compat === 1 && row.format === "openai-chat" ? { thinkingCompat: true } : {}),
       baseUrl,
       format: row.format as Protocol,

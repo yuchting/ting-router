@@ -2,7 +2,8 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { assertAccountContent, assertPriceContent, assertRoutingContent } from "./content.ts";
+import { assertAccountContent, assertPackContent, assertPriceContent, assertRoutingContent } from "./content.ts";
+import { seedPresets } from "./prompt-pack-presets.ts";
 
 /** ASCII "TING"; lets restore recognize our files. */
 export const APPLICATION_ID = 0x54494e47;
@@ -260,13 +261,57 @@ const MIGRATIONS = [
   ALTER TABLE providers ADD COLUMN thinking_compat INTEGER NOT NULL DEFAULT 0
     CHECK (thinking_compat IN (0, 1));
   `,
+  // Unlike "version", "generation" changes only with a new sign-in. NULL is unknown.
+  `
+  ALTER TABLE accounts ADD COLUMN generation TEXT CHECK (length(generation) = 36);
+  UPDATE accounts SET generation = lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-'
+    || substr('89ab', 1 + abs(random() % 4), 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)));
+  `,
+  // Texts that rules refer to by slug, version and digest. The last trigger finds these in the JSON of the
+  // revisions, for any version of the rule. The presets are added by seedPresets(), in the same transaction.
+  `
+  CREATE TABLE prompt_packs (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    source_kind TEXT NOT NULL CHECK (source_kind IN ('preset', 'custom')),
+    source_url TEXT,
+    source_path TEXT,
+    active_version INTEGER NOT NULL CHECK (active_version >= 1),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CHECK ((source_url IS NULL) = (source_kind = 'custom')),
+    CHECK ((source_path IS NULL) = (source_kind = 'custom'))
+  ) STRICT;
+  CREATE TABLE prompt_pack_versions (
+    pack_id TEXT NOT NULL REFERENCES prompt_packs(id),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    upstream_ref TEXT,
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+    content TEXT NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 32768),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (pack_id, version)
+  ) STRICT;
+  CREATE TRIGGER prompt_pack_sources_are_immutable BEFORE UPDATE OF id, slug, source_kind, source_url, source_path ON prompt_packs
+    BEGIN SELECT RAISE(ABORT, 'the source of a prompt pack cannot be changed'); END;
+  CREATE TRIGGER prompt_pack_versions_are_immutable BEFORE UPDATE ON prompt_pack_versions
+    BEGIN SELECT RAISE(ABORT, 'a prompt pack version cannot be changed'); END;
+  CREATE TRIGGER prompt_pack_versions_in_use_stay BEFORE DELETE ON prompt_pack_versions
+    WHEN EXISTS (
+      SELECT 1 FROM modifier_revisions r, json_each(r.rules) e
+        WHERE json_extract(r.rules, e.fullkey || '.type') = 'prompt-pack'
+          AND json_extract(r.rules, e.fullkey || '.options.version') = OLD.version
+          AND json_extract(r.rules, e.fullkey || '.options.pack') = (SELECT slug FROM prompt_packs WHERE id = OLD.pack_id)
+    )
+    BEGIN SELECT RAISE(ABORT, 'a prompt pack version is in use'); END;
+  `,
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length;
 
 /** Copied by restore in this order: a table follows every table it references. */
 export const RESTORED_TABLES = [
-  "admin", "api_keys", "settings", "providers", "provider_models", "egress", "modifier_profiles", "modifier_revisions", "combos", "combo_candidates", "session_bindings",
+  "admin", "api_keys", "settings", "providers", "provider_models", "egress", "prompt_packs", "prompt_pack_versions", "modifier_profiles", "modifier_revisions", "combos", "combo_candidates", "session_bindings",
   "price_templates", "price_versions", "vendor_apps", "accounts", "provider_accounts", "provider_connections", "provider_routing", "vendor_headers",
 ] as const;
 /** Sign-in state. Never part of a backup and always emptied by restore. */
@@ -288,11 +333,13 @@ export interface DatabaseFormat {
   migrations: readonly string[];
   /** Runs once when a new file is created, before any transaction. */
   create?: string;
+  /** Adds data that belongs to a release. Runs in the transaction of the migrations, and only if there were any. */
+  seed?(db: DatabaseSync): void;
   /** Checks the data. Runs whenever a file is opened. */
   validate(db: DatabaseSync): void;
 }
 
-const MAIN: DatabaseFormat = { name: "ting-router database", applicationId: APPLICATION_ID, migrations: MIGRATIONS, validate: validateContent };
+const MAIN: DatabaseFormat = { name: "ting-router database", applicationId: APPLICATION_ID, migrations: MIGRATIONS, seed: seedPresets, validate: validateContent };
 
 export function openDatabase(path: string): DatabaseSync {
   return openAs(MAIN, path);
@@ -371,6 +418,7 @@ export function migrateAs(format: DatabaseFormat, db: DatabaseSync): void {
     if (version < migrations.length) {
       assertSchema(format, db, version);
       for (const sql of migrations.slice(version)) db.exec(sql);
+      format.seed?.(db);
       db.exec(`PRAGMA application_id = ${applicationId}; PRAGMA user_version = ${migrations.length};`);
     }
     assertSchema(format, db, migrations.length);
@@ -393,6 +441,7 @@ export function validateDatabase(db: DatabaseSync): void {
 
 function validateContent(db: DatabaseSync): void {
   assertIntegrity(db);
+  assertPackContent(db);
   assertRoutingContent(db);
   assertPriceContent(db);
   assertAccountContent(db);

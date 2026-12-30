@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { transaction } from "./database.ts";
 import { AppError } from "./errors.ts";
-import { AVAILABLE_RULES, parseRules, type ModifierRule } from "./modifier-rules.ts";
+import { AVAILABLE_RULES, parseRules, type Rule } from "./modifier-rules.ts";
+import { PromptPacks } from "./prompt-packs.ts";
 import { isProfileName, MODIFIER_LIMITS, type ModifierProfile, type ModifierRevision, type RuleDescriptor, type RuleInfo } from "../shared/combo-types.ts";
 
 type Row = Record<string, SQLOutputValue>;
@@ -13,12 +14,14 @@ type Row = Record<string, SQLOutputValue>;
  */
 export class Modifiers {
   private readonly db: DatabaseSync;
-  private readonly rules: readonly ModifierRule[];
+  private readonly rules: readonly Rule[];
+  private readonly packs: PromptPacks;
   private readonly now: () => number;
 
-  constructor(db: DatabaseSync, rules: readonly ModifierRule[] = AVAILABLE_RULES, now: () => number = Date.now) {
+  constructor(db: DatabaseSync, rules: readonly Rule[] = AVAILABLE_RULES, now: () => number = Date.now) {
     this.db = db;
     this.rules = rules;
+    this.packs = new PromptPacks(db);
     this.now = now;
   }
 
@@ -42,10 +45,10 @@ export class Modifiers {
 
   create(input: Record<string, unknown>): ModifierProfile {
     const name = parseName(input.name);
-    const rules = parseRules(input.rules ?? [], this.rules);
     const id = randomUUID();
     const now = this.now();
     return transaction(this.db, () => {
+      const rules = parseRules(input.rules ?? [], this.rules, this.packs);
       if (Number(this.db.prepare("SELECT count(*) AS total FROM modifier_profiles").get()?.total) >= MODIFIER_LIMITS.profiles) {
         throw new AppError(409, "too_many_profiles", `At most ${MODIFIER_LIMITS.profiles} profiles can exist. Archived ones count while a Combo or a session uses them.`);
       }
@@ -66,7 +69,7 @@ export class Modifiers {
       const status = input.enabled === undefined ? profile.status : input.enabled ? "active" : "disabled";
       this.assertNameFree(name, id);
       if (input.rules !== undefined) {
-        const rules = parseRules(input.rules, this.rules);
+        const rules = parseRules(input.rules, this.rules, this.packs);
         const { revision, rules: current } = profile.current;
         if (JSON.stringify(rules) !== JSON.stringify(current)) {
           if (revision >= MODIFIER_LIMITS.revisions) throw new AppError(409, "too_many_revisions", `A profile can have at most ${MODIFIER_LIMITS.revisions} revisions. Create a new profile.`);

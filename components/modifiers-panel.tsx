@@ -4,7 +4,9 @@ import { Plus, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ModifierProfile, ModifierRevision, RuleInfo } from "../shared/combo-types.ts";
 import { Dialog } from "./dialog.tsx";
-import { Badge, Button, Card, DataTable, EmptyState, ErrorText, Field, LINK, Notice, SectionHeader, SectionTitle, TABLE_CELL, TABLE_ROW, TextArea } from "./ui.tsx";
+import { usePanelLoading } from "./page-sections.tsx";
+import { describeRule, packOf, RuleEditor } from "./rule-editor.tsx";
+import { Badge, Button, Card, DataTable, EmptyState, ErrorText, Field, LINK, Notice, SectionHeader, SectionTitle, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
 
 const STATUS_TONE: Record<ModifierProfile["status"], "success" | "neutral" | "warning"> = {
@@ -18,6 +20,8 @@ export function ModifiersPanel({ selected }: { selected: string | null }) {
   const [rules, setRules] = useState<RuleInfo[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  /** The number of the revision that was just made here. */
+  const [added, setAdded] = useState<number | null>(null);
 
   useEffect(() => {
     request<{ profiles: ModifierProfile[]; availableRules: RuleInfo[] }>("GET", "modifiers").then(
@@ -28,6 +32,8 @@ export function ModifiersPanel({ selected }: { selected: string | null }) {
       (cause: Error) => setLoadError(cause.message),
     );
   }, []);
+
+  usePanelLoading(profiles !== null || loadError !== null);
 
   const current = profiles?.find((profile) => profile.id === selected);
   return (
@@ -57,7 +63,11 @@ export function ModifiersPanel({ selected }: { selected: string | null }) {
           key={current.updatedAt}
           profile={current}
           rules={rules}
-          onChange={(next) => setProfiles((all) => all?.map((item) => (item.id === next.id ? next : item)) ?? null)}
+          added={added}
+          onChange={(next) => {
+            setAdded(next.current.revision === current.current.revision ? null : next.current.revision);
+            setProfiles((all) => all?.map((item) => (item.id === next.id ? next : item)) ?? null);
+          }}
         />
       )}
     </>
@@ -127,7 +137,9 @@ function ProfileList({ profiles, onCreate }: { profiles: ModifierProfile[]; onCr
               <td className={`${TABLE_CELL} font-medium`}><a className={LINK} href={`./modifiers?id=${profile.id}`}>{profile.name}</a></td>
               <td className={TABLE_CELL}><Badge tone={STATUS_TONE[profile.status]}>{profile.status}</Badge></td>
               <td className={`${TABLE_CELL} tabular-nums`}>{profile.current.revision}</td>
-              <td className={`${TABLE_CELL} text-ink-subtle`}>{profile.current.rules.length === 0 ? "none" : profile.current.rules.map(({ type }) => type).join(", ")}</td>
+              <td className={`${TABLE_CELL} text-ink-subtle`}>{profile.current.rules.length === 0 ? "none" : profile.current.rules.map((rule, position) => (
+                <span key={position}>{position > 0 && ", "}<span className="whitespace-nowrap">{describeRule(rule)}</span></span>
+              ))}</td>
             </tr>
           ))}
         </DataTable>
@@ -136,8 +148,9 @@ function ProfileList({ profiles, onCreate }: { profiles: ModifierProfile[]; onCr
   );
 }
 
-function ProfileEditor({ profile, rules, onChange }: { profile: ModifierProfile; rules: RuleInfo[]; onChange(profile: ModifierProfile): void }) {
+function ProfileEditor({ profile, rules, added, onChange }: { profile: ModifierProfile; rules: RuleInfo[]; added: number | null; onChange(profile: ModifierProfile): void }) {
   const { busy, error, run } = useAction();
+  const [text, setText] = useState(() => JSON.stringify(profile.current.rules, null, 2));
   const archived = profile.status === "archived";
   const patch = (input: () => object) => run(async () => onChange((await request<{ profile: ModifierProfile }>("PATCH", `modifiers/${profile.id}`, input())).profile));
   return (
@@ -153,19 +166,19 @@ function ProfileEditor({ profile, rules, onChange }: { profile: ModifierProfile;
         ) : (
           <form
             method="post"
-            className="max-w-form-md space-y-200"
+            className="max-w-form-lg space-y-200"
             onSubmit={(event) => {
               event.preventDefault();
               const form = event.currentTarget;
-              void patch(() => ({ name: formValue(form, "name"), ...(rules.length === 0 ? {} : { rules: parseList(formValue(form, "rules")) }) }));
+              void patch(() => ({ name: formValue(form, "name"), ...(rules.length === 0 ? {} : { rules: parseList(text) }) }));
             }}
           >
             <Field label="Profile name" name="name" defaultValue={profile.name} maxLength={80} autoComplete="off" required />
-            {rules.length > 0 && (
-              <TextArea label="Rules, as a JSON list" name="rules" rows={8} spellCheck={false} defaultValue={JSON.stringify(profile.current.rules, null, 2)} />
-            )}
+            {rules.length > 0 && <RuleEditor text={text} onChange={setText} />}
             <p className="text-body-sm text-ink-subtle">Changed rules become a new revision for new sessions. A new name does not. Without an active profile, new sessions start with &quot;change nothing&quot; and keep that.</p>
+            <p className="text-body-sm text-ink-subtle">A session that has started keeps its revision for good, with the exact version of each prompt pack. Neither an upgrade of a pack nor a new revision changes it. To use new rules, start a new session in the client.</p>
             <ErrorText>{error}</ErrorText>
+            <p role="status" className="empty:hidden">{added !== null && `Revision ${added} was saved. New sessions use it, and those that have started keep theirs.`}</p>
             <div className="flex flex-wrap gap-100">
               <Button type="submit" disabled={busy}>Save profile</Button>
               <Button quiet disabled={busy} onClick={() => void patch(() => ({ enabled: profile.status !== "active" }))}>{profile.status === "active" ? "Disable profile" : "Enable profile"}</Button>
@@ -212,7 +225,9 @@ function Revisions({ id }: { id: string }) {
       <ul className="divide-y divide-line-subtle" data-testid="revisions">
         {revisions.map(({ revision, rules, createdAt }) => (
           <li key={revision} className="py-100">
-            Revision {revision}, <span className="text-ink-subtle tabular-nums">{new Date(createdAt).toLocaleString()}</span>: {rules.length === 0 ? "no rules" : <code className="break-all">{JSON.stringify(rules)}</code>}
+            Revision {revision}, <span className="text-ink-subtle tabular-nums">{new Date(createdAt).toLocaleString()}</span>: {rules.length === 0 ? "no rules" : rules.map((rule, position) => (
+              <span key={position}>{position > 0 && ", "}{packOf(rule) ? describeRule(rule) : <code className="break-all">{JSON.stringify(rule)}</code>}</span>
+            ))}
           </li>
         ))}
       </ul>

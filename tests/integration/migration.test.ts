@@ -14,7 +14,7 @@ import { openDatabase, LATEST_VERSION, RESTORED_TABLES } from "../../server/data
 import { Pricing } from "../../server/pricing.ts";
 import { PublicUrlSetting } from "../../server/public-url.ts";
 import { SecretStore } from "../../server/secret-store.ts";
-import { createPhase1Database, PHASE_1, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5, SCHEMA_6, SCHEMA_7, SCHEMA_8 } from "../support/phase1-database.ts";
+import { createPhase1Database, PHASE_1, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5, SCHEMA_6, SCHEMA_7, SCHEMA_8, SCHEMA_9 } from "../support/phase1-database.ts";
 import { tempDir } from "../support/temp.ts";
 
 const ACCEPT = { acceptCredentialRollback: true };
@@ -369,7 +369,7 @@ test("a phase 4 database gets accounts and keeps everything; its backups restore
     await assertPhase1Data(db);
     assert.deepEqual(["providers", "provider_models", "price_versions", "accounts", "vendor_apps"].map(count), [1, 2, 1, 0, 0]);
     db.exec(`DELETE FROM provider_connections WHERE provider_id = 'p1';
-      INSERT INTO accounts VALUES ('${P}', 'chatgpt', 'Mine', 'oaiapp_1', 'http://127.0.0.1:9175/oauth-callback', 'user-1', 'a@example.com', 'active', NULL, ${SEALED}, 1, 5, 1, 7, 3, 1, 1);
+      INSERT INTO accounts VALUES ('${P}', 'chatgpt', 'Mine', 'oaiapp_1', 'http://127.0.0.1:9175/oauth-callback', 'user-1', 'a@example.com', 'active', NULL, ${SEALED}, 1, 5, 1, 7, 3, 1, 1, '${R}');
       INSERT INTO vendor_apps VALUES ('synthetic', 'client', ${SEALED}, 'https://example.com/ting/oauth-callback', 1); INSERT INTO provider_accounts VALUES ('p1', '${P}')`);
     const saved = join(dir.path, "saved.db");
     await backupDatabase(file, saved);
@@ -473,6 +473,14 @@ test("a schema 7 database upgrades to schema 8: combos default prefer_matching_p
     assert.equal(db.prepare("SELECT prefer_matching_protocol FROM combos WHERE id = ?").get(C)?.prefer_matching_protocol, 0);
     await restoreDatabase(saved, file, ACCEPT);
     assert.equal(db.prepare("SELECT prefer_matching_protocol FROM combos WHERE id = ?").get(C)?.prefer_matching_protocol, 1);
+    // The value of the earlier release is kept in the file, but means nothing, and the next change of the Combo ends it.
+    const combos = new Combos(db, new Providers(db, new SecretStore(db, join(dir.path, "schema8.key")), new Set()));
+    assert.equal(combos.get(C).preferMatchingProtocol, false);
+    combos.update(C, { alias: "renamed" });
+    const saved2 = join(dir.path, "schema8-saved.db");
+    await backupDatabase(file, saved2);
+    await restoreDatabase(saved2, file, ACCEPT);
+    assert.deepEqual({ ...db.prepare("SELECT alias, prefer_matching_protocol FROM combos WHERE id = ?").get(C) }, { alias: "renamed", prefer_matching_protocol: 0 });
   } finally {
     db.close();
   }
@@ -511,6 +519,49 @@ test("a schema 8 database upgrades to schema 9: providers default thinking_compa
     damaged.exec("UPDATE providers SET thinking_compat = 1 WHERE id = 'p-acct'");
     damaged.close();
     await assert.rejects(restoreDatabase(damagedPath, file, ACCEPT), /content is invalid/);
+  } finally {
+    db.close();
+  }
+});
+
+test("a schema 9 database upgrades to schema 10: each account gets a generation of its own, backups keep it, and damaged ones are refused", async () => {
+  const schema9 = join(dir.path, "schema9-base.db");
+  await createPhase2Database(schema9);
+  const raw = new DatabaseSync(schema9);
+  for (const sql of [SCHEMA_4, SCHEMA_5, SCHEMA_6, SCHEMA_7, SCHEMA_8, SCHEMA_9]) raw.exec(sql);
+  raw.exec(`INSERT INTO accounts VALUES ('${M1}', 'codex', 'one', 'client', NULL, 'user-1', NULL, 'active', NULL, ${SEALED}, 1, 5, 1, 0, 3, 1, 1), ('${M2}', 'codex', 'two', 'client', NULL, 'user-2', NULL, 'authentication_required', NULL, NULL, 0, NULL, NULL, 0, 1, 1, 1);
+    PRAGMA user_version = 9;`);
+  const before = raw.prepare("SELECT * FROM accounts ORDER BY id").all();
+  raw.close();
+  copyFileSync(schema9, file);
+  const generations = (from: DatabaseSync) => from.prepare("SELECT generation FROM accounts ORDER BY id").all().map(({ generation }) => String(generation));
+  let db = openDatabase(file);
+  try {
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, LATEST_VERSION);
+    const first = generations(db);
+    assert.equal(new Set(first).size, 2);
+    for (const generation of first) assert.match(generation, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.deepEqual(db.prepare("SELECT * FROM accounts ORDER BY id").all().map((row) => ({ ...row })), before.map((row, index) => ({ ...row, generation: first[index] })), "nothing else changes");
+    db.close();
+    db = openDatabase(file);
+    assert.deepEqual(generations(db), first, "it is given only once");
+
+    const saved = join(dir.path, "schema10.db");
+    await backupDatabase(file, saved);
+    await restoreDatabase(schema9, file, ACCEPT);
+    assert.equal(generations(db).some((generation) => first.includes(generation)), false, "an old backup does not know them");
+    await restoreDatabase(saved, file, ACCEPT);
+    assert.deepEqual(generations(db), first);
+    db.exec(`UPDATE accounts SET generation = NULL WHERE id = '${M2}'`);
+    await backupDatabase(file, join(dir.path, "unknown.db"));
+    for (const [index, value] of ["'x'", "''", `'${"g".repeat(36)}'`].entries()) {
+      const path = join(dir.path, `damaged-v10-${index}.db`);
+      copyFileSync(saved, path);
+      const damaged = new DatabaseSync(path);
+      damaged.exec(`PRAGMA ignore_check_constraints = ON; UPDATE accounts SET generation = ${value}`);
+      damaged.close();
+      await assert.rejects(restoreDatabase(path, file, ACCEPT), /content is invalid|integrity check/, value);
+    }
   } finally {
     db.close();
   }

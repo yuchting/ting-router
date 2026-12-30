@@ -29,6 +29,16 @@ export function parseUpstreamUrl(input: unknown): UpstreamUrl {
   return { origin: url.origin, hostname: url.hostname.replace(/^\[|\]$/g, ""), href: url.origin + path };
 }
 
+/** An endpoint below a base URL. The endpoint and the search come from this server, never from input. */
+export function endpointUrl(base: UpstreamUrl, endpoint: string, search?: string): UpstreamUrl {
+  return { ...base, href: base.href + endpoint, ...(search ? { search } : {}) };
+}
+
+/** Where a request goes: the origin to connect to, and the path with the query to ask it for. */
+export function requestTarget({ origin, href, search = "" }: UpstreamUrl): { origin: string; path: string } {
+  return { origin, path: new URL(href).pathname + search };
+}
+
 /**
  * Checks what can be decided without DNS. An origin the operator listed in
  * TING_PRIVATE_UPSTREAMS is exempt; the match is on scheme, host and port.

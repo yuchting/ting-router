@@ -60,6 +60,8 @@ interface TunnelOptions {
   behavior?: Behavior | ((connection: number) => Behavior);
   /** Called when this proxy has received a message that it will not answer. */
   onSilence?: () => void;
+  /** Every target leads to this local port, whatever the client has named. */
+  port?: number;
 }
 
 /** Every host name resolves to loopback here, as a remote proxy resolves names on its own. */
@@ -92,7 +94,7 @@ async function listen(server: net.Server, scheme: string, log: ProxyLog): Promis
 }
 
 /** An HTTPS forward proxy that supports CONNECT only. */
-export function startConnectProxy(certificate: Certificate, { credential, behavior = "normal" }: TunnelOptions = {}): Promise<TunnelProxy> {
+export function startConnectProxy(certificate: Certificate, { credential, behavior = "normal", port: fixed }: TunnelOptions = {}): Promise<TunnelProxy> {
   const log: ProxyLog = { targets: [], credentials: [], connections: 0 };
   const server = https.createServer(certificate, (_req, res) => res.writeHead(405).end());
   server.on("tlsClientError", () => undefined);
@@ -107,7 +109,7 @@ export function startConnectProxy(certificate: Certificate, { credential, behavi
     if (behavior === "silent") return;
     if (behavior === "refuse") return void socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
     const { hostname, port } = new URL(`http://${req.url}`);
-    const upstream = dial(hostname.replace(/^\[|\]$/g, ""), Number(port || 80));
+    const upstream = dial(fixed ? "127.0.0.1" : hostname.replace(/^\[|\]$/g, ""), fixed ?? Number(port || 80));
     upstream.once("connect", () => {
       socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       pipe(socket, upstream);
@@ -118,7 +120,7 @@ export function startConnectProxy(certificate: Certificate, { credential, behavi
 }
 
 /** A minimal SOCKS5 server (RFC 1928 and 1929) for tests. */
-export function startSocksProxy({ credential, behavior: choose = "normal", onSilence }: TunnelOptions = {}): Promise<TunnelProxy> {
+export function startSocksProxy({ credential, behavior: choose = "normal", onSilence, port: fixed }: TunnelOptions = {}): Promise<TunnelProxy> {
   const log: ProxyLog = { targets: [], credentials: [], connections: 0 };
   let accepted = 0;
   const server = net.createServer((socket) => {
@@ -159,7 +161,7 @@ export function startSocksProxy({ credential, behavior: choose = "normal", onSil
       const reply = (code: number) => Buffer.from([5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
       if (behavior === "silent") return onSilence?.();
       if (behavior === "refuse") return void socket.end(reply(2));
-      const upstream = dial(host, port);
+      const upstream = dial(fixed ? "127.0.0.1" : host, fixed ?? port);
       upstream.once("connect", () => {
         socket.write(reply(0));
         pipe(socket, upstream);

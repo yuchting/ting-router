@@ -116,21 +116,18 @@ test("bad, stateful and routing input is refused once and reaches no provider", 
   assert.deepEqual(setup.tried(), []);
 });
 
-test("a candidate that cannot express the request is skipped without a call", async () => {
+test("a feature of the client's protocol is no reason to pass a candidate over, and malformed input reaches nobody", async () => {
   setup = await startCombo(["anthropic-messages", "openai-responses", CHAT]);
   setup.replies.c = good();
-  const image = { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] }] };
+  const url = "data:image/png;base64,AA==";
+  const image = { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url } }] }], temperature: 1.5, stop: "x" };
   assert.equal((await setup.ask(CHAT, image)).status, 200);
-  assert.deepEqual(setup.tried(), ["c"]);
-  assert.deepEqual(setup.upstream.requests[0]!.body.messages, image.messages);
-  setup.reset();
-  assert.equal((await setup.ask(CHAT, { temperature: 1.5, stop: "x" })).status, 200);
-  assert.deepEqual(setup.tried(), ["c"], "1.5 is valid, but not for the first, and the second has no stop sequences");
+  assert.deepEqual(setup.tried(), ["a", "b", "c"], "the first two are asked, and fail");
+  const [a, b, c] = setup.upstream.requests.map(({ body }) => body);
+  assert.deepEqual([a.messages[0].content[0].source.data, a.temperature, a.stop_sequences], ["AA==", undefined, ["x"]]);
+  assert.deepEqual([b.input[0].content[0].image_url, b.temperature, b.stop], [url, 1.5, undefined]);
+  assert.deepEqual(c, { model: "real-c", ...image }, "the last one gets what the client has sent");
 
-  // When nobody can express it, the client learns which field is the reason.
-  setup.reset();
-  setup.combos.update(setup.combo.id, { candidates: [setup.modelId("a"), setup.modelId("b")] });
-  assert.deepEqual([(await errorOf(await setup.ask(CHAT, image))).code, setup.tried()], ["unsupported_parameter", []]);
   // Malformed input is refused before the first one, which could have taken it as it is.
   setup.combos.update(setup.combo.id, { candidates: [setup.modelId("c"), setup.modelId("a"), setup.modelId("b")] });
   setup.reset();
@@ -464,41 +461,27 @@ test("both record levels describe order and outcome without content, and a broke
   assert.doesNotMatch(JSON.stringify([attempts, requests]), /private|sk-synthetic|tr_/);
 });
 
-test("preferMatchingProtocol tries matching-protocol candidates first in order and falls back to others", async () => {
-  setup = await startCombo(["openai-chat", "anthropic-messages", "openai-responses"]);
-  const answer = (res: http.ServerResponse, req: Parameters<Reply>[1]) => {
-    const format = req.url.endsWith("/messages") ? "anthropic-messages" : req.url.endsWith("/responses") ? "openai-responses" : "openai-chat";
-    json(TOOL_ANSWER[format].body)(res, req);
-  };
-  Object.assign(setup.replies, { a: answer, b: answer, c: answer });
-
-  // Default off: strictly follows configured order (a first) for all protocols.
-  assert.equal((await setup.ask("anthropic-messages")).status, 200);
-  assert.deepEqual(setup.tried(), ["a"]);
-  setup.reset();
-
-  // Enabled: each client protocol hits its matching-protocol candidate first without round-robin.
-  setup.combos.update(setup.combo.id, { preferMatchingProtocol: true });
-  for (const [client, expected] of [["anthropic-messages", "b"], ["anthropic-messages", "b"], ["openai-chat", "a"], ["openai-responses", "c"]] as const) {
-    setup.reset();
-    assert.equal((await setup.ask(client)).status, 200);
-    assert.deepEqual(setup.tried(), [expected], client);
+test("the configured order counts for every client, also in a Combo that an earlier release has stored with another preference", async () => {
+  setup = await startCombo([CHAT, "anthropic-messages", "openai-responses"]);
+  const answer: Reply = (res, req) => json(TOOL_ANSWER[req.url.endsWith("/messages") ? "anthropic-messages" : req.url.endsWith("/responses") ? "openai-responses" : CHAT].body)(res, req);
+  const stored = () => setup.ting.db.prepare("SELECT prefer_matching_protocol AS value FROM combos WHERE id = ?").get(setup.combo.id)!.value;
+  for (const legacy of [0, 1]) {
+    setup.ting.db.prepare("UPDATE combos SET prefer_matching_protocol = ? WHERE id = ?").run(legacy, setup.combo.id);
+    for (const client of PROTOCOLS) {
+      Object.assign(setup.replies, { a: answer, b: answer, c: answer });
+      setup.reset();
+      assert.equal((await setup.ask(client)).status, 200);
+      assert.deepEqual(setup.tried(), ["a"], `${client} ${legacy}`);
+      Object.assign(setup.replies, { a: failing(503), b: failing(503) });
+      setup.reset();
+      assert.equal((await setup.ask(client)).status, 200);
+      assert.deepEqual(setup.tried(), ["a", "b", "c"], `${client} ${legacy}`);
+    }
+    assert.equal(stored(), legacy, "a request changes nothing");
   }
-
-  // Fallback keeps remaining candidates in configured relative order.
+  setup.combos.update(setup.combo.id, { preferMatchingProtocol: true });
+  assert.equal(stored(), 0, "an old client cannot turn it on again");
   setup.reset();
-  setup.replies.b = failing(503);
-  assert.equal((await setup.ask("anthropic-messages")).status, 200);
-  assert.deepEqual(setup.tried(), ["b", "a"]);
-
-  // Multiple matching candidates preserve their relative configured order.
-  const { id: extraAnthropic } = setup.providers.create({ name: "d", format: "anthropic-messages", baseUrl: `${setup.upstream.origin}/d`, apiKey: keyOf("d") });
-  setup.providers.setModels(extraAnthropic, [{ upstreamModel: "real-d", alias: "direct-d" }]);
-  const modelD = setup.combos.selectable().find(({ alias }) => alias === "direct-d")!.id;
-  setup.combos.update(setup.combo.id, { candidates: [setup.modelId("a"), setup.modelId("b"), setup.modelId("c"), modelD] });
-  setup.replies.b = failing(503);
-  setup.replies.d = failing(503);
-  setup.reset();
-  assert.equal((await setup.ask("anthropic-messages")).status, 200);
-  assert.deepEqual(setup.tried(), ["b", "d", "a"]);
+  assert.equal((await setup.ask("openai-responses")).status, 200);
+  assert.deepEqual(setup.tried(), ["a", "b", "c"]);
 });

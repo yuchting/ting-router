@@ -5,7 +5,8 @@ import { isObject, type JsonObject } from "./json.ts";
 export const CLAUDE_CLI_VERSION = "2.1.354";
 const FINGERPRINT_SALT = "59cf53e54c78";
 const FINGERPRINT_POSITIONS = [4, 7, 20] as const;
-const BILLING_PREFIX = "x-anthropic-billing-header:";
+/** Begins the block of the instructions in which Claude Code states its version. */
+export const BILLING_PREFIX = "x-anthropic-billing-header:";
 const CCH_SEED = 0x4d659218e32a3268n;
 const MASK64 = (1n << 64n) - 1n;
 const PRIME64_1 = 0x9e3779b185ebca87n;

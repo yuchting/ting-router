@@ -18,6 +18,10 @@ import { AdminAuth } from "./admin-auth.ts";
 import { ApiKeys } from "./api-keys.ts";
 import { Combos } from "./combos.ts";
 import type { Config } from "./config.ts";
+import { ContextAccess } from "./context-access.ts";
+import { ContextAdmin } from "./context-admin.ts";
+import { holdsContext } from "./context-format.ts";
+import { ContextPruner } from "./context-pruner.ts";
 import { DraftTests, type DraftLimits } from "./draft-tests.ts";
 import { Egress } from "./egress.ts";
 import { HISTORY_FILE } from "./history/format.ts";
@@ -26,9 +30,10 @@ import { createRecorder } from "./history/recorder.ts";
 import { createBoundary, sendError, type RequestContext } from "./http-boundary.ts";
 import { createInference, type InferenceLimits } from "./inference/gateway.ts";
 import { combineHooks, type InferenceHooks } from "./inference/telemetry.ts";
-import { AVAILABLE_RULES, type ModifierRule } from "./modifier-rules.ts";
+import { AVAILABLE_RULES, type Rule } from "./modifier-rules.ts";
 import { Modifiers } from "./modifiers.ts";
 import { Pricing } from "./pricing.ts";
+import { PromptPacks } from "./prompt-packs.ts";
 import { Providers } from "./providers.ts";
 import { PublicUrlSetting } from "./public-url.ts";
 import { sendRecoveryPage } from "./recovery-page.ts";
@@ -50,8 +55,8 @@ export interface TingServerOptions {
   extraRoutes?: ((context: RequestContext) => Promise<boolean>) | undefined;
   inferenceLimits?: Partial<InferenceLimits> | undefined;
   inferenceHooks?: InferenceHooks | undefined;
-  /** Tests add rules here. This release has none of its own. */
-  modifierRules?: readonly ModifierRule[] | undefined;
+  /** The rules that profiles can contain. Defaults to those of this release; tests pass their own. */
+  modifierRules?: readonly Rule[] | undefined;
   sessionLimits?: { perKey: number; total: number } | undefined;
   historyConfig?: HistoryConfig | undefined;
   /**
@@ -77,7 +82,9 @@ export interface TingServers {
 }
 
 export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig, vendorAdapters = PRODUCTION_VENDORS, authorizationOptions, draftLimits, oauthLogSink }: TingServerOptions): TingServers {
-  const secrets = new SecretStore(db, config.keyFile);
+  const secrets = new SecretStore(db, config.keyFile, () => holdsContext(config));
+  const pruner = new ContextPruner(config);
+  const context = new ContextAccess(config);
   const vendors = new Map(vendorAdapters.map((vendor) => [vendor.info.id, vendor]));
   const providers = new Providers(db, secrets, config.privateUpstreams, new Set(vendorAdapters.filter(({ inference }) => inference !== null).map(({ info }) => info.id)));
   const history = new History(join(config.historyDir, HISTORY_FILE), historyConfig);
@@ -98,6 +105,8 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     egress,
     combos: new Combos(db, providers),
     modifiers: new Modifiers(db, modifierRules),
+    packs: new PromptPacks(db),
+    contextAdmin: new ContextAdmin(config),
     sessions: new SessionBindings(db, sessionLimits),
     pricing,
     history,
@@ -108,7 +117,7 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     oauthLog,
   };
   const api = createAdminApi(services);
-  const inference = createInference(services, { limits: inferenceLimits, rules: modifierRules, hooks: combineHooks(createRecorder(db, pricing, history), inferenceHooks ?? {}) });
+  const inference = createInference({ ...services, context }, { limits: inferenceLimits, rules: modifierRules, hooks: combineHooks(createRecorder(db, pricing, history), inferenceHooks ?? {}) });
   /** Requests for a model that have not ended here, whether or not their connection is still open. */
   const running = new Set<Promise<void>>();
   const transportOf = (req: IncomingMessage, ingress: Ingress, { publicUrl, initialized }: AccessState) =>
@@ -194,7 +203,7 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
       await services.egress.close();
       // Their connections are closed, but each is recorded only when it has ended.
       await Promise.race([Promise.allSettled(running), delay(5_000, undefined, { ref: false })]);
-      await history.close();
+      await Promise.all([history.close(), pruner.close(), context.close(), services.contextAdmin.close()]);
     },
   };
 }

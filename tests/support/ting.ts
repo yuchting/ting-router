@@ -53,6 +53,8 @@ export interface StartOptions {
   renderer?: Renderer;
   extraRoutes?: (context: RequestContext) => Promise<boolean>;
   bootstrapped?: boolean;
+  /** The directory of a server that still runs, for a second one on the same files. It is not removed. */
+  dataDir?: string;
   /** Exact origins of local fixtures that providers may use. */
   privateUpstreams?: ReadonlySet<string>;
   limits?: Partial<InferenceLimits>;
@@ -71,7 +73,7 @@ export interface StartOptions {
 }
 
 export async function startTing(options: StartOptions = {}): Promise<TestInstance> {
-  const dir = tempDir();
+  const dir = options.dataDir === undefined ? tempDir() : { path: options.dataDir, remove: () => undefined };
   const port = await freePort();
   const db = openDatabase(join(dir.path, "ting.db"));
   const auth = new AdminAuth(db);
@@ -83,7 +85,7 @@ export async function startTing(options: StartOptions = {}): Promise<TestInstanc
     asset: async (_req, res) => void res.end("asset"),
   };
   const servers = createTingServer({
-    config: { host: "127.0.0.1", port, tlsProxyPort: null, dataDir: dir.path, historyDir: dir.path, keyFile: join(dir.path, "provider.key"), privateUpstreams: options.privateUpstreams ?? new Set() }, db, renderer, extraRoutes: options.extraRoutes, inferenceLimits: options.limits,
+    config: { host: "127.0.0.1", port, tlsProxyPort: null, dataDir: dir.path, historyDir: dir.path, keyFile: join(dir.path, "provider.key"), privateUpstreams: options.privateUpstreams ?? new Set(), context: { path: join(dir.path, "context.db"), maxBytes: 512 * 1024 * 1024, ttlMs: 7 * 24 * 60 * 60 * 1000 } }, db, renderer, extraRoutes: options.extraRoutes, inferenceLimits: options.limits,
     inferenceHooks: options.hooks, modifierRules: options.rules, sessionLimits: options.sessionLimits, historyConfig: options.history, vendorAdapters: options.vendors, authorizationOptions: options.authorization, draftLimits: options.draftLimits, oauthLogSink: options.oauthLogSink ?? (() => undefined),
   });
   if (options.peerAddress) {

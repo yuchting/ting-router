@@ -1,50 +1,16 @@
 import { AppError } from "./errors.ts";
-import { bodyCost, type Reservation } from "./inference/budget.ts";
+import { bodyCost, type Reservation, type WorkBudget } from "./inference/budget.ts";
+import type { CoreRequest } from "./inference/core.ts";
 import { busy, GatewayError, NO_RETRY, requestTooComplex, requestTooLarge } from "./inference/errors.ts";
-import { countValues, isObject, type JsonLimits, type JsonObject } from "./inference/json.ts";
+import { countValues, deepFreeze, isObject, type JsonLimits, type JsonObject } from "./inference/json.ts";
+import { promptPack } from "./prompt-pack-rule.ts";
+import { RuleFailure, type BodySize, type ModifierInput, type PackSource, type Rule, type RuleFailureReason } from "./rule-contract.ts";
 import { MODIFIER_LIMITS, type RuleDescriptor } from "../shared/combo-types.ts";
-import type { Protocol } from "../shared/provider-types.ts";
 
-export interface BodySize {
-  bytes: number;
-  /** As countValues() counts them. */
-  values: number;
-}
+export type { BodySize, ModifierInput, ModifierRule, Rule } from "./rule-contract.ts";
 
-/** A client's request in its own protocol. Deeply frozen while rules run. */
-export interface ModifierInput {
-  protocol: Protocol;
-  body: JsonObject;
-}
-
-/**
- * One kind of change to a request. A released version keeps its meaning
- * forever, because pinned sessions refer to it: a different behavior is a new
- * version next to the old one.
- */
-export interface ModifierRule {
-  readonly type: string;
-  readonly version: number;
-  /** Shown to the admin. */
-  readonly description: string;
-  /** Returns the options to store, or throws an AppError that explains the problem. */
-  validate(options: JsonObject): JsonObject;
-  /**
-   * The largest result that transform() can have for a request of this size.
-   * This much memory is reserved before it runs, and a larger result is an
-   * error. Other memory that it needs meanwhile has to fit into this as well.
-   */
-  limit(size: BodySize, options: JsonObject): BodySize;
-  /**
-   * Synchronous, and without influence from anything but its arguments. Returns
-   * a new body, or the same object when nothing changes. It must keep the
-   * model, the stream setting, and everything that Combos refuse out of it.
-   */
-  transform(input: ModifierInput, options: JsonObject): JsonObject;
-}
-
-/** The rules of this release: none. Tests add their own through createTingServer(). */
-export const AVAILABLE_RULES: readonly ModifierRule[] = [];
+/** The rules of this release. Tests add their own through createTingServer(). */
+export const AVAILABLE_RULES: readonly Rule[] = [promptPack];
 
 /** What one rule did, in sizes. Never contains content. */
 export interface RuleAudit {
@@ -53,6 +19,8 @@ export interface RuleAudit {
   changed: boolean;
   bytesBefore: number;
   bytesAfter: number;
+  /** Only for the rule that ended the request. */
+  failure?: RuleFailureReason;
 }
 
 const TYPE = /^[a-z][a-z0-9-]{0,63}$/;
@@ -75,37 +43,95 @@ export function readDescriptors(input: unknown): RuleDescriptor[] {
 }
 
 /** Checks rules that an admin wants to store. */
-export function parseRules(input: unknown, available: readonly ModifierRule[]): RuleDescriptor[] {
+export function parseRules(input: unknown, available: readonly Rule[], packs: PackSource): RuleDescriptor[] {
   const rules = readDescriptors(input).map(({ type, version, options }) => {
     const rule = find(available, type, version);
     if (!rule) throw invalid(`This release has no rule "${type}" in version ${version}.`);
-    return { type, version, options: rule.validate(options) };
+    return { type, version, options: rule.validate(options, packs) };
   });
   // Options can grow while they are validated.
   return readDescriptors(rules);
 }
 
-function find(available: readonly ModifierRule[], type: string, version: number): ModifierRule | undefined {
+function find(available: readonly Rule[], type: string, version: number): Rule | undefined {
   return available.find((rule) => rule.type === type && rule.version === version);
+}
+
+const SIDECARS = 8;
+const SIDECAR_TIMEOUT_MS = 30_000;
+
+/** The places for rules that wait for another process. There is no queue: without a free one the client is told to come back. */
+export class Sidecars {
+  private readonly work: WorkBudget;
+  private readonly places: number;
+  private running = 0;
+
+  constructor(work: WorkBudget, places = SIDECARS) {
+    this.work = work;
+    this.places = places;
+  }
+
+  /**
+   * Throws at once without a free place or memory. The promise waits no longer
+   * than the client and the time limit allow. The place and the memory stay
+   * taken until the rule has really ended, because until then it still has the
+   * request. So does the second reservation, which is for what it makes itself.
+   */
+  run(rule: (signal: AbortSignal, own: Reservation) => Promise<JsonObject>, timeoutMs: number, bytes: number, client: AbortSignal): Promise<JsonObject> {
+    const memory = this.work.reservation();
+    const own = this.work.reservation();
+    if (this.running >= this.places || !memory.hold(bytes)) throw busy();
+    this.running += 1;
+    const signal = AbortSignal.any([client, AbortSignal.timeout(timeoutMs)]);
+    const { promise: stopped, reject } = Promise.withResolvers<never>();
+    const stop = () => reject(client.aborted ? client.reason : new RuleFailure("timed_out"));
+    signal.addEventListener("abort", stop, { once: true });
+    const ended = () => {
+      memory.release();
+      own.release();
+      this.running -= 1;
+    };
+    const running = (async () => rule(signal, own))();
+    running.then(ended, ended);
+    return Promise.race([running, stopped]).finally(() => signal.removeEventListener("abort", stop));
+  }
+}
+
+export interface RuleEnvironment {
+  /** Covers the changed copy, and while rules run what they are bound to. The caller releases it when the copy is no longer referenced. */
+  memory: Reservation;
+  limits: JsonLimits & { maxRequestBytes: number };
+  /** Aborted when the client leaves. */
+  signal: AbortSignal;
+  packs: PackSource;
+  sidecars: Sidecars;
+  /**
+   * Decodes this body when it is first called, and only then. Without a
+   * reservation it takes the one of the request: the form that was made before
+   * with that is not used any more.
+   */
+  form(body: JsonObject, own?: Reservation): () => CoreRequest;
+  /** Gets an entry for each rule, also when a rule ends the request. */
+  audit: RuleAudit[];
 }
 
 export interface RuleRun {
   body: JsonObject;
-  audit: RuleAudit[];
+  /** The canonical form of exactly this body. */
+  core: () => CoreRequest;
 }
 
 /**
  * Runs the rules once for a logical request. Without rules it returns the body
- * itself and reserves nothing. Otherwise the caller's reservation covers the
- * changed copy and has to be released when that is no longer referenced.
+ * itself and reserves nothing.
  *
  * While a rule runs, up to three forms exist: the original, which the caller
- * has reserved, the copy that the rule gets, and the one that it makes.
+ * has reserved, the copy that the rule gets, and the one that it makes. What the
+ * rules are bound to comes on top, from before it is read until the last one
+ * has run.
  */
-export function runRules(rules: readonly RuleDescriptor[], available: readonly ModifierRule[], { protocol, body }: ModifierInput, text: string, memory: Reservation, limits: JsonLimits & { maxRequestBytes: number }): RuleRun {
-  if (rules.length === 0) return { body, audit: [] };
-  // A pinned session must not silently get something else than what it was pinned to.
-  const steps = rules.map(({ type, version, options }) => ({ rule: find(available, type, version) ?? fail("is not available in this release"), options }));
+export async function runRules(rules: readonly RuleDescriptor[], available: readonly Rule[], { protocol, body }: Pick<ModifierInput, "protocol" | "body">, { memory, limits, signal, packs, sidecars, form, audit }: RuleEnvironment): Promise<RuleRun> {
+  if (rules.length === 0) return { body, core: form(body) };
   const measure = (json: string): BodySize => {
     const bytes = Buffer.byteLength(json);
     if (bytes > limits.maxRequestBytes) throw requestTooLarge(limits.maxRequestBytes);
@@ -114,60 +140,151 @@ export function runRules(rules: readonly RuleDescriptor[], available: readonly M
     return { bytes, values };
   };
   const costOf = ({ bytes, values }: BodySize) => bodyCost(bytes, values);
-  let size = measure(text);
-  let current = freeze(body);
+  // As it would be sent, and not as the client has written it: that is also how results are measured.
+  let size = measure(JSON.stringify(body));
+  let current = deepFreeze(body);
+  let core = form(current);
   /** For the copy in "current", or nothing while that is the original. */
   let held = 0;
-  const audit = steps.map(({ rule, options }): RuleAudit => {
+
+  /** Turns an error of a rule into the one answer that clients get, and records its reason. */
+  const end = ({ type, version }: Pick<RuleDescriptor, "type" | "version">, error: unknown): never => {
+    // Nothing else of the error is used, not even its name: any member could contain a part of the request.
+    const declared: unknown = error instanceof RuleFailure ? error.reason : null;
+    const reason = REASONS.find((known) => known === declared) ?? "failed";
+    audit.push({ type, version, changed: false, bytesBefore: size.bytes, bytesAfter: size.bytes, failure: reason });
+    console.error(`context modifier rule ${type}@${version} failed: ${reason}`);
+    // The request is not sent without the rule: that would change the session's context without notice.
+    throw new GatewayError(503, "context_modifier_failed", `A context modifier rule of this session ${PROBLEMS[reason]}. Ask the administrator to check it.`, { headers: NO_RETRY });
+  };
+
+  signal.throwIfAborted();
+  /** For what the rules are bound to: first as much as they announce, and then what they really have. */
+  let bound = 0;
+  // A pinned session must not silently get something else than what it was pinned to.
+  const found = rules.map(({ type, version, options }) => {
+    try {
+      const rule = find(available, type, version);
+      if (!rule) throw new RuleFailure("unavailable");
+      const limit = rule.bind ? announced(rule.bindLimit?.(options, packs) ?? { bytes: 0, values: 0 }) : null;
+      if (limit) bound += costOf(limit);
+      return { rule, stored: options, limit };
+    } catch (error) {
+      return end({ type, version }, error);
+    }
+  });
+  if (!memory.hold(bound)) throw busy();
+  bound = 0;
+  const steps = found.map(({ rule, stored, limit }) => {
+    if (!rule.bind || !limit) return { rule, options: stored, cost: 0 };
+    try {
+      const options = rule.bind(stored, packs);
+      if (!isObject(options)) throw new RuleFailure("invalid_result");
+      const json = serialize(options);
+      const [bytes, values] = [Buffer.byteLength(json), countValues(json, limits)];
+      if (values === null || bytes > limit.bytes || values > limit.values) throw new RuleFailure("limit_exceeded");
+      const cost = costOf({ bytes, values });
+      bound += cost;
+      return { rule, options: deepFreeze(options), cost };
+    } catch (error) {
+      return end(rule, error);
+    }
+  });
+  memory.hold(bound);
+
+  for (const { rule, options, cost } of steps) {
+    signal.throwIfAborted();
     const before = size;
-    const limit = attempt(rule, () => rule.limit({ ...before }, options));
-    if (![limit.bytes, limit.values].every((value) => Number.isSafeInteger(value) && value >= 0)) throw fail("has an invalid limit");
-    if (!memory.hold(held + costOf(limit))) throw busy();
-    const next = attempt(rule, () => rule.transform({ protocol, body: current }, options));
+    const input = current;
+    /** What is wrong with the server or the request, and not with the rule. */
+    let interruption: { error: unknown } | null = null;
+    const uninvolved = <T>(run: () => T): T => {
+      try {
+        return run();
+      } catch (error) {
+        interruption = { error };
+        throw error;
+      }
+    };
+    let ended = false;
+    /** For the turn of this rule only: afterwards nobody would give back the memory for a canonical form. */
+    const inputWith = (read: () => CoreRequest): ModifierInput => ({
+      protocol, body: input,
+      get request() {
+        if (ended) throw new RuleFailure("failed");
+        return uninvolved(read);
+      },
+    });
+    let next: JsonObject;
+    try {
+      const limit = announced(rule.limit({ ...before }, options));
+      if (!memory.hold(bound + held + costOf(limit))) uninvolved(() => { throw busy(); });
+      if (rule.execution === "async-sidecar") {
+        const timeoutMs = Math.min(rule.timeoutMs(options), SIDECAR_TIMEOUT_MS);
+        if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new RuleFailure("failed");
+        // It can outlive the request, so nothing that it has is covered by a reservation of the request alone.
+        const transform = async (stopping: AbortSignal, own: Reservation) => {
+          try {
+            return await rule.transform(inputWith(form(input, own)), options, stopping);
+          } finally {
+            ended = true;
+          }
+        };
+        next = await uninvolved(() => sidecars.run(transform, timeoutMs, costOf(before) + costOf(limit) + cost, signal));
+      } else {
+        try {
+          next = rule.transform(inputWith(core), options);
+        } finally {
+          ended = true;
+        }
+      }
+      if (next !== current) {
+        if (!isObject(next) || next.model !== body.model || next.stream !== body.stream) throw new RuleFailure("invalid_result");
+        const json = serialize(next);
+        size = uninvolved(() => measure(json));
+        if (size.bytes > limit.bytes || size.values > limit.values) throw new RuleFailure("limit_exceeded");
+        // Here, because it reads the result once more.
+        deepFreeze(next);
+      }
+    } catch (error) {
+      size = before;
+      if (interruption) throw (interruption as { error: unknown }).error;
+      if (signal.aborted) throw signal.reason;
+      return end(rule, error);
+    }
     const changed = next !== current;
     if (changed) {
-      if (!isObject(next) || next.model !== body.model || next.stream !== body.stream) throw fail("returned an invalid request");
-      size = measure(serialize(next));
-      if (size.bytes > limit.bytes || size.values > limit.values) throw fail("exceeded its own limit");
-      current = freeze(next);
+      current = next;
+      core = form(current);
       held = costOf(size);
     }
     // The previous copy, or the room that was not needed, is free from here on.
-    memory.hold(held);
-    return { type: rule.type, version: rule.version, changed, bytesBefore: before.bytes, bytesAfter: size.bytes };
-  });
-  return { body: current, audit };
+    memory.hold(bound + held);
+    audit.push({ type: rule.type, version: rule.version, changed, bytesBefore: before.bytes, bytesAfter: size.bytes });
+  }
+  memory.hold(held);
+  return { body: current, core };
 }
 
-function attempt<T>(rule: ModifierRule, run: () => T): T {
-  try {
-    return run();
-  } catch (error) {
-    // The message could contain a part of the request.
-    console.error(`context modifier rule ${rule.type} failed:`, error instanceof Error ? error.name : "unknown error");
-    return fail("failed");
-  }
+function announced(limit: BodySize): BodySize {
+  if (![limit.bytes, limit.values].every((value) => Number.isSafeInteger(value) && value >= 0)) throw new RuleFailure("invalid_result");
+  return limit;
 }
+
+const PROBLEMS: Record<RuleFailureReason, string> = {
+  unavailable: "is not available in this release",
+  snapshot_unavailable: "refers to a prompt pack that is not available",
+  failed: "failed",
+  invalid_result: "returned an invalid request",
+  limit_exceeded: "exceeded its own limit",
+  timed_out: "did not finish in time",
+};
+const REASONS = Object.keys(PROBLEMS) as RuleFailureReason[];
 
 function serialize(body: JsonObject): string {
   try {
     return JSON.stringify(body);
   } catch {
-    return fail("returned an invalid request");
+    throw new RuleFailure("invalid_result");
   }
-}
-
-/** The request is not sent without the rule: that would change the session's context without notice. */
-function fail(problem: string): never {
-  throw new GatewayError(503, "context_modifier_failed", `A context modifier rule of this session ${problem}. Ask the administrator to check it.`, { headers: NO_RETRY });
-}
-
-/** Without recursion. The structure limit bounds the work. */
-function freeze(root: JsonObject): JsonObject {
-  const open: object[] = [root];
-  for (let value = open.pop(); value; value = open.pop()) {
-    Object.freeze(value);
-    for (const child of Object.values(value) as unknown[]) if (typeof child === "object" && child !== null) open.push(child);
-  }
-  return root;
 }

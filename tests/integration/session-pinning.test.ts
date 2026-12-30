@@ -6,9 +6,9 @@ import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { WorkBudget } from "../../server/inference/budget.ts";
-import { DEFAULT_LIMITS } from "../../server/inference/gateway.ts";
+import { DEFAULT_LIMITS, DIALECTS } from "../../server/inference/gateway.ts";
 import type { RequestRecord } from "../../server/inference/telemetry.ts";
-import { runRules, type ModifierRule } from "../../server/modifier-rules.ts";
+import { runRules, Sidecars, type ModifierRule, type RuleAudit } from "../../server/modifier-rules.ts";
 import { SessionBindings } from "../../server/session-bindings.ts";
 import { markRule, startCombo, type ComboSetup } from "../support/combo.ts";
 import { MODIFIER_LIMITS } from "../../shared/combo-types.ts";
@@ -116,7 +116,8 @@ test("the rules run once, and every candidate gets the same changed request", as
   await start({ rules: [counting] }, [CHAT, "anthropic-messages", "openai-responses", CHAT]);
   Object.assign(setup.replies, { a: failing, b: failing, c: failing, d: json(TOOL_ANSWER[CHAT].body) });
   assert.equal((await setup.ask(CHAT, { vendor: { a: [1] } }, { headers: session("s") })).status, 200);
-  assert.deepEqual([runs, setup.tried()], [1, ["a", "d"]], "the vendor field cannot be translated");
+  assert.deepEqual([runs, setup.tried()], [1, ["a", "b", "c", "d"]]);
+  assert.deepEqual(setup.upstream.requests.map(({ body }) => "vendor" in body), [true, false, false, true], "only the client's own protocol has a place for it");
   setup.reset();
   assert.equal((await setup.ask(CHAT, {}, { headers: session("s") })).status, 200);
   assert.deepEqual([runs, setup.tried()], [2, ["a", "b", "c", "d"]]);
@@ -125,13 +126,16 @@ test("the rules run once, and every candidate gets the same changed request", as
   assert.deepEqual([a.messages.at(-1).content, JSON.stringify(b.messages.at(-1)).includes("one"), JSON.stringify(c.input.at(-1)).includes("one")], ["one", true, true]);
 });
 
-test("without rules the request passes unchanged, byte for byte apart from the model", async () => {
+test("without a profile the request passes byte for byte apart from the model, and a profile without rules changes no value", async () => {
   await start();
-  setup.modifiers.create({ name: "Empty" });
-  setup.combos.update(setup.combo.id, { profileId: setup.modifiers.list().find(({ name }) => name === "Empty")!.id });
   const body = '{"model":"best","messages":[{"role":"user","content":"hi"}],"seed":9007199254740993,"p":0.1234567890123456789,"x":{"b":null,"a":[]}}';
-  assert.equal((await setup.post(CHAT, body, { headers: session("s") })).status, 200);
+  setup.combos.update(setup.combo.id, { profileId: null });
+  assert.equal((await setup.post(CHAT, body, { headers: session("none") })).status, 200);
   assert.equal(setup.upstream.requests[0]!.text, body.replace('"best"', '"real-a"'));
+  setup.combos.update(setup.combo.id, { profileId: setup.modifiers.create({ name: "Empty" }).id });
+  assert.equal((await setup.post(CHAT, body, { headers: session("empty") })).status, 200);
+  // Only the keys of the protocol are put in order. The text shows that the numbers are exact.
+  assert.equal(setup.upstream.requests[1]!.text, '{"model":"real-a","messages":[{"role":"user","content":"hi"}],"p":0.1234567890123456789,"seed":9007199254740993,"x":{"b":null,"a":[]}}');
 });
 
 test("a rule that fails, cheats or is gone ends the request instead of being left out", async (t) => {
@@ -176,22 +180,23 @@ test("the audit gives sizes for each rule and is bounded; memory is reserved for
   assert.deepEqual([first!.changed, first!.bytesBefore === first!.bytesAfter, second!.changed, second!.bytesAfter > second!.bytesBefore], [false, true, true, true]);
   assert.doesNotMatch(JSON.stringify(records), /"one"|"s"/);
 
-  const text = JSON.stringify(minimal(CHAT));
-  const run = (rules: { type: string; version: number; options: object }[], work: WorkBudget) => {
+  const run = async (rules: { type: string; version: number; options: object }[], work: WorkBudget) => {
     const memory = work.reservation();
-    const body = JSON.parse(text) as Record<string, unknown>;
-    return { memory, body, result: runRules(rules as never, [markRule, same], { protocol: CHAT, body }, text, memory, DEFAULT_LIMITS) };
+    const body = minimal(CHAT);
+    const audit: RuleAudit[] = [];
+    const environment = { memory, limits: DEFAULT_LIMITS, signal: new AbortController().signal, packs: { size: () => null, snapshot: () => null }, sidecars: new Sidecars(work), form: (current: typeof body) => () => DIALECTS[CHAT].decodeRequest(current), audit };
+    return { memory, body, audit, result: await runRules(rules as never, [markRule, same], { protocol: CHAT, body }, environment) };
   };
   const work = new WorkBudget(1_000_000);
-  const none = run([], work);
+  const none = await run([], work);
   assert.equal(none.result.body, none.body, "no copy");
-  assert.equal(run([{ type: "same", version: 1, options: { text: "" } }], work).result.audit.length, 1);
+  assert.equal((await run([{ type: "same", version: 1, options: { text: "" } }], work)).audit.length, 1);
   assert.equal(work.reserved, 0);
-  const changed = run(mark("x".repeat(1_000)), work);
+  const changed = await run(mark("x".repeat(1_000)), work);
   assert.ok(work.reserved > 8_000);
   changed.memory.release();
   assert.equal(work.reserved, 0);
-  assert.throws(() => run(mark("x".repeat(1_000)), new WorkBudget(5_000)), { code: "server_busy" });
+  await assert.rejects(run(mark("x".repeat(1_000)), new WorkBudget(5_000)), { code: "server_busy" });
 });
 
 test("a request that finds no room for its copies pins nothing wrong and leaves the allowance to the next one", async () => {

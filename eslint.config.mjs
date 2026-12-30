@@ -1,7 +1,8 @@
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(
-  { ignores: [".next/", "data/", "node_modules/", "next-env.d.ts"] },
+  // "npm run check:live" covers tests/live.
+  { ignores: [".next/", "data/", "node_modules/", "next-env.d.ts", "tests/live/"] },
   ...tseslint.configs.recommended,
   {
     files: ["**/*.ts", "**/*.tsx"],

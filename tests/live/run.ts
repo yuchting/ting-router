@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, fstatSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { runCases, type RunCasesOptions, type Summary } from "./cases.ts";
-import { findClient, type Client } from "./clients.ts";
+import { assertClientsPresent, findClient, type Client } from "./clients.ts";
 import { startFixture } from "./fixture.ts";
 import { fixtureTransport, liveTransport } from "./gate.ts";
 import { openJournal } from "./journal.ts";
@@ -30,6 +30,23 @@ const CI = ["CI", "CONTINUOUS_INTEGRATION", "GITHUB_ACTIONS", "GITLAB_CI", "BUIL
 /** Each could weaken TLS or show the key. The launchers remove them. */
 const HAZARDS = ["NODE_OPTIONS", "NODE_DEBUG", "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "NODE_USE_ENV_PROXY", "NODE_V8_COVERAGE"];
 
+function checkLiveEnvironment(env: NodeJS.ProcessEnv): void {
+  if (CI.some((name) => env[name])) throw new UsageError("A live run is not possible in CI.");
+  if (HAZARDS.some((name) => env[name])) throw new UsageError(`Unset ${HAZARDS.join(", ")} first, or use the launcher, which does that.`);
+}
+
+const selectedClients = (plan: Plan): Set<ClientName> => new Set(plan.cases.map(({ client }) => client));
+const refusal = (error: UsageError): string => `Refused: ${error.message}\nNothing was sent.`;
+
+/** Read-only launcher preflight. No key, version probes, fixture, or result file. */
+function launchMode(argv: string[], env: NodeJS.ProcessEnv): "live" | "keyless" {
+  const command = parseCommand(argv[0], argv.slice(1));
+  if (command.kind !== "run" || command.rehearse) return "keyless";
+  checkLiveEnvironment(env);
+  assertClientsPresent(selectedClients(command.plan), env);
+  return "live";
+}
+
 export async function main(argv: string[], { env, key, repository, say, ask, signal, run = runCases }: Surroundings): Promise<ExitCode> {
   let journal = null;
   let fixture = null;
@@ -45,13 +62,14 @@ export async function main(argv: string[], { env, key, repository, say, ask, sig
 
     const { vendor } = plan;
     if (!rehearse) {
-      if (CI.some((name) => env[name])) throw new UsageError("A live run is not possible in CI.");
-      if (HAZARDS.some((name) => env[name])) throw new UsageError(`Unset ${HAZARDS.join(", ")} first, or use the launcher, which does that.`);
+      checkLiveEnvironment(env);
       if (!key) throw new UsageError(`Set ${vendor.keyVariable} in the environment of this command.`);
       if (!vendor.isKey(key)) throw new UsageError(`${vendor.keyVariable} does not have the form of a key of ${vendor.label}.`);
     }
     const clients = new Map<ClientName, Client>();
-    for (const name of new Set(plan.cases.map(({ client }) => client))) {
+    const names = selectedClients(plan);
+    assertClientsPresent(names, env);
+    for (const name of names) {
       const client = await findClient(name, env);
       clients.set(name, client);
       say(`Client:   ${name} ${client.version}${client.isTested ? "" : " (newer than the version that this test was written for)"}`);
@@ -72,7 +90,7 @@ export async function main(argv: string[], { env, key, repository, say, ask, sig
     return summary.passed === plan.cases.length ? 0 : 1;
   } catch (error) {
     if (!(error instanceof UsageError)) throw error;
-    say(`Refused: ${error.message}\nNothing was sent.`);
+    say(refusal(error));
     return 2;
   } finally {
     try {
@@ -120,13 +138,23 @@ if (import.meta.main) {
     }
   };
   try {
-    const key = readLauncherKey();
-    const result = await main(process.argv.slice(2), { env: process.env, key, say: (text) => console.log(text), ask: process.stdin.isTTY && process.stdout.isTTY ? ask : null, signal: stopped.signal });
-    process.exitCode = code ?? result;
+    const argv = process.argv.slice(2);
+    if (argv[0] === "--launch-check") {
+      console.log(launchMode(argv.slice(1), process.env));
+    } else {
+      const key = readLauncherKey();
+      const result = await main(argv, { env: process.env, key, say: (text) => console.log(text), ask: process.stdin.isTTY && process.stdout.isTTY ? ask : null, signal: stopped.signal });
+      process.exitCode = code ?? result;
+    }
   } catch (error) {
-    // Without its message, which could contain anything.
-    console.error(`The test itself failed (${error instanceof Error ? error.name : "unknown error"}).`);
-    process.exitCode = 1;
+    if (error instanceof UsageError) {
+      console.error(refusal(error));
+      process.exitCode = 2;
+    } else {
+      // Without its message, which could contain anything.
+      console.error(`The test itself failed (${error instanceof Error ? error.name : "unknown error"}).`);
+      process.exitCode = 1;
+    }
   }
   // Nothing should be left that keeps this process alive. If there is something, it must not.
   setTimeout(() => process.exit(), 5_000).unref();

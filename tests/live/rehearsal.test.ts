@@ -11,17 +11,74 @@ import { networkInterfaces } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import type { Protocol } from "../../shared/provider-types.ts";
 import { tempDir } from "../support/temp.ts";
 import { runCases } from "./cases.ts";
-import { findClient, type Client } from "./clients.ts";
+import { findClient, runClient, type Client } from "./clients.ts";
 import { startFixture, type Fault, type Fixture } from "./fixture.ts";
 import { fixtureTransport } from "./gate.ts";
 import { openJournal } from "./journal.ts";
-import { CASES, planOf, VENDORS, type ClientName, type Json, type Vendor } from "./plan.ts";
+import { contractOf, parseCommand, planOf, VENDORS, type CaseSpec, type ClientName, type Json, type Vendor } from "./plan.ts";
 
 const clients = new Map<ClientName, Client>([["claude", await findClient("claude", process.env)], ["opencode", await findClient("opencode", process.env)]]);
-const MODELS: Record<Vendor["id"], string> = { deepseek: "deepseek-flash", openrouter: "author/model" };
+const allCases = (vendor: Vendor["id"]) => parseCommand(vendor, []).plan.cases;
+const LOW = allCases("openrouter").filter(({ reasoning }) => reasoning === "low");
+const REASONING_PAYLOADS = ["I will read the file.", "Zml4dHVyZS1zaWduYXR1cmU=", "Zml4dHVyZS1lbmNyeXB0ZWQ="] as const;
+
+test("the real clients request low reasoning at its own cap and Claude Code retains its cache markers", async () => {
+  for (const spec of LOW.filter(({ task }) => task === "short")) {
+    const directory = tempDir();
+    const fixture = await startFixture();
+    try {
+      const contract = contractOf(VENDORS.openrouter, spec);
+      const run = await runClient({ client: clients.get(spec.client)!, spec, contract, gateway: { origin: fixture.origin, secret: "sk-synthetic-loopback" }, directory: directory.path, prompt: "Reply with AABBCC-DDEEFF.", note: null, timeoutMs: 30_000, signal: new AbortController().signal });
+      assert.equal(run.status, 0, spec.id);
+      assert.equal(fixture.requests.length, 1);
+      const { body } = fixture.requests[0]!;
+      assert.deepEqual([body[contract.cap], ...Object.keys(contract.settings).map((name) => body[name])], [2048, ...Object.values(contract.settings)], spec.id);
+      if (spec.client === "claude") assert.match(JSON.stringify(body), /"cache_control":\{"type":"ephemeral"/);
+    } finally {
+      await fixture.close();
+      directory.remove();
+    }
+  }
+});
+
+test("the real clients replay provider reasoning before the Read result", async (t) => {
+  for (const spec of LOW.filter(({ task }) => task === "read")) {
+    await t.test(spec.id, async () => {
+      const directory = tempDir();
+      const fixture = await startFixture();
+      try {
+        const contract = contractOf(VENDORS.openrouter, spec);
+        const run = await runClient({ client: clients.get(spec.client)!, spec, contract, gateway: { origin: fixture.origin, secret: "sk-synthetic-loopback" }, directory: directory.path, prompt: `Please read the file ${join(directory.path, "work", "note.txt")}. Reply with the file's marker only.`, note: "AABBCC-DDEEFF", timeoutMs: 30_000, signal: new AbortController().signal });
+        assert.equal(run.status, 0, spec.id);
+        assert.equal(fixture.requests.length, 2);
+        const { body } = fixture.requests[1]!;
+        if (spec.protocol === "anthropic-messages") {
+          const assistant = (body.messages as Json[]).find(({ role }) => role === "assistant");
+          const block = assistant?.content[0];
+          assert.deepEqual(block, { type: "thinking", thinking: "", signature: "Zml4dHVyZS1zaWduYXR1cmU=" });
+        } else if (spec.protocol === "openai-responses") {
+          const reasoning = (body.input as Json[]).find(({ type }) => type === "reasoning");
+          assert.equal(reasoning?.encrypted_content, "Zml4dHVyZS1lbmNyeXB0ZWQ=");
+          assert.deepEqual(reasoning?.summary, []);
+        } else {
+          const assistant = (body.messages as Json[]).find(({ role }) => role === "assistant");
+          assert.equal(assistant?.reasoning, "I will read the file.");
+          const id = `rs_${assistant?.tool_calls?.[0]?.id}`;
+          // The fixture streams the summary in two pieces. OpenCode returns the one detail that they make.
+          assert.deepEqual(assistant?.reasoning_details, [
+            { type: "reasoning.summary", summary: "I will read the file.", id, index: 0 },
+            { type: "reasoning.encrypted", data: "Zml4dHVyZS1lbmNyeXB0ZWQ=", id, index: 1 },
+          ]);
+        }
+      } finally {
+        await fixture.close();
+        directory.remove();
+      }
+    });
+  }
+});
 
 const rowsOf = (file: string): Json[] => readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Json);
 
@@ -53,7 +110,7 @@ async function rehearse(t: TestContext, ids: string[], { vendor = "deepseek" as 
     home.remove();
   });
   fixture.fault = fault;
-  const plan = planOf(VENDORS[vendor], MODELS[vendor], CASES.filter(({ id }) => ids.includes(id)));
+  const plan = planOf(VENDORS[vendor], allCases(vendor).filter(({ id }) => ids.includes(id)));
   const transport = fixtureTransport(plan, fixture.origin, "c0de".repeat(16));
   const file = join(home.path, "result.jsonl");
   // Without the check of the journal, so that this test sees a secret that the journal would withhold.
@@ -92,12 +149,12 @@ test("both launchers rehearse every case twice with fresh state, and leave nothi
     }
     const logDirectory = join(repository, "data", "log");
     let defaultLog = "";
+    const plan = parseCommand(vendor, []).plan;
     for (const round of [1, 2]) {
-      const model = vendor === "openrouter" ? ["--model", MODELS[vendor]] : [];
       const options = round === 1 ? [] : ["--tier", "full", "--log", join(home.path, "explicit.jsonl")];
-      const { code, output } = await launch(vendor, ["--rehearse", ...model, ...options], { ...SECRETS, CI: "1" }, home.path, launchers).done;
+      const { code, output } = await launch(vendor, ["--rehearse", ...options], { ...SECRETS, CI: "1" }, home.path, launchers).done;
       assert.equal(code, 0, output);
-      assert.match(output, /NOT a live result: 8 passed, 0 failed, 0 unsupported, 0 not run, 12 of at most 12 requests used\./);
+      assert.ok(output.includes(`NOT a live result: ${plan.cases.length} passed, 0 failed, 0 unsupported, 0 not run, ${plan.maxPosts} of at most ${plan.maxPosts} requests used.`));
       const file = /^Results: (.+)$/m.exec(output)?.[1];
       assert.ok(file);
       assert.ok(output.indexOf(`Results: ${file}`) < output.search(/^FIXTURE /m));
@@ -110,9 +167,15 @@ test("both launchers rehearse every case twice with fresh state, and leave nothi
         assert.equal(file, join(home.path, "explicit.jsonl"));
       }
       const rows = rowsOf(file);
-      assert.ok(rows.every((row) => (row.type === "run" || row.type === "case" || row.type === "summary") && row.mode === "fixture"));
+      assert.ok(rows.every((row) => (row.type === "run" || row.type === "case" || row.type === "model" || row.type === "summary") && row.mode === "fixture"));
       assert.ok(!/live/i.test(JSON.stringify(rows)) && !/^LIVE/m.test(output));
-      assert.deepEqual(rows.filter(({ type }) => type === "case").map((row) => [row.case, row.outcome, row.posts, row.blocked, row.clientOutsideAttempts, row.clientLeftovers]), CASES.map(({ id, maxPosts }) => [id, "passed", maxPosts, 0, 0, 0]));
+      const cases = rows.filter(({ type }) => type === "case");
+      assert.deepEqual(cases.map((row) => [row.case, row.outcome, row.posts, row.blocked, row.clientOutsideAttempts, row.clientLeftovers]), plan.cases.map(({ id, maxPosts }) => [id, "passed", maxPosts, 0, 0, 0]));
+      for (const row of cases) assert.equal(typeof row.usage.tokens.output.known, "number");
+      const models = Map.groupBy(plan.cases, ({ model }) => model);
+      assert.deepEqual(rows.filter(({ type }) => type === "model").map(({ model, usage }) => [model, usage.requests]), [...models].map(([model, own]) => [model, own.reduce((sum, spec) => sum + spec.maxPosts, 0)]));
+      assert.equal(rows.at(-1)?.usage.requests, plan.maxPosts);
+      assert.ok(output.includes("rehearsal amounts are not real"));
       assert.equal(statSync(file).mode & 0o777, 0o600);
       for (const secret of Object.values(SECRETS)) assert.ok(!output.includes(secret) && !JSON.stringify(rows).includes(secret));
     }
@@ -123,30 +186,145 @@ test("both launchers rehearse every case twice with fresh state, and leave nothi
   assert.deepEqual([listeners(), programs()], [before, []]);
 });
 
+const ESTIMATE_PICO_PER_REQUEST: Record<string, number> = {
+  "deepseek-flash": 79_140_000, // 43 uncached, 7 cache reads, 9 output; peak is twice this.
+  "anthropic/claude-haiku-5.5": 9_595_000, // 32 uncached, 7 reads, 5 writes (5m), 6 writes (1h), 9 output.
+  "anthropic/claude-sonnet-5.6": 191_200_000,
+  "openai/gpt-6-luna": 9_145_000, // 32 uncached, 7 reads, 11 writes at the general rate, 9 output.
+  "openai/gpt-6.2-sol": 182_200_000,
+};
+
+const REPORTED_MICRO_USD = { "anthropic-messages": null, "openai-chat": 123, "openai-responses": 456 } as const;
+
+function assertUsage(usage: Json, vendor: Vendor["id"], specs: readonly CaseSpec[], label: string, perCase = false): void {
+  const count = (match: (spec: CaseSpec) => boolean = () => true) => specs.reduce((sum, spec) => sum + (match(spec) ? spec.maxPosts : 0), 0);
+  const requests = count();
+  const messages = count(({ protocol }) => protocol === "anthropic-messages");
+  const responses = count(({ protocol }) => protocol === "openai-responses");
+  const low = count(({ reasoning }) => reasoning === "low");
+  const isDeepSeek = vendor === "deepseek";
+  assert.equal(usage.requests, requests, label);
+  assert.deepEqual(usage.tokens, {
+    input: { known: 50 * requests, unknownRequests: 0 },
+    cacheRead: { known: 7 * requests, unknownRequests: 0 },
+    cacheWrite: isDeepSeek ? { known: messages > 0 ? 0 : null, unknownRequests: requests - messages } : { known: 11 * requests, unknownRequests: 0 },
+    output: { known: 9 * requests, unknownRequests: 0 },
+    reasoning: { known: isDeepSeek && responses === 0 ? null : 3 * low, unknownRequests: isDeepSeek ? requests - responses : 0 },
+  }, label);
+  const { amount, currency, unknownRequests, peakRequests, basis } = usage.cost;
+  assert.deepEqual([currency, unknownRequests, basis], [isDeepSeek ? "CNY" : "USD", 0, "list_price_estimate"], label);
+  assert.ok(Number.isInteger(peakRequests) && peakRequests >= 0 && peakRequests <= (isDeepSeek ? requests : 0), label);
+  const expected = specs.reduce((sum, spec) => sum + ESTIMATE_PICO_PER_REQUEST[spec.model]! * spec.maxPosts, 0) + (isDeepSeek ? peakRequests * ESTIMATE_PICO_PER_REQUEST["deepseek-flash"]! : 0);
+  assert.match(amount, /^0\.\d{1,12}$/, label);
+  assert.equal(Number(amount.slice(2).padEnd(12, "0")), expected, label);
+  if (isDeepSeek) {
+    assert.equal(usage.reportedCost, undefined, label);
+  } else {
+    const reported = specs.reduce((sum, spec) => sum + spec.maxPosts * (REPORTED_MICRO_USD[spec.protocol] ?? 0), 0);
+    const perRequest = specs.flatMap(({ protocol, maxPosts }) => Array.from({ length: maxPosts }, () => {
+      const micro = REPORTED_MICRO_USD[protocol];
+      return micro === null ? null : micro / 1_000_000;
+    }));
+    assert.deepEqual(usage.reportedCost, {
+      basis: "openrouter_reported", currency: "USD", amount: messages === requests ? null : reported / 1_000_000,
+      unknownRequests: messages, ...(perCase ? { perRequest } : {}),
+    }, label);
+  }
+}
+
 test("the provider gets each request at its documented path, in its documented form", async (t) => {
   for (const vendor of ["deepseek", "openrouter"] as const) {
-    const { fixture, cases, credential } = await rehearse(t, CASES.map(({ id }) => id), { vendor });
-    assert.deepEqual(cases.map(({ outcome }) => outcome), CASES.map(() => "passed"));
-    const { contracts } = VENDORS[vendor];
-    const paths = CASES.flatMap(({ client, protocol, maxPosts }) => Array.from({ length: maxPosts }, () => new URL(contracts[protocol].url).pathname + (client === "claude" ? "?beta=true" : "")));
-    assert.deepEqual(fixture.requests.map(({ url }) => url), paths);
-    const protocols: Protocol[] = CASES.flatMap(({ protocol, maxPosts }) => Array.from({ length: maxPosts }, () => protocol));
-    for (const [index, { headers, body }] of fixture.requests.entries()) {
-      const { cap, settings } = contracts[protocols[index]!];
-      assert.deepEqual([headers["x-api-key"], headers.authorization], protocols[index] === "anthropic-messages" ? [credential, undefined] : [undefined, `Bearer ${credential}`]);
-      assert.deepEqual([body.model, body.stream, body[cap]], [MODELS[vendor], true, 512]);
+    const specs = allCases(vendor);
+    const { fixture, cases, rows, credential, text, said } = await rehearse(t, specs.map(({ id }) => id), { vendor });
+    for (const payload of REASONING_PAYLOADS) assert.ok(!text.includes(payload) && !said.includes(payload));
+    assert.deepEqual(cases.map(({ outcome }) => outcome), specs.map(() => "passed"), JSON.stringify(cases.filter(({ outcome }) => outcome !== "passed")));
+    const requests = specs.flatMap((spec) => Array.from({ length: spec.maxPosts }, () => spec));
+    assert.equal(fixture.requests.length, requests.length);
+    for (const [index, { headers, body, url }] of fixture.requests.entries()) {
+      const spec = requests[index]!;
+      const { cap, settings, url: target } = contractOf(VENDORS[vendor], spec);
+      assert.equal(url, new URL(target).pathname + (spec.client === "claude" ? "?beta=true" : ""));
+      assert.deepEqual([headers["x-api-key"], headers.authorization], spec.protocol === "anthropic-messages" ? [credential, undefined] : [undefined, `Bearer ${credential}`]);
+      assert.deepEqual([body.model, body.stream, body[cap]], [spec.model, true, spec.outputCap]);
       for (const [name, value] of Object.entries(settings)) assert.deepEqual(body[name], value);
+      if (spec.client === "claude") assert.match(JSON.stringify(body), /"cache_control":\{"type":"ephemeral"/);
     }
-    for (const row of cases) {
-      assert.deepEqual(row.checks, { clientFinished: true, clientConfined: row.client === "claude" ? true : null, protocol: true, answersComplete: true, requestCount: true, toolUsed: true, toolResultSent: true, marker: true });
-      // The fixture reports nothing about a cache. In the Messages protocol the total is unknown then, and stays so.
-      for (const { usage, modelAsRequested } of row.answers as Json[]) assert.deepEqual([row.protocol === "anthropic-messages" ? usage.uncachedInput : usage.input, usage.output, modelAsRequested], [50, 9, true]);
+    let firstPost = 0;
+    for (const [index, row] of cases.entries()) {
+      const spec = specs[index]!;
+      const lowRead = spec.reasoning === "low" && spec.task === "read";
+      const messages = spec.protocol === "anthropic-messages";
+      const noWrites = vendor === "deepseek";
+      assert.deepEqual(row.checks, { clientFinished: true, clientConfined: row.client === "claude" ? true : null, protocol: true, answersComplete: true, requestCount: true, toolUsed: true, toolResultSent: true, reasoningReplayed: lowRead ? true : null, marker: true });
+      for (const { usage, modelAsRequested } of row.answers as Json[]) {
+        assert.equal(modelAsRequested, true, spec.id);
+        assert.deepEqual(usage, {
+          state: "final", input: 50, uncachedInput: noWrites ? 43 : 32, cacheRead: 7,
+          cacheWrite: noWrites ? (messages ? 0 : null) : 11,
+          cacheWrite5m: !noWrites && messages ? 5 : null, cacheWrite1h: !noWrites && messages ? 6 : null,
+          output: 9, reasoning: noWrites && spec.protocol !== "openai-responses" ? null : spec.reasoning === "low" ? 3 : 0,
+        }, spec.id);
+      }
+      assertUsage(row.usage, vendor, [spec], spec.id, true);
+      if (lowRead) {
+        const first = fixture.requests[firstPost]!.body;
+        const second = fixture.requests[firstPost + 1]!.body;
+        const last = ((second.messages ?? second.input) as Json[]).at(-1)!;
+        const result = JSON.stringify(last.content ?? last.output);
+        const values = /RIGHT: ([0-9A-F]{10})[\s\S]*?LEFT: ([0-9A-F]{10})/.exec(result);
+        assert.ok(values, spec.id);
+        const [, right, left] = values;
+        assert.ok(![right, left].some((value) => JSON.stringify(first).includes(value!)), spec.id);
+        assert.equal(row.reasoningReplay, "verified", spec.id);
+      }
+      firstPost += spec.maxPosts;
+    }
+    const models = Map.groupBy(specs, ({ model }) => model);
+    const byModel = rows.filter(({ type }) => type === "model");
+    assert.deepEqual(byModel.map(({ model }) => model), [...models.keys()]);
+    for (const { model, usage } of byModel) {
+      assertUsage(usage, vendor, models.get(model)!, model);
+      assert.equal(usage.cost.peakRequests, cases.filter((row) => row.model === model).reduce((sum, row) => sum + row.usage.cost.peakRequests, 0));
+    }
+    const total = rows.at(-1)!;
+    assert.equal(total.type, "summary");
+    assertUsage(total.usage, vendor, specs, vendor);
+    assert.equal(total.usage.cost.peakRequests, byModel.reduce((sum, { usage }) => sum + usage.cost.peakRequests, 0));
+    assert.doesNotMatch(said, /input unknown tokens/);
+    if (vendor === "openrouter") {
+      assert.match(said, /^Run total: .*simulated OpenRouter-reported cost USD 0\.003474 \(lower bound; 12 incomplete\); rehearsal amounts are not real/m);
     }
   }
 });
 
 const READS = ["claude-messages-read", "opencode-chat-read", "opencode-responses-read", "opencode-messages-read"];
 const SHORTS = ["claude-messages-short", "opencode-chat-short", "opencode-responses-short", "opencode-messages-short"];
+
+test("no reasoning before the Read call may pass without verifying replay", async (t) => {
+  const reads = LOW.filter(({ task }) => task === "read");
+  const { cases, rows, fixture, text, said } = await rehearse(t, reads.map(({ id }) => id), { vendor: "openrouter", fault: "no-reasoning" });
+  assert.deepEqual(cases.map((row) => [row.case, row.outcome, row.category, row.posts, row.reasoningReplay, row.checks?.reasoningReplayed]), reads.map(({ id }) => [id, "passed", "none", 2, "not_produced", null]));
+  assert.equal(rows.at(-1)?.reasoningReplay?.not_produced, reads.length);
+  assert.equal(rows.at(-1)?.reasoningReplay?.verified, 0);
+  const caseLines = said.split("\n").filter((line) => line.startsWith("FIXTURE "));
+  assert.equal(caseLines.length, reads.length);
+  assert.ok(caseLines.every((line) => line.includes("reasoning replay NOT verified (not produced)")));
+  assert.equal(fixture.requests.length, 2 * reads.length);
+  for (const payload of REASONING_PAYLOADS) assert.ok(!text.includes(payload) && !said.includes(payload));
+});
+
+test("reasoning that the client does not return cannot pass replay", async (t) => {
+  const spec = LOW.find(({ protocol, task }) => protocol === "openai-responses" && task === "read")!;
+  const { cases, fixture, text, said } = await rehearse(t, [spec.id], { vendor: "openrouter", fault: "late-reasoning" });
+  const row = cases[0]!;
+  // OpenCode takes reasoning from the events of its item, not from the final output.
+  assert.deepEqual((fixture.requests[1]?.body.input as Json[]).filter(({ type }) => type === "reasoning"), []);
+  assert.deepEqual([row.outcome, row.category, row.posts, row.reasoningReplay, row.checks?.reasoningReplayed], ["failed", "reasoning_not_replayed", 2, "not_replayed", false]);
+  assert.equal(row.checks?.toolResultSent, true);
+  assert.equal(row.checks?.marker, true);
+  assert.equal(fixture.requests.length, 2);
+  for (const payload of REASONING_PAYLOADS) assert.ok(!text.includes(payload) && !said.includes(payload));
+});
 
 test("a client that wants more requests than its case has is stopped before the provider gets them", async (t) => {
   const { cases, fixture } = await rehearse(t, READS, { fault: "loop" });
@@ -230,11 +408,13 @@ test("a live run without a network fails as such, and does not turn to a fixture
     const home = tempDir();
     t.after(home.remove);
     const file = join(home.path, "result.jsonl");
-    const { code, output } = await launch(vendor, ["--execute", "--case", "opencode-messages-read", "--model", MODELS[vendor], "--log", file], SECRETS, home.path).done;
+    const spec = allCases(vendor).find(({ client, protocol, task, reasoning }) => client === "opencode" && protocol === "anthropic-messages" && task === "read" && reasoning === "off")!;
+    const { code, output } = await launch(vendor, ["--execute", "--case", spec.id, "--log", file], SECRETS, home.path).done;
     assert.equal(code, 1, output);
-    const [run, row, summary] = rowsOf(file) as [Json, Json, Json];
-    assert.deepEqual([run.mode, row.mode, row.outcome, row.category, row.posts, summary.posts], ["live", "live", "failed", "dns_failed", 1, 1]);
-    assert.match(output, /^LIVE {4}opencode-messages-read/m);
+    const [run, row, model, summary] = rowsOf(file) as [Json, Json, Json, Json];
+    assert.deepEqual([run.mode, row.mode, row.outcome, row.category, row.posts, model.type, model.usage.requests, summary.type, summary.posts], ["live", "live", "failed", "dns_failed", 1, "model", 1, "summary", 1]);
+    assert.deepEqual(row.usage.tokens.input, { known: null, unknownRequests: 1 });
+    assert.ok(output.includes(`LIVE    ${spec.id}`));
     for (const secret of Object.values(SECRETS)) assert.ok(!output.includes(secret) && !readFileSync(file, "utf8").includes(secret));
     assert.deepEqual(readdirSync(home.path), ["result.jsonl"]);
   }

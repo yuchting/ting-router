@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
+import { Readable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { ESLint } from "eslint";
@@ -16,23 +17,81 @@ import { startFixture, type Fixture } from "./fixture.ts";
 import { fixtureTransport, Gate, liveTransport } from "./gate.ts";
 import { ALIAS, startGateway } from "./gateway.ts";
 import { openJournal } from "./journal.ts";
-import { CASES, MAX_OUTPUT_TOKENS, MAX_RUN_POSTS, parseCommand, planOf, UsageError, VENDORS, type CaseSpec, type Json, type Plan, type Vendor } from "./plan.ts";
+import { CASES, contractOf, parseCommand, planOf, UsageError, VENDORS, type CaseSpec, type Json, type Plan, type Vendor } from "./plan.ts";
 import { main, type Surroundings } from "./run.ts";
+// Keep the check:live entry point under tests/live. Rehearsal uses real clients and remains separate.
+import "./launch.test.ts";
+import "./reasoning.test.ts";
+import "./reported-cost.test.ts";
+import "./usage.test.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const RANDOM = "0123456789abcdef".repeat(4);
 const spec = (id: string): CaseSpec => CASES.find((entry) => entry.id === id)!;
-const MODELS: Record<Vendor["id"], string> = { deepseek: "deepseek-flash", openrouter: "author/model" };
-const planFor = (id: Vendor["id"], ...cases: string[]): Plan => planOf(VENDORS[id], MODELS[id], cases.map(spec));
+const planFor = (id: Vendor["id"], ...cases: string[]): Plan => planOf(VENDORS[id], cases.map((name) => {
+  const original = spec(name);
+  return id === "deepseek" ? original : parseCommand(id, ["--case", `${original.protocol === "anthropic-messages" ? "claude-haiku-5.5" : "gpt-6-luna"}-${name}`]).plan.cases[0]!;
+}));
 
 /** A request as the clients send it, in its smallest form. */
-function bodyFor({ vendor, model }: Plan, protocol: Protocol, extra: Json = {}): Json {
-  const { cap, settings } = vendor.contracts[protocol];
+function bodyFor({ vendor, cases }: Plan, protocol: Protocol, extra: Json = {}): Json {
+  const entry = cases.find((own) => own.protocol === protocol)!;
+  const { cap, settings } = contractOf(vendor, entry);
   const content = 'Join "AAAAAA" and "BBBBBB"';
-  return { model, stream: true, [cap]: 64, ...settings, ...(protocol === "openai-responses" ? { input: [{ role: "user", content }], store: false } : { messages: [{ role: "user", content }] }), ...extra };
+  return { model: entry.model, stream: true, [cap]: entry.outputCap, ...settings, ...(protocol === "openai-responses" ? { input: [{ role: "user", content }], store: false } : { messages: [{ role: "user", content }] }), ...extra };
 }
 
 // --- The command ---
+
+test("OpenRouter defaults to exactly four native models, and selectors narrow the plan", () => {
+  const command = (...argv: string[]) => parseCommand("openrouter", argv).plan;
+  const { cases, maxPosts } = command();
+  const matrix = [
+    ["anthropic/claude-haiku-5.5", "off", 512, ["claude:anthropic-messages", "opencode:anthropic-messages"]],
+    ["anthropic/claude-sonnet-5.6", "low", 2048, ["claude:anthropic-messages", "opencode:anthropic-messages"]],
+    ["openai/gpt-6-luna", "off", 512, ["opencode:openai-chat", "opencode:openai-responses"]],
+    ["openai/gpt-6.2-sol", "low", 2048, ["opencode:openai-chat", "opencode:openai-responses"]],
+  ] as const;
+  assert.deepEqual([cases.length, new Set(cases.map(({ id }) => id)).size, maxPosts], [16, 16, 24]);
+  assert.equal(command("--tier", "basic").maxPosts, 8);
+  for (const [model, reasoning, outputCap, rows] of matrix) {
+    const own = cases.filter((entry) => entry.model === model);
+    assert.deepEqual(command("--model", model).cases, own);
+    assert.equal(command("--model", model).maxPosts, 6);
+    for (const [task, posts] of [["short", 1], ["read", 2]] as const) {
+      const entries = own.filter((entry) => entry.task === task);
+      assert.deepEqual(entries.map(({ client, protocol }) => `${client}:${protocol}`).sort(), [...rows].sort());
+      for (const entry of entries) {
+        assert.deepEqual([entry.reasoning, entry.outputCap, entry.maxPosts], [reasoning, outputCap, posts]);
+        assert.deepEqual(command("--case", entry.id).cases, [entry]);
+      }
+    }
+  }
+  assert.throws(() => planOf(VENDORS.openrouter, [...cases, cases[0]!]), UsageError);
+  assert.throws(() => command("--model", "author/model"), UsageError);
+  assert.throws(() => parseCommand("deepseek", ["--model", "deepseek-v4-pro"]), UsageError);
+});
+
+test("OpenRouter explains native formats and each case's endpoint, reasoning, cap, client and limit", async (t) => {
+  const { code, said } = await attempt(t, ["openrouter", "--plan"], { clients: false, explicitLog: false });
+  assert.equal(code, 0);
+  assert.match(said, /Anthropic models.*Anthropic.*OpenAI models.*Chat Completions and Responses.*natively/);
+  for (const entry of parseCommand("openrouter", []).plan.cases) {
+    const line = said.split("\n").find((row) => row.includes(entry.id));
+    assert.ok(line);
+    for (const part of [entry.protocol, String(entry.outputCap), entry.client, entry.reasoning, `at most ${entry.maxPosts} request`, VENDORS.openrouter.contracts[entry.protocol].url]) assert.ok(line.includes(part), part);
+    assert.ok(said.includes(entry.model));
+  }
+});
+
+test("gate checks the exact output cap rather than allowing any smaller cap", () => {
+  const plan = planFor("deepseek", "opencode-chat-short");
+  const key = plan.vendor.syntheticKey(RANDOM);
+  const gate = new Gate(plan, liveTransport(plan, key));
+  gate.open(plan.cases[0]!);
+  assert.throws(() => gate.admit(outbound(plan, "openai-chat", key, { body: bodyFor(plan, "openai-chat", { max_tokens: 511 }) })));
+  assert.equal(gate.posts, 0);
+});
 
 test("the plan has the promised limits, and a run cannot have more", () => {
   const command = (...argv: string[]) => parseCommand("deepseek", argv).plan;
@@ -41,7 +100,7 @@ test("the plan has the promised limits, and a run cannot have more", () => {
   assert.deepEqual(command("--tier", "full"), command());
   assert.deepEqual(command("--case", "opencode-chat-read").cases, [spec("opencode-chat-read")]);
   assert.equal(command("--case", "opencode-chat-read").maxPosts, 2);
-  assert.throws(() => planOf(VENDORS.deepseek, "deepseek-flash", [...CASES, CASES[0]!]), UsageError);
+  assert.throws(() => planOf(VENDORS.deepseek, [...CASES, CASES[0]!]), UsageError);
   for (const protocol of ["openai-chat", "openai-responses", "anthropic-messages"]) assert.ok(CASES.some((entry) => entry.protocol === protocol && entry.task === "read"));
 });
 
@@ -50,12 +109,12 @@ test("wrong arguments are refused without repeating them", () => {
   for (const [vendor, argv] of [
     ["deepseek", ["--log", ""]], ["deepseek", ["--log", "/tmp/x", "--tier", "all"]], ["deepseek", ["--log", "/tmp/x", "--case", secret]], ["deepseek", ["--log", "/tmp/x", secret]], ["deepseek", ["--log", "/tmp/x", `--${secret}`]],
     ["deepseek", ["--log", "/tmp/x", "--model", "claude-opus-5"]], ["deepseek", ["--log", "/tmp/x", "--url", "https://example.com"]], ["deepseek", ["--log", "/tmp/x", "--tier", "full", "--case", "opencode-chat-read"]],
-    ["openrouter", ["--log", "/tmp/x"]], ["openrouter", ["--log", "/tmp/x", "--model", secret]], ["elsewhere", ["--log", "/tmp/x"]],
+    ["openrouter", ["--log", "/tmp/x", "--model", secret]], ["elsewhere", ["--log", "/tmp/x"]],
     ...["openrouter/auto", "~author/model-latest", "@preset/x", "author/model:online", "author/model:nitro", "model", "https://example.com/v1"].map((model) => ["openrouter", ["--log", "/tmp/x", "--model", model]] as const),
   ] as [string, string[]][]) {
     assert.throws(() => parseCommand(vendor, argv), (error) => error instanceof UsageError && !error.message.includes(secret), argv.join(" "));
   }
-  assert.equal(parseCommand("openrouter", ["--log", "/tmp/x", "--model", "author/model-1.5:free"]).plan.model, "author/model-1.5:free");
+  assert.equal(parseCommand("openrouter", ["--log", "/tmp/x", "--model", "openai/gpt-6-luna"]).plan.cases[0]?.model, "openai/gpt-6-luna");
 });
 
 /** Runs main() with programs that only know their version, and records whether it came as far as the first case. */
@@ -112,10 +171,10 @@ test("no arguments defaults to the confirmed full DeepSeek run and a new private
   }
 });
 
-test("OpenRouter with no arguments asks for --model, not a log or key", async (t) => {
-  const { code, said, reached, hasData } = await attempt(t, ["openrouter"], { explicitLog: false, clients: false });
-  assert.deepEqual([code, reached, hasData], [2, [], false]);
-  assert.match(said, /^Refused: Name the model with --model:/);
+test("OpenRouter with no arguments runs the confirmed native matrix", async (t) => {
+  const { code, reached, hasData, casesRun } = await attempt(t, ["openrouter"], { env: KEYS, answer: "yes", explicitLog: false });
+  assert.deepEqual([code, reached, hasData], [0, ["live"], true]);
+  assert.deepEqual(casesRun, parseCommand("openrouter", []).plan.cases);
 });
 
 test("OpenRouter admits the documented API-key format only", () => {
@@ -147,17 +206,17 @@ test("without key, confirmation, client or outside of a safe place, a run ends b
   for (const [name, result] of Object.entries(refused)) {
     const { code, said, reached, hasLog, hasData } = await result;
     assert.deepEqual([code, reached, hasLog, hasData], [2, [], false, false], name);
-    assert.match(said, /Refused: .*\nNothing was sent\./, name);
+    assert.match(said, /Refused: [\s\S]+\nNothing was sent\./, name);
     for (const key of Object.values(KEYS)) assert.ok(!said.includes(key), name);
   }
 });
 
 test("the plan is shown first, says what it does not limit, and needs neither key nor client", async (t) => {
-  const { code, said, reached, hasLog, hasData } = await attempt(t, ["openrouter", "--plan", "--tier", "full", "--model", "author/model"], { clients: false, explicitLog: false });
+  const { code, said, reached, hasLog, hasData } = await attempt(t, ["openrouter", "--plan", "--tier", "full"], { clients: false, explicitLog: false });
   assert.deepEqual([code, reached, hasLog, hasData], [0, [], false, false]);
   const help = await attempt(t, ["openrouter", "--help"], { clients: false, explicitLog: false });
   assert.deepEqual([help.code, help.hasLog, help.hasData], [0, false, false]);
-  for (const text of ["OpenRouter, for real and at your cost", "author/model", "at most 12 POST requests", "NOT a limit in USD", ...CASES.map(({ id }) => id)]) assert.ok(said.includes(text), text);
+  for (const text of ["OpenRouter, for real and at your cost", "at most 24 POST requests", "NOT a limit in USD", ...parseCommand("openrouter", []).plan.cases.map(({ id }) => id)]) assert.ok(said.includes(text), text);
 });
 
 test("a confirmed run starts once with the right provider", async (t) => {
@@ -182,16 +241,16 @@ test("the launchers refuse in the same way, and drop variables that weaken TLS",
       for (const stream of [child.stdout, child.stderr]) stream.setEncoding("utf8").on("data", (chunk) => (output += chunk));
       child.on("close", (code) => resolve({ code, output }));
     });
-  for (const [name, model] of [["deepseek-live-smoke.sh", []], ["openrouter-live-smoke.sh", ["--model", "author/model"]]] as const) {
+  for (const name of ["deepseek-live-smoke.sh", "openrouter-live-smoke.sh"]) {
     assert.ok((statSync(join(import.meta.dirname, name)).mode & 0o111) === 0o111, `${name} is executable`);
-    const args = [...model, "--log", join(home.path, "result.jsonl")];
+    const args = ["--log", join(home.path, "result.jsonl")];
     const bare = await launch(name, []);
     assert.equal(bare.code, 2);
-    assert.match(bare.output, name.startsWith("openrouter") ? /^Refused: Name the model with --model:/ : /at most 12 POST requests[\s\S]*Refused: Set DEEPSEEK_API_KEY/);
+    assert.match(bare.output, /Refused:/);
     assert.equal((await launch(name, ["--help"])).code, 0);
-    assert.equal((await launch(name, [...model, "--plan"])).code, 0);
+    assert.equal((await launch(name, ["--plan"])).code, 0);
     for (const [label, given, env, pattern] of [
-      ["no key", ["--execute"], {}, /Refused: Set \w+_API_KEY/],
+      ["no key", ["--execute"], {}, /Refused:/],
       ["CI", ["--execute"], { ...KEYS, CI: "1" }, /Refused: A live run is not possible in CI/],
       ["no confirmation", [], { ...KEYS, NODE_TLS_REJECT_UNAUTHORIZED: "0", NODE_DEBUG: "http,tls", TING_CLAUDE: "/nonexistent" }, /Refused: Claude Code was not found/],
     ] as [string, string[], Record<string, string>, RegExp][]) {
@@ -251,10 +310,10 @@ appendFileSync(${JSON.stringify(report)}, JSON.stringify({ version, sawRunner, e
 if (version) console.log('2.1.358 (Claude Code)');
 else process.exitCode = 1;
 `, { mode: 0o700 });
-  for (const [vendor, model] of [["deepseek", []], ["openrouter", ["--model", "author/model"]]] as const) {
+  for (const [vendor, id] of [["deepseek", "claude-messages-short"], ["openrouter", "claude-haiku-5.5-claude-messages-short"]] as const) {
     const log = join(home.path, `${vendor}.jsonl`);
     const code = await new Promise<number | null>((resolve, reject) => {
-      const child = spawn(join(import.meta.dirname, `${vendor}-live-smoke.sh`), ["--execute", "--case", "claude-messages-short", "--log", log, ...model], {
+      const child = spawn(join(import.meta.dirname, `${vendor}-live-smoke.sh`), ["--execute", "--case", id, "--log", log], {
         cwd: home.path,
         env: { PATH: process.env.PATH, HOME: home.path, TING_CLAUDE: probe, ...KEYS } as unknown as NodeJS.ProcessEnv,
         stdio: "ignore",
@@ -296,7 +355,7 @@ test("only the planned request to the official address with its own key gets thr
       assert.equal(url, cases[id]![protocol]);
       const refusalOf = (options: Parameters<typeof outbound>[3], credential = key) => {
         const gate = new Gate(plan, liveTransport(plan, key));
-        const entry = gate.open(spec(name));
+        const entry = gate.open(plan.cases[0]!);
         let error: unknown = null;
         try {
           gate.admit(outbound(plan, protocol, credential, options));
@@ -323,7 +382,7 @@ test("only the planned request to the official address with its own key gets thr
       const body = (extra: Json) => ({ body: bodyFor(plan, protocol, extra) });
       assert.equal(refusalOf(body({ tools: [tool(reader)] })), null, label);
       for (const [what, extra] of Object.entries({
-        "another model": { model: "another" }, "no stream": { stream: false }, "no limit": { [cap]: undefined }, "a higher limit": { [cap]: MAX_OUTPUT_TOKENS + 1 }, "thinking by default": { thinking: undefined, reasoning: undefined },
+        "another model": { model: "another" }, "no stream": { stream: false }, "no limit": { [cap]: undefined }, "a higher limit": { [cap]: plan.cases[0]!.outputCap + 1 }, "thinking by default": { thinking: undefined, reasoning: undefined },
         "another tool": { tools: [tool("bash")] }, "one more tool": { tools: [tool(reader), tool("write")] }, "a tool of the provider": { tools: [tool(reader, { type: "web_search" })] }, "a plugin": { plugins: [{ id: "web" }] },
         "a stored answer": { store: true }, "an earlier answer": { previous_response_id: "resp_1" }, "another route": { provider: { only: ["x"] } }, "more models": { models: ["a/b"] }, "web search": { web_search_options: {} },
       })) assert.equal(refusalOf(body(extra)), "unplanned_request", `${label} ${what}`);
@@ -349,7 +408,7 @@ test("a live request leaves the gate unchanged, and only the fixture gets a requ
   const plan = planFor("openrouter", "opencode-messages-short");
   const key = plan.vendor.syntheticKey(RANDOM);
   const live = new Gate(plan, liveTransport(plan, key));
-  live.open(spec("opencode-messages-short"));
+  live.open(plan.cases[0]!);
   const request = outbound(plan, "anthropic-messages", key);
   assert.equal(live.admit(request), request);
   assert.equal(live.transport.mode, "live");
@@ -358,7 +417,7 @@ test("a live request leaves the gate unchanged, and only the fixture gets a requ
   assert.equal(transport.mode, "fixture");
   assert.notEqual(transport.credential, key);
   const gate = new Gate(plan, transport);
-  gate.open(spec("opencode-messages-short"));
+  gate.open(plan.cases[0]!);
   assert.throws(() => gate.admit(request), "a real key does not get to the fixture");
   const { url } = gate.admit(outbound(plan, "anthropic-messages", transport.credential));
   assert.deepEqual([url.origin, url.href], ["http://127.0.0.1:12345", "http://127.0.0.1:12345/api/v1/messages"]);
@@ -375,9 +434,10 @@ async function pipeline(t: TestContext, id: string, plan = planFor("deepseek", i
   const transport = fixtureTransport(plan, fixture.origin, RANDOM);
   const gate = new Gate(plan, transport);
   const uninstall = gate.install();
-  const entry = gate.open(spec(id));
-  const { protocol } = spec(id);
-  const gateway = await startGateway(plan, spec(id), transport, home.path);
+  const selected = plan.cases[0]!;
+  const entry = gate.open(selected);
+  const { protocol } = selected;
+  const gateway = await startGateway(plan, selected, transport, home.path);
   t.after(async () => {
     uninstall();
     await gateway.stop();
@@ -402,7 +462,7 @@ test("an allowed request goes through the production pipeline", async (t) => {
         assert.ok(text.includes("AAAAAA-BBBBBB"));
         const [request] = fixture.requests;
         const contract = plan.vendor.contracts[spec(id).protocol];
-        assert.deepEqual([request!.method, request!.url, request!.body.model], ["POST", new URL(contract.url).pathname, plan.model]);
+        assert.deepEqual([request!.method, request!.url, request!.body.model], ["POST", new URL(contract.url).pathname, plan.cases[0]!.model]);
         assert.equal(request!.headers["x-api-key"] ?? request!.headers.authorization, spec(id).protocol === "anthropic-messages" ? transport.credential : `Bearer ${transport.credential}`);
         await delay(50);
         assert.deepEqual(gateway.attempts.map(({ outcome, contacted }) => [outcome, contacted]), [["completed", true]]);
@@ -447,7 +507,8 @@ test("the limit of the run holds over all cases, whatever a case may do", async 
   for (let count = 0; count < 3; count += 1) await post();
   assert.equal(await settled(fixture, 3), 3);
   assert.deepEqual([gate.posts, second.posts, second.refused], [3, 1, ["run_budget", "run_budget"]]);
-  assert.ok(MAX_RUN_POSTS === 12);
+  assert.equal(VENDORS.deepseek.maxRunPosts, 12);
+  assert.equal(VENDORS.openrouter.maxRunPosts, 24);
 });
 
 test("the gate covers every way out of the server, and is gone afterwards", async (t) => {
@@ -459,6 +520,39 @@ test("the gate covers every way out of the server, and is gone afterwards", asyn
   for (const own of [egress, egress.separate()]) await assert.rejects(own.request({ url: parseUpstreamUrl("https://example.com"), method: "GET", headers: {}, signal: signal() }), { name: "EgressError", code: "live_gate_refused" });
   uninstall();
   assert.equal(Egress.prototype.request, original);
+});
+
+test("observing an answer changes none of its bytes, and an observation that failed is not an absent one", async (t) => {
+  const original = Egress.prototype.request;
+  t.after(() => void (Egress.prototype.request = original));
+  const plan = parseCommand("openrouter", ["--case", "gpt-6.2-sol-opencode-responses-read"]).plan;
+  const entry = plan.cases[0]!;
+  const key = plan.vendor.syntheticKey(RANDOM);
+  const call = { type: "function_call", call_id: "call_a" };
+  const frame = (value: unknown) => Buffer.from(`data: ${JSON.stringify(value)}\n\n`);
+  const answer = [frame({ type: "response.output_item.done", item: call }), frame({ type: "response.completed", response: { output: [call], usage: { cost: 0.25 } } })];
+  for (const [name, chunks, replay, costs] of [
+    ["complete", answer, "not_produced", [0.25, 0.25]],
+    ["split inside a frame", [Buffer.concat(answer).subarray(0, 25), Buffer.concat(answer).subarray(25)], "not_produced", [0.25, 0.25]],
+    ["not JSON", [...answer, Buffer.from("data: {oops}\n\n")], "observation_failed", [null, null]],
+    ["too large", [...answer, Buffer.alloc(2 * 1024 * 1024 + 1, ":")], "observation_failed", [null, null]],
+    ["without a charge", [answer[0]!], "not_produced", [null, null]],
+  ] as const) {
+    Egress.prototype.request = async () => ({ statusCode: 200, headers: {}, body: Readable.from(chunks) }) as never;
+    const gate = new Gate(plan, liveTransport(plan, key));
+    const uninstall = gate.install();
+    const own = gate.open(entry);
+    const egress = new Egress({} as never, {} as never, new Set());
+    for (let count = 0; count < 2; count += 1) {
+      const { body } = await egress.request(outbound(plan, entry.protocol, key, { body: bodyFor(plan, entry.protocol, { input: [call] }) }));
+      const received: Buffer[] = [];
+      for await (const chunk of body.iterator({ destroyOnReturn: false })) received.push(chunk as Buffer);
+      assert.ok(Buffer.concat(received).equals(Buffer.concat(chunks)), name);
+    }
+    uninstall();
+    assert.equal(own.reasoningReplay("call_a"), replay, name);
+    assert.deepEqual(own.reportedCosts, costs, name);
+  }
 });
 
 // --- What is left behind ---

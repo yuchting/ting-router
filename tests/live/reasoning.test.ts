@@ -1,0 +1,151 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Protocol } from "../../shared/provider-types.ts";
+import { ReasoningWitness } from "./reasoning.ts";
+import { StreamWitness } from "./stream-witness.ts";
+
+const event = (json: unknown) => `data: ${JSON.stringify(json)}\n\n`;
+
+const observe = (protocol: Protocol) => {
+  const reasoning = new ReasoningWitness(protocol);
+  const stream = new StreamWitness((frame) => reasoning.observe(frame));
+  return { feed: (text: string) => stream.feed(Buffer.from(text)), stream, result: (...args: Parameters<ReasoningWitness["replayed"]>) => stream.failed ? "observation_failed" : reasoning.replayed(...args) };
+};
+
+test("Messages requires the ordered thinking content and signature before the matching tool use", () => {
+  const proof = observe("anthropic-messages");
+  const bytes = Buffer.from([
+    { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "résumé" } },
+    { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "synthetic" } },
+    { type: "content_block_stop", index: 0 },
+    { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_a" } },
+  ].map(event).join(""));
+  for (const byte of bytes) proof.stream.feed(Buffer.from([byte]));
+  const thinking = { type: "thinking", thinking: "résumé", signature: "synthetic" };
+  const call = { type: "tool_use", id: "toolu_a" };
+  const check = (...content: unknown[]) => proof.result({ messages: [{ role: "assistant", content }] }, "toolu_a");
+  assert.equal(check(thinking, call), "verified");
+  assert.equal(check(call), "not_replayed");
+  assert.equal(check({ ...thinking, signature: "different" }, call), "not_replayed");
+  assert.equal(check({ ...thinking, thinking: "different" }, call), "not_replayed");
+  assert.equal(check(call, thinking), "not_replayed");
+});
+
+test("Responses compares ordered reasoning items including encrypted content and summary", () => {
+  const proof = observe("openai-responses");
+  const open = { type: "reasoning", id: "rs_a", summary: [], encrypted_content: "synthetic" };
+  const reasoning = { ...open, summary: [{ type: "summary_text", text: "summary" }] };
+  const call = { type: "function_call", call_id: "call_a" };
+  for (const item of [open, reasoning, call]) proof.feed(event({ type: item === open ? "response.output_item.added" : "response.output_item.done", item }));
+  assert.equal(proof.result({ input: [reasoning, call] }, "call_a"), "verified");
+  assert.equal(proof.result({ input: [call] }, "call_a"), "not_replayed");
+  assert.equal(proof.result({ input: [{ ...reasoning, encrypted_content: "different" }, call] }, "call_a"), "not_replayed");
+  assert.equal(proof.result({ input: [{ ...reasoning, summary: [] }, call] }, "call_a"), "not_replayed");
+});
+
+test("Chat accepts the documented plaintext alias but detects lost plaintext or trace details", () => {
+  const proof = observe("openai-chat");
+  const call = [{ id: "call_a" }];
+  const check = (details: object) => proof.result({ messages: [{ role: "assistant", tool_calls: call, ...details }] }, "call_a");
+  const feed = (delta: unknown) => proof.feed(event({ choices: [{ index: 0, delta }] }));
+  feed({ reasoning: "first " });
+  feed({ reasoning: "second" });
+  feed({ tool_calls: call });
+  assert.equal(check({ reasoning_content: "first second" }), "verified");
+  assert.equal(check({ reasoning: "second" }), "not_replayed");
+  const detail = { type: "reasoning.encrypted", data: "synthetic", id: "trace", index: 0 };
+  feed({ reasoning_details: [detail] });
+  assert.equal(check({ reasoning_details: [detail] }), "verified");
+  assert.equal(check({ reasoning: "first second" }), "not_replayed");
+  assert.equal(check({ reasoning_details: [{ ...detail, data: "different" }] }), "not_replayed");
+});
+
+test("observed tool turns without reasoning are not verified on any protocol", () => {
+  const id = "call_a";
+  for (const [protocol, frame, request] of [
+    ["anthropic-messages", { type: "content_block_start", index: 0, content_block: { type: "tool_use", id } }, { messages: [{ role: "assistant", content: [{ type: "tool_use", id }] }] }],
+    ["openai-responses", { type: "response.output_item.done", item: { type: "function_call", call_id: id } }, { input: [{ type: "reasoning", id: "extra" }, { type: "function_call", call_id: id }] }],
+    ["openai-chat", { choices: [{ index: 0, delta: { tool_calls: [{ id }] } }] }, { messages: [{ role: "assistant", tool_calls: [{ id }] }] }],
+  ] as const) {
+    const proof = observe(protocol);
+    assert.equal(proof.result(request, id), "not_observed");
+    proof.feed(event(frame));
+    assert.equal(proof.result(request, id), "not_produced");
+  }
+});
+
+test("reasoning outside the expected position or in an incomplete item is not silently counted absent", () => {
+  const proof = observe("openai-responses");
+  const id = "call_a";
+  const call = { type: "function_call", call_id: id };
+  const reasoning = { type: "reasoning", id: "rs_a", summary: [], encrypted_content: "synthetic" };
+  proof.feed(event({ type: "response.output_item.done", item: call }));
+  proof.feed(event({ type: "response.output_item.added", item: { type: reasoning.type, id: reasoning.id } }));
+  assert.equal(proof.result({ input: [call] }, id), "observation_failed");
+  proof.feed(event({ type: "response.output_item.done", item: reasoning }));
+  assert.equal(proof.result({ input: [call] }, id), "not_replayed");
+  assert.equal(proof.result({ input: [reasoning, call] }, id), "not_replayed");
+  assert.equal(proof.result({ input: [call, reasoning] }, id), "verified");
+});
+
+test("Chat trace details streamed in pieces may be replayed in pieces or joined, but not with a piece missing", () => {
+  const proof = observe("openai-chat");
+  const call = [{ id: "call_a" }];
+  const check = (reasoning_details: unknown) => proof.result({ messages: [{ role: "assistant", tool_calls: call, reasoning_details }] }, "call_a");
+  const pieces = [
+    { type: "reasoning.summary", summary: "first ", id: "rs_a", index: 0 },
+    { type: "reasoning.summary", summary: "second", id: "rs_a", index: 0 },
+    { type: "reasoning.text", text: "text", signature: null, id: "rt_a", index: 1 },
+    { type: "reasoning.text", text: "", signature: "signed", id: "rt_a", index: 1 },
+    { type: "reasoning.encrypted", data: "synthetic", id: "rs_a", index: 2 },
+  ];
+  for (const piece of pieces) proof.feed(event({ choices: [{ index: 0, delta: { reasoning_details: [piece] } }] }));
+  proof.feed(event({ choices: [{ index: 0, delta: { tool_calls: call } }] }));
+  const joined = [
+    { type: "reasoning.summary", summary: "first second", id: "rs_a", index: 0 },
+    { type: "reasoning.text", text: "text", signature: "signed", id: "rt_a", index: 1 },
+    { type: "reasoning.encrypted", data: "synthetic", id: "rs_a", index: 2 },
+  ];
+  assert.equal(check(pieces), "verified");
+  assert.equal(check(joined), "verified");
+  assert.equal(check(pieces.slice(1)), "not_replayed");
+  assert.equal(check(joined.slice(0, 2)), "not_replayed");
+  assert.equal(check([joined[1], joined[0], joined[2]]), "not_replayed");
+  assert.equal(check([joined[0], { ...joined[1], signature: null }, joined[2]]), "not_replayed");
+});
+
+test("Responses accepts either copy that the provider sent, and an empty field is the same as an absent one", () => {
+  const call = { type: "function_call", call_id: "call_a" };
+  const streamed = { type: "reasoning", id: "rs_a", summary: [], content: [], signature: null, encrypted_content: "streamed" };
+  const final = { ...streamed, encrypted_content: "final" };
+  const proof = observe("openai-responses");
+  for (const item of [streamed, call]) proof.feed(event({ type: "response.output_item.done", item }));
+  proof.feed(event({ type: "response.completed", response: { output: [final, call] } }));
+  const check = (...input: unknown[]) => proof.result({ input }, "call_a");
+  assert.equal(check({ type: "reasoning", id: "rs_a", encrypted_content: "streamed" }, call), "verified");
+  assert.equal(check(final, call), "verified");
+  assert.equal(check({ ...final, encrypted_content: "other" }, call), "not_replayed");
+  assert.equal(check({ ...final, summary: [{ type: "summary_text", text: "added" }] }, call), "not_replayed");
+  assert.equal(check(call), "not_replayed");
+});
+
+test("Responses reasoning that only the final answer has still has to be replayed", () => {
+  const call = { type: "function_call", call_id: "call_a" };
+  const reasoning = { type: "reasoning", id: "rs_a", summary: [], encrypted_content: "synthetic" };
+  const proof = observe("openai-responses");
+  proof.feed(event({ type: "response.output_item.done", item: call }));
+  proof.feed(event({ type: "response.completed", response: { output: [reasoning, call] } }));
+  assert.equal(proof.result({ input: [call] }, "call_a"), "not_replayed");
+  assert.equal(proof.result({ input: [reasoning, call] }, "call_a"), "verified");
+});
+
+test("malformed JSON, invalid UTF-8 and the witness size limit never count as no reasoning", () => {
+  const call = { type: "function_call", call_id: "call_a" };
+  for (const broken of [Buffer.from("data: {oops}\n\n"), Buffer.from([0xff]), Buffer.alloc(2 * 1024 * 1024 + 1)]) {
+    const proof = observe("openai-responses");
+    proof.feed(event({ type: "response.output_item.done", item: call }));
+    proof.stream.feed(broken);
+    assert.equal(proof.result({ input: [call] }, "call_a"), "observation_failed");
+  }
+});

@@ -12,7 +12,9 @@ import { NOTE, runClient, TOOL, workspaceOf, type Client, type Ran } from "./cli
 import { Gate, type CaseGate, type Transport } from "./gate.ts";
 import { ALIAS, startGateway, type Gateway } from "./gateway.ts";
 import type { Journal } from "./journal.ts";
-import type { CaseSpec, ClientName, Json, Plan } from "./plan.ts";
+import { contractOf, type CaseSpec, type ClientName, type Json, type Plan } from "./plan.ts";
+import type { ReasoningReplay } from "./reasoning.ts";
+import { caseUsage, formatUsage, totalUsage, type UsageReport } from "./usage.ts";
 
 /** What the server says about a failed attempt if the provider was the reason. Nothing that happens here can cause one of these. */
 const PROVIDER = [
@@ -23,7 +25,7 @@ const PROVIDER = [
 const TRANSPORT = ["timeout", "connect_timeout", "connect_failed", "connection_failed", "dns_failed", "tls_failed"] as const;
 type Category =
   | (typeof PROVIDER)[number] | (typeof TRANSPORT)[number] | "none" | "attempt_failed" | "answer_incomplete" | "budget_exhausted" | "request_blocked" | "client_timeout" | "client_failed" | "wrong_protocol" | "tool_not_used" | "tool_result_missing"
-  | "marker_missing" | "harness_error" | "interrupted" | "access_refused_before";
+  | "reasoning_observation_failed" | "reasoning_not_replayed" | "marker_missing" | "harness_error" | "interrupted" | "access_refused_before";
 type Outcome = "passed" | "failed" | "unsupported" | "not_run";
 
 /** Each has to be true. One that could not be judged is false. */
@@ -36,6 +38,8 @@ interface Checks {
   requestCount: boolean;
   toolUsed: boolean;
   toolResultSent: boolean;
+  /** Null when reasoning replay does not apply or could not be observed. */
+  reasoningReplayed: boolean | null;
   marker: boolean;
 }
 
@@ -57,6 +61,15 @@ export interface RunCasesOptions {
 }
 
 const random = () => randomBytes(5).toString("hex").toUpperCase();
+const needsReplay = ({ task, reasoning }: CaseSpec) => task === "read" && reasoning === "low";
+const REPLAY_LABEL: Record<ReasoningReplay, string> = {
+  verified: "reasoning replay verified",
+  not_produced: "reasoning replay NOT verified (not produced)",
+  not_replayed: "reasoning replay NOT verified (missing or altered history)",
+  observation_failed: "reasoning replay NOT verified (observation failed)",
+  not_observed: "reasoning replay NOT verified (tool turn not observed)",
+  not_applicable: "reasoning replay not applicable",
+};
 
 /** Directories that still exist, for a process that ends in an unforeseen way. */
 const directories = new Set<string>();
@@ -66,30 +79,45 @@ export async function runCases(plan: Plan, options: RunCasesOptions): Promise<Su
   const { transport, clients, journal, signal, say } = options;
   const gate = new Gate(plan, transport);
   const summary: Summary = { passed: 0, failed: 0, unsupported: 0, notRun: 0, posts: 0 };
-  const head = { mode: transport.mode, provider: plan.vendor.id, model: plan.model };
-  journal.write({ type: "run", ...head, startedAt: new Date().toISOString(), node: process.versions.node, cases: plan.cases.map(({ id }) => id), maxPosts: plan.maxPosts });
+  const replayTotals: Record<ReasoningReplay, number> = { verified: 0, not_produced: 0, not_replayed: 0, observation_failed: 0, not_observed: 0, not_applicable: 0 };
+  const head = { mode: transport.mode, provider: plan.vendor.id };
+  const byModel = new Map([...new Set(plan.cases.map(({ model }) => model))].map((model) => [model, [] as UsageReport[]]));
+  journal.write({ type: "run", ...head, models: [...byModel.keys()], startedAt: new Date().toISOString(), node: process.versions.node, cases: plan.cases.map(({ id }) => id), maxPosts: plan.maxPosts });
   const uninstall = gate.install();
   try {
     let stop: Category | null = null;
     for (const spec of plan.cases) {
       const client = clients.get(spec.client)!;
       const reason = signal.aborted ? "interrupted" : stop;
-      const { outcome, category, row } = reason === null ? await runCase(plan, spec, gate, client, options) : { outcome: "not_run" as const, category: reason, row: { posts: 0 } };
-      const isClean = journal.write({ type: "case", ...head, case: spec.id, client: client.name, clientVersion: client.version, clientTested: client.isTested, protocol: spec.protocol, outcome, category, maxPosts: spec.maxPosts, ...row });
+      const { outcome, category, row, usage, reasoningReplay } = reason === null ? await runCase(plan, spec, gate, client, options) : {
+        outcome: "not_run" as const, category: reason, row: { posts: 0 }, usage: caseUsage(plan.vendor.id, spec.model, 0, []),
+        reasoningReplay: needsReplay(spec) ? "not_observed" as const : "not_applicable" as const,
+      };
+      byModel.get(spec.model)!.push(usage);
+      replayTotals[reasoningReplay] += 1;
+      const isClean = journal.write({ type: "case", ...head, model: spec.model, case: spec.id, client: client.name, clientVersion: client.version, clientTested: client.isTested, protocol: spec.protocol, outcome, category, maxPosts: spec.maxPosts, ...row, reasoningReplay, usage });
       summary[outcome === "not_run" ? "notRun" : isClean ? outcome : "failed"] += 1;
-      say(`${transport.mode === "live" ? "LIVE   " : "FIXTURE"} ${spec.id.padEnd(26)} ${outcome}${category === "none" ? "" : ` (${category})`}`);
+      say(`${transport.mode === "live" ? "LIVE   " : "FIXTURE"} ${spec.id} ${outcome}${category === "none" ? "" : ` (${category})`}: ${formatUsage(usage, transport.mode)}; ${REPLAY_LABEL[reasoningReplay]}`);
       // The next case would only be refused as well.
       if (category === "provider_auth_failed" || category === "provider_quota_exhausted") stop = "access_refused_before";
     }
   } finally {
     uninstall();
     summary.posts = gate.posts;
-    journal.write({ type: "summary", ...head, ...summary, maxPosts: plan.maxPosts });
+    const models = [...byModel].map(([model, reports]) => ({ model, usage: totalUsage(plan.vendor.id, reports) }));
+    for (const row of models) {
+      journal.write({ type: "model", ...head, ...row });
+      say(`Model total ${row.model}: ${formatUsage(row.usage, transport.mode)}`);
+    }
+    const usage = totalUsage(plan.vendor.id, models.map((row) => row.usage));
+    journal.write({ type: "summary", ...head, ...summary, maxPosts: plan.maxPosts, usage, reasoningReplay: replayTotals });
+    say(`Run total: ${formatUsage(usage, transport.mode)}`);
+    say(`Reasoning replay: ${replayTotals.verified} verified; NOT verified: ${replayTotals.not_produced} not produced, ${replayTotals.not_replayed} missing or altered history, ${replayTotals.observation_failed} observation failed, ${replayTotals.not_observed} tool turn not observed; ${replayTotals.not_applicable} not applicable.`);
   }
   return summary;
 }
 
-async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, { transport, signal, caseTimeoutMs = 240_000 }: RunCasesOptions): Promise<{ outcome: Outcome; category: Category; row: Json }> {
+async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, { transport, signal, caseTimeoutMs = 240_000 }: RunCasesOptions): Promise<{ outcome: Outcome; category: Category; row: Json; usage: UsageReport; reasoningReplay: ReasoningReplay }> {
   const root = mkdtempSync(join(tmpdir(), "ting-live-smoke-"));
   directories.add(root);
   const [state, home] = [join(root, "state"), join(root, "home")];
@@ -98,9 +126,19 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
   const [left, right] = [random(), random()];
   const marker = `${left}-${right}`;
   const isRead = spec.task === "read";
+  const lowRead = needsReplay(spec);
+  const note = isRead ? lowRead ? `RIGHT: ${right}\nLEFT: ${left}\n` : `${marker}\n` : null;
   const prompt = isRead
-    ? `Use the ${TOOL[spec.client]} tool once to read the file ${join(workspaceOf(home), NOTE)}. Then reply with only the token that the file contains.`
+    ? `Use the ${TOOL[spec.client]} tool once to read the file ${join(workspaceOf(home), NOTE)}. ${lowRead ? "Take the value labelled LEFT and then the value labelled RIGHT, preserving every character. Join them with one hyphen and reply with only that result." : "Then reply with only the token that the file contains."}`
     : `Join these two parts with a hyphen and reply with only the result: "${left}" and "${right}"`;
+  const hasResult = (value: unknown): boolean => {
+    const text = JSON.stringify(value ?? null);
+    return lowRead ? text.includes(`LEFT: ${left}`) && text.includes(`RIGHT: ${right}`) : text.includes(marker);
+  };
+  const leakedResult = (value: unknown): boolean => {
+    const text = JSON.stringify(value);
+    return lowRead ? text.includes(left) || text.includes(right) : text.includes(marker);
+  };
 
   // Whatever goes wrong first ends the client, before it can repeat anything.
   const over = new AbortController();
@@ -118,8 +156,8 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
   };
   try {
     gateway = await startGateway(plan, spec, transport, state, onAttempt);
-    entry = gate.open(spec, () => over.abort());
-    ran = await runClient({ client, spec, contract: plan.vendor.contracts[spec.protocol], gateway, directory: home, prompt, note: isRead ? `${marker}\n` : null, timeoutMs: caseTimeoutMs, signal: AbortSignal.any([signal, over.signal]) });
+    entry = gate.open(spec, () => over.abort(), gateway.markSent);
+    ran = await runClient({ client, spec, contract: contractOf(plan.vendor, spec), gateway, directory: home, prompt, note, timeoutMs: caseTimeoutMs, signal: AbortSignal.any([signal, over.signal]) });
   } catch {
     // The error could name anything, so only the fact is recorded.
     isBroken = true;
@@ -136,26 +174,30 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
   const { posts = 0, refused = [], bodies = [] } = entry ?? {};
   const seen = ran?.events ? READERS[spec.client](ran.events, spec, client) : null;
   const call = seen?.calls.length === 1 ? seen.calls[0]! : null;
+  const reasoningReplay = entry?.reasoningReplay(call?.id ?? null) ?? (lowRead ? "not_observed" : "not_applicable");
   const checks: Checks = {
     clientFinished: ran?.end === "exit" && ran.status === 0 && seen?.finished === true,
     clientConfined: seen ? seen.confined : false,
     protocol: requests.length > 0 && requests.every(({ protocol, stream, alias, route }) => protocol === spec.protocol && stream && alias === ALIAS && route?.kind === "model") && attempts.every(({ format }) => format === spec.protocol),
     answersComplete: attempts.length > 0 && attempts.every(({ outcome, contacted }) => outcome === "completed" && contacted) && requests.every(({ outcome }) => outcome === "completed"),
     requestCount: refused.length === 0 && [posts, requests.length, attempts.length].every((count) => count === spec.maxPosts),
-    toolUsed: isRead ? call !== null && call.name === TOOL[spec.client] && call.succeeded && call.output.includes(marker) : seen?.calls.length === 0,
-    toolResultSent: isRead ? call !== null && bodies.length === 2 && !JSON.stringify(bodies[0]).includes(marker) && returnsResult(spec.protocol, bodies[1]!, call, marker) : bodies.length === 1 && !JSON.stringify(bodies[0]).includes(marker),
+    toolUsed: isRead ? call !== null && call.name === TOOL[spec.client] && call.succeeded && hasResult(call.output) : seen?.calls.length === 0,
+    toolResultSent: isRead ? call !== null && bodies.length === 2 && !leakedResult(bodies[0]) && returnsResult(spec.protocol, bodies[1]!, call, hasResult) : bodies.length === 1 && !leakedResult(bodies[0]),
+    reasoningReplayed: reasoningReplay === "verified" ? true : reasoningReplay === "not_replayed" ? false : null,
+    // The file of a low-effort case has the two values apart and in the other order, so only the model can have joined them.
     marker: seen?.text.includes(marker) === true,
   };
-  const category = isBroken ? "harness_error" : signal.aborted ? "interrupted" : judge(checks, attempts, refused, ran, first);
+  const category = isBroken ? "harness_error" : signal.aborted ? "interrupted" : judge(checks, attempts, refused, ran, first, reasoningReplay);
   const outcome: Outcome = category === "none" ? "passed" : category === "provider_not_found" ? "unsupported" : "failed";
   return {
-    outcome, category,
-    row: { posts, blocked: refused.length, blockedFor: [...new Set(refused)], latencyMs, clientOutsideAttempts: ran?.outside ?? null, clientLeftovers: ran?.leftovers ?? null, checks, answers: attempts.slice(0, spec.maxPosts).map((attempt) => describe(attempt, plan)) },
+    outcome, category, reasoningReplay,
+    usage: caseUsage(plan.vendor.id, spec.model, posts, attempts, gateway?.sentAtByTrace, entry?.reportedCosts),
+    row: { posts, blocked: refused.length, blockedFor: [...new Set(refused)], latencyMs, clientOutsideAttempts: ran?.outside ?? null, clientLeftovers: ran?.leftovers ?? null, checks, answers: attempts.slice(0, spec.maxPosts).map((attempt) => describe(attempt, spec.model)) },
   };
 }
 
 /** The first cause, not its consequences: the end of a case cancels whatever still runs. */
-function judge(checks: Checks, attempts: readonly AttemptRecord[], refused: readonly string[], ran: Ran | null, first: AttemptRecord | null): Category {
+function judge(checks: Checks, attempts: readonly AttemptRecord[], refused: readonly string[], ran: Ran | null, first: AttemptRecord | null, reasoningReplay: ReasoningReplay): Category {
   const codeOf = (known: readonly Category[], attempt: AttemptRecord | null | undefined) => known.find((code) => code === attempt?.failure?.code);
   if (attempts.some(({ outcome }) => outcome === "incomplete")) return "answer_incomplete";
   const reported = attempts.map((attempt) => codeOf(PROVIDER, attempt)).find((code) => code !== undefined);
@@ -169,12 +211,14 @@ function judge(checks: Checks, attempts: readonly AttemptRecord[], refused: read
   if (!checks.protocol && attempts.length > 0) return "wrong_protocol";
   if (!checks.toolUsed) return "tool_not_used";
   if (!checks.toolResultSent) return "tool_result_missing";
+  if (reasoningReplay === "observation_failed" || reasoningReplay === "not_observed") return "reasoning_observation_failed";
+  if (reasoningReplay === "not_replayed") return "reasoning_not_replayed";
   if (!checks.marker) return "marker_missing";
   return Object.values(checks).includes(false) ? "client_failed" : "none";
 }
 
 /** Numbers and fixed words only. The provider chooses the name of its model freely, so only the comparison is kept. */
-function describe({ outcome, usage, readyMs, durationMs, reportedModel }: AttemptRecord, { model }: Plan): Json {
+function describe({ outcome, usage, readyMs, durationMs, reportedModel }: AttemptRecord, model: string): Json {
   return {
     outcome, readyMs: readyMs === null ? null : Math.round(readyMs), durationMs: Math.round(durationMs), modelAsRequested: reportedModel === null ? null : reportedModel === model,
     usage: usage === null ? null : { state: usage.state, ...Object.fromEntries(TOKEN_CLASSES.map((name) => [name, usage[name]])) },
@@ -226,9 +270,8 @@ const READERS: Record<ClientName, (events: Json[], spec: CaseSpec, client: Clien
 };
 
 /** The second request has the call as one of the assistant, and right after it the result in the role for results. */
-function returnsResult(protocol: Protocol, body: Json, { id, name }: Call, marker: string): boolean {
+function returnsResult(protocol: Protocol, body: Json, { id, name }: Call, holds: (value: unknown) => boolean): boolean {
   const list = (body.messages ?? body.input) as Json[];
-  const holds = (value: unknown) => JSON.stringify(value ?? null).includes(marker);
   const contentOf = (entry: Json | undefined, role: string): Json[] => (entry?.role === role && Array.isArray(entry.content) ? (entry.content as Json[]) : []);
   switch (protocol) {
     case "openai-chat":

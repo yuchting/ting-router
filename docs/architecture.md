@@ -48,8 +48,11 @@ This document describes the internal architecture, module ownership, storage con
 | `npm run build` | Production Next.js build (`next build`) |
 | `npm run test:runtime` | Serial runtime and browser tests (`tests/runtime/*.test.ts`) |
 | `npm run check` | Runs all six steps above in order |
+| `npm run check:live` | Lint, types and guards of the manual live smoke tests in `tests/live`. Not part of `npm run check` or CI, and without any request to a provider |
 
 `tests/integration/nginx.test.ts` and `tests/runtime/management.test.ts` run the README rules in a real nginx if there is one (`TING_TEST_NGINX`, then `nginx` in `PATH`, then `/usr/sbin/nginx`), and skips those cases otherwise.
+
+`tests/live` has two paid tests that only an operator starts. They run Claude Code and OpenCode through a temporary server against DeepSeek or OpenRouter, with a limit of requests that is enforced in front of `Egress.request()`. See [tests/live/README.md](../tests/live/README.md). Every other command leaves the directory out.
 
 Integration and runtime tests use loopback addresses, temporary directories, synthetic credentials, `openssl`, and a headless browser. The browser lookup order is `TING_TEST_CHROME`, then the revision pinned by `playwright-core` (install without root via `npx playwright-core install chromium`), then `/usr/bin/google-chrome`. When `CI` is set, system Chrome is never used.
 

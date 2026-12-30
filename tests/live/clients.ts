@@ -1,0 +1,253 @@
+// Finds and runs the installed command line clients, cut off from the profile, the credentials and the network of the operator.
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { accessSync, constants, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { listenLoopback } from "../support/proxy.ts";
+import { tempDir } from "../support/temp.ts";
+import { ALIAS, type Gateway } from "./gateway.ts";
+import { MAX_OUTPUT_TOKENS, UsageError, type CaseSpec, type ClientName, type Contract, type Json } from "./plan.ts";
+
+/** The only file that a client may read. */
+export const NOTE = "note.txt";
+export const TOOL: Record<ClientName, string> = { claude: "Read", opencode: "read" };
+
+interface Program {
+  label: string;
+  variable: string;
+  /** What "--version" prints, with the version as its only group. */
+  version: RegExp;
+  /** The version whose requests and events this test was written for. */
+  tested: string;
+}
+
+const PROGRAMS: Record<ClientName, Program> = {
+  claude: { label: "Claude Code", variable: "TING_CLAUDE", version: /^(\d+\.\d+\.\d+) \(Claude Code\)$/, tested: "2.1.358" },
+  opencode: { label: "OpenCode", variable: "TING_OPENCODE", version: /^opencode v(\d+\.\d+\.\d+)$/, tested: "2.6.7" },
+};
+
+export interface Client {
+  name: ClientName;
+  path: string;
+  version: string;
+  isTested: boolean;
+}
+
+export interface Ran {
+  end: "exit" | "timeout" | "aborted";
+  status: number | null;
+  /** The events, or null if the output was not a list of JSON objects. */
+  events: Json[] | null;
+  /** Connections to anywhere but the temporary server that the client tried to open. All were refused. */
+  outside: number;
+  /** Processes of the client that had to be ended after it. */
+  leftovers: number;
+}
+
+const MAX_OUTPUT_CHARS = 8 * 1024 * 1024;
+
+function isProgram(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** The program from the variable, or else the first one in PATH. There is no replacement for a missing one. */
+export async function findClient(name: ClientName, env: NodeJS.ProcessEnv): Promise<Client> {
+  const { label, variable, version: pattern, tested } = PROGRAMS[name];
+  const chosen = env[variable];
+  const path = chosen ? chosen : (env.PATH ?? "").split(delimiter).filter(isAbsolute).map((directory) => join(directory, name)).find(isProgram);
+  if (path === undefined || !isAbsolute(path) || !isProgram(path)) throw new UsageError(`${label} was not found. Install it, or set ${variable} to the absolute path of its executable.`);
+  const home = tempDir();
+  try {
+    const { status, output } = await launch([path, "--version"], { env: baseEnv(home.path), cwd: home.path, timeoutMs: 30_000, signal: new AbortController().signal });
+    const version = pattern.exec(output.trim())?.[1];
+    if (status !== 0 || version === undefined) throw new UsageError(`The program for ${label} does not report a version of ${label}. Set ${variable} to the right executable.`);
+    const [found, known] = [version, tested].map((text) => text.split(".").map(Number)) as [number[], number[]];
+    const isOlder = found[1]! < known[1]! || (found[1] === known[1] && found[2]! < known[2]!);
+    if (found[0] !== known[0] || isOlder) throw new UsageError(`${label} ${version} is not supported here. This test needs ${tested} or a later ${known[0]}.x version.`);
+    return { name, path, version, isTested: version === tested };
+  } finally {
+    home.remove();
+  }
+}
+
+/** Everything that a client gets from the environment. Nothing is passed on from this process, which knows the key of the provider. */
+function baseEnv(home: string, extra: Record<string, string> = {}): Record<string, string> {
+  return { PATH: `${dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`, HOME: home, TMPDIR: home, LANG: "C.UTF-8", TERM: "dumb", NO_COLOR: "1", ...extra };
+}
+
+const MARK = "TING_LIVE_SMOKE_PROCESS";
+
+/** Linux only. Elsewhere the process group has to do. */
+function marked(mark: string): number[] {
+  let entries: string[];
+  try {
+    entries = readdirSync("/proc").filter((entry) => /^\d+$/.test(entry));
+  } catch {
+    return [];
+  }
+  return entries.filter((entry) => {
+    try {
+      // A process that has ended, but was not collected yet, has an empty environment.
+      return readFileSync(`/proc/${entry}/environ`, "utf8").includes(`${MARK}=${mark}\0`);
+    } catch {
+      return false;
+    }
+  }).map(Number);
+}
+
+function kill(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // It has ended.
+  }
+}
+
+interface Launch {
+  env: Record<string, string>;
+  cwd: string;
+  timeoutMs: number;
+  signal: AbortSignal;
+}
+
+/** When it returns, no process of the client is left. */
+async function launch(command: string[], { env, cwd, timeoutMs, signal }: Launch): Promise<Pick<Ran, "end" | "status" | "leftovers"> & { output: string }> {
+  const mark = randomUUID();
+  // A process group of its own: Ctrl+C reaches this process alone, which then ends the client in order.
+  const child = spawn(command[0]!, command.slice(1), { cwd, env: { ...env, [MARK]: mark } as unknown as NodeJS.ProcessEnv, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  let output = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (output = output.length > MAX_OUTPUT_CHARS ? output : output + chunk));
+  // It can contain anything, so it is not kept.
+  child.stderr.resume();
+  let end: Ran["end"] = "exit";
+  const all = (how: NodeJS.Signals) => {
+    if (child.pid !== undefined) kill(-child.pid, how);
+    for (const pid of marked(mark)) kill(pid, how);
+  };
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  const ended = new Promise<number | null>((resolve) => child.once("exit", resolve).once("error", () => resolve(null)));
+  const give = async (why: Ran["end"]) => {
+    // The first reason counts: ending the client also ends its request, which then ends the case.
+    if (end !== "exit" || child.exitCode !== null || child.signalCode !== null) return;
+    end = why;
+    all("SIGTERM");
+    await Promise.race([ended, delay(3_000, undefined, { ref: false })]);
+    all("SIGKILL");
+  };
+  const timer = setTimeout(() => void give("timeout"), timeoutMs);
+  const onAbort = () => void give("aborted");
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  const status = await ended;
+  clearTimeout(timer);
+  signal.removeEventListener("abort", onAbort);
+  if (child.pid === undefined) return { end, status, leftovers: 0, output };
+  // A private server of the client may need a moment to end by itself.
+  let left = marked(mark);
+  for (let wait = 0; left.length > 0 && wait < 20; wait += 1) {
+    await delay(50);
+    left = marked(mark);
+  }
+  all("SIGKILL");
+  await Promise.race([closed, delay(5_000, undefined, { ref: false })]);
+  return { end, status, leftovers: left.length, output };
+}
+
+export interface RunOptions {
+  client: Client;
+  spec: CaseSpec;
+  contract: Contract;
+  gateway: Pick<Gateway, "origin" | "secret">;
+  /** An empty directory for the profile and the workspace of the client. */
+  directory: string;
+  prompt: string;
+  note: string | null;
+  timeoutMs: number;
+  signal: AbortSignal;
+}
+
+/** The directory in which the client works. */
+export const workspaceOf = (directory: string) => join(directory, "work");
+
+export async function runClient({ client, spec, contract, gateway, directory, prompt, note, timeoutMs, signal }: RunOptions): Promise<Ran> {
+  const work = workspaceOf(directory);
+  mkdirSync(work, { recursive: true });
+  if (note !== null) writeFileSync(join(work, NOTE), note);
+  let outside = 0;
+  // For everything that a client wants from elsewhere, such as updates and catalogs: the answer is no.
+  const wall = http.createServer((_req, res) => {
+    outside += 1;
+    res.writeHead(403).end();
+  });
+  wall.on("connect", (_req, socket) => {
+    outside += 1;
+    socket.on("error", () => undefined).end("HTTP/1.1 403 Forbidden\r\n\r\n");
+  });
+  const { origin: refused, close } = await listenLoopback(wall);
+  try {
+    const { command, env } = (client.name === "claude" ? claude : openCode)({ client, spec, contract, gateway, directory, prompt });
+    const local = "127.0.0.1,localhost,::1";
+    const proxies = { HTTP_PROXY: refused, HTTPS_PROXY: refused, ALL_PROXY: refused, NO_PROXY: local, http_proxy: refused, https_proxy: refused, all_proxy: refused, no_proxy: local };
+    const { output, ...ran } = await launch([client.path, ...command], { env: baseEnv(directory, { ...proxies, ...env }), cwd: work, timeoutMs, signal });
+    return { ...ran, events: parseEvents(output), outside };
+  } finally {
+    await close();
+  }
+}
+
+function parseEvents(output: string): Json[] | null {
+  try {
+    const events = output.split("\n").filter((line) => line.trim() !== "").map((line) => JSON.parse(line) as unknown);
+    return events.length > 0 && events.every((event) => typeof event === "object" && event !== null && !Array.isArray(event)) ? (events as Json[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+type Setup = (options: Pick<RunOptions, "client" | "spec" | "contract" | "gateway" | "directory" | "prompt">) => { command: string[]; env: Record<string, string> };
+
+/** All variables and options are documented at https://code.claude.com/docs/en/env-vars and /cli-reference. */
+const claude: Setup = ({ spec, contract, gateway, directory, prompt }) => ({
+  command: [
+    "--bare", "--restricted", "-p", "--model", ALIAS, "--tools", spec.task === "read" ? TOOL.claude : "", "--permission-mode", "dontAsk", "--strict-mcp-config", "--disable-slash-commands",
+    "--no-session-persistence", "--max-turns", String(spec.maxPosts), "--output-format", "stream-json", "--verbose", prompt,
+  ],
+  env: {
+    CLAUDE_CONFIG_DIR: join(directory, "claude"), ANTHROPIC_BASE_URL: gateway.origin, ANTHROPIC_API_KEY: gateway.secret,
+    CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(MAX_OUTPUT_TOKENS), CLAUDE_CODE_EXTRA_BODY: JSON.stringify(contract.settings), CLAUDE_CODE_EFFORT_LEVEL: "unset",
+    CLAUDE_CODE_MAX_RETRIES: "0", CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1", DISABLE_COMPACT: "1", DISABLE_PROMPT_CACHING: "1", CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1", CLAUDE_CODE_ATTRIBUTION_HEADER: "0",
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_DISABLE_FEATURE_FLAGS: "1", CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1", DISABLE_UPDATES: "1",
+  },
+});
+
+const PACKAGES = { "openai-chat": "@opencode/ai/providers/openai-compatible", "openai-responses": "@opencode/ai/providers/openai/responses", "anthropic-messages": "@opencode/ai/providers/anthropic" } as const;
+
+/** See https://opencode.ai/docs/config, /providers and /permissions. The title spares a request that would make one. */
+const openCode: Setup = ({ spec, contract, gateway, directory, prompt }) => {
+  const config = join(directory, ".config", "opencode");
+  mkdirSync(config, { recursive: true });
+  const provider = {
+    package: PACKAGES[spec.protocol],
+    settings: { baseURL: `${gateway.origin}/v1`, apiKey: gateway.secret, ...(spec.protocol === "openai-responses" ? { transport: "http" } : {}) },
+    body: contract.settings,
+    ...(spec.protocol === "openai-chat" ? { compatibility: { maxTokensField: contract.cap } } : {}),
+    models: { [ALIAS]: { name: ALIAS, limit: { context: 100_000, output: MAX_OUTPUT_TOKENS } } },
+  };
+  writeFileSync(join(config, "opencode.json"), JSON.stringify({
+    $schema: "https://opencode.ai/config.json", update: "disable", snapshots: false, formatter: false, lsp: false, compaction: { auto: false },
+    permissions: [{ action: "*", resource: "*", effect: "deny" }, ...(spec.task === "read" ? [{ action: "read", resource: NOTE, effect: "allow" }] : [])],
+    providers: { smoke: provider },
+  }));
+  return {
+    command: ["run", "--standalone", "--format", "json", "--title", "live smoke", "--model", `smoke/${ALIAS}`, prompt],
+    // The program has these switches, but its documentation does not. Without them it still works, and the wall refuses what it asks for.
+    env: { OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_PROJECT_CONFIG: "1" },
+  };
+};

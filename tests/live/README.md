@@ -9,12 +9,12 @@ Two manual tests that send real, paid requests to a provider through ting-router
 | OpenCode | OpenAI Responses over HTTP |
 | OpenCode | Anthropic Messages |
 
-Each case starts a ting-router of its own on `127.0.0.1` with empty databases, one provider and one model, and an empty profile and workspace for the client. Afterwards all of it is deleted. Your `.env`, databases and client profiles are neither read nor changed. Under the checkout's `data/`, the only file written is this run's private JSONL result in `data/log/`; no existing data or log contents are read.
+Each case starts a ting-router of its own on `127.0.0.1` with empty databases and an empty profile and workspace for the client. Native cases use one direct model; cross cases use a one-candidate Combo, and failover cases use two separate provider entries in one Combo. Afterwards all of it is deleted. Your `.env`, databases and client profiles are neither read nor changed. Under the checkout's `data/`, the only file written is this run's private JSONL result in `data/log/`; no existing data or log contents are read.
 
 ## Before the first run
 
 - Linux, Node.js 24.12 or newer, and installed dependencies in this checkout. No build is needed. Rehearsed with Node.js 24.24.0 and 26.15.1.
-- Claude Code 2.1.358 and OpenCode 2.6.7, or a later version with the same first number. The results say which one ran, and whether it is the version that this test was written for. If the programs are not in `PATH`, set `TING_CLAUDE` and `TING_OPENCODE` to their absolute paths.
+- Tested with Claude Code 2.1.358 and OpenCode 2.7.0. The launcher still accepts OpenCode 2.6.7 and later 2.x releases, and Claude Code 2.1.358 and later 2.x releases. The results record the version and whether it is the tested version. If the programs are not in `PATH`, set `TING_CLAUDE` and `TING_OPENCODE` to their absolute paths.
 - A key made for this test, with a limit: a credit limit on an OpenRouter key, a small balance on a DeepSeek account.
 - Direct access to the provider. A proxy of the environment is not used.
 
@@ -37,7 +37,7 @@ The launcher checks that the clients needed by the selected cases are available 
 
 Without a provider key in the environment, enter it at `input deepseek key: ` or `input openrouter key: `. The terminal echoes the key: it stays visible on screen and in the terminal's scrollback (and in any terminal recording). An empty line or Ctrl+C cancels without sending anything. If `DEEPSEEK_API_KEY` or `OPENROUTER_API_KEY` is already set for the selected provider, the launcher says it is using that variable. Help, plans and rehearsals never prompt for a key. Live runs are refused in CI, and key entry requires a terminal.
 
-Read the plan and then type `yes` to send the paid requests. DeepSeek uses `deepseek-flash` for all 12 cases. OpenRouter uses this native-format matrix (one short, one Read, and one long-prefix cache case per client and format):
+Read the plan and then type `yes` to send the paid requests. DeepSeek uses `deepseek-flash` for every case. The original 12 DeepSeek and 24 OpenRouter native cases each have one short reply, one Read and one long-prefix cache case per model, client and format. OpenRouter's original native-format matrix is:
 
 | OpenRouter model | Native format and clients | Reasoning | Output cap | Requests |
 | --- | --- | --- | ---: | ---: |
@@ -46,14 +46,17 @@ Read the plan and then type `yes` to send the paid requests. DeepSeek uses `deep
 | `openai/gpt-6-luna` | Chat Completions and Responses: OpenCode | off | 512 | 12 |
 | `openai/gpt-6.2-sol` | Chat Completions and Responses: OpenCode | low | 2048 | 12 |
 
-Anthropic models use the Anthropic format and OpenAI models use both OpenAI formats, to test each format natively. No OpenRouter case changes protocols.
+In the native matrix, Anthropic models use Messages and OpenAI models use Chat Completions and Responses. The extra tiers below are also included in `full`.
 
 | Option | Meaning |
 | --- | --- |
 | `--tier basic` | Short replies only: at most 4 DeepSeek or 8 OpenRouter requests. |
 | `--tier cache` | Long-prefix cache cases only: at most 12 DeepSeek or 24 OpenRouter requests. |
-| `--tier full` | The default. Short replies, Read round trips, and cache cases: at most 24 DeepSeek or 48 OpenRouter requests. |
-| `--model NAME` | Narrow to one model in the provider's matrix; all other names are refused. |
+| `--tier reasoning` | Four two-request reasoning puzzle cases per provider, at most 8 requests. |
+| `--tier cross` | Six two-request cross-protocol Combo Read cases per provider, at most 12 requests. |
+| `--tier failover` | Two DeepSeek or three OpenRouter cases, at most 6 or 9 requests plus 2 or 3 unsent local failures. |
+| `--tier full` | The default. All tiers and the original Read cases: 24 DeepSeek or 37 OpenRouter cases, at most 50 or 77 requests plus 2 or 3 unsent local failures. |
+| `--model NAME` | Select by sole or primary model, not by failover backup. A selected failover still uses its listed backup. A cross case is selected by upstream model and can require the other client. |
 | `--log FILE` | A new results file outside the repository, or a `live-smoke-*` file directly in `data/log/`. Otherwise, a new `0600` `data/log/live-smoke-<provider>-<UTC time>-<random>.jsonl` file is used. The path is printed at the start and end of the run. |
 | `--case ID` | One case only. `--help` lists them. |
 | `--execute` | Agrees to the plan without the question. |
@@ -63,16 +66,18 @@ Exit status: 0 if every case has passed, 1 if not, 2 if the run was refused befo
 
 ## What is limited
 
-- **Requests.** A short case may send one request, a Read case two, and a cache case three. A full run may send 24 to DeepSeek or 48 to OpenRouter. The count is checked and raised before a request leaves the server, so an unanswered or canceled one counts too. A client that wants more is stopped, and its case fails. Nothing is repeated by this test.
-- **Output.** The gate checks the exact cap for each model: 512 with reasoning off; 2048 with reasoning at the lowest supported effort, `low`. Reasoning counts against the output cap. On OpenRouter Messages, `low` uses adaptive `thinking` with `output_config.effort`; Chat Completions and Responses use `reasoning.effort`.
-- **Not the cost.** There is no spending limit in CNY or USD. Use a limited key or account.
-- **Target.** The key goes only into its own header, and only to the documented address of its provider over verified TLS. No model list is read, and there is no other model to fall back to. A run in CI is refused.
+- **Requests.** Short: one send; Read, reasoning and cross: two; cache: three; failover: three sends and one unsent admission. The full provider limits are 50 DeepSeek and 77 OpenRouter; including the planned local failures, the admission limits are 52 and 80. The gate counts before dispatch, so an unanswered or canceled send counts too. A client that wants more is stopped, and its case fails. There is no runner retry.
+- **Output.** The gate checks the exact cap of the selected case: 512 with reasoning off, 2048 for the original native low-effort cases, or 4096 for reasoning and failover. Reasoning counts against the cap. OpenRouter native Messages uses adaptive `thinking` with `output_config.effort`; native Chat Completions and Responses use `reasoning.effort`. Cross-protocol Chat uses the gateway's documented-compatible `max_tokens` and `reasoning_effort` wire fields.
+- **Not the cost.** The plan estimates the extra tiers at dated list prices for both typical outputs and full requested caps, with stated input assumptions; it prices the fallback model separately. DeepSeek documents that Messages compatibility can raise the effective output cap for certain thinking requests from Claude Code or OpenCode. There is no spending limit in CNY or USD. Use a limited key or account.
+- **Target.** The key goes only into its own header, and only to the documented address of its provider over verified TLS. No model list is read; only failover cases can try their explicitly listed second upstream. A run in CI is refused.
 
 ## Results
 
 The JSONL file has a run header, one row per case, per-model totals and a run summary. It contains versions, protocols, models, counts, times, usage, fixed check names and fixed categories. It has no prompt, no answer, no reasoning text or signature, no header and no error text. `mode` is `live` or `fixture`.
 
 The terminal and JSONL show requests, input (including cache reads and writes), cache-read, cache-write, output (including reasoning), reasoning, and estimated cost. Unknown counts are not zero. If only part of a total is known, the result says it is a lower bound and identifies how many requests have unknown values. An unreported cache breakdown or write TTL may leave the estimate partial. The list-price estimate is not a bill; it uses CNY for DeepSeek or USD for OpenRouter. The test leaves the clients' native prompt caching enabled.
+
+OpenRouter Chat reports writes in `usage.prompt_tokens_details.cache_write_tokens`; Responses uses `response.usage.input_tokens_details.cache_write_tokens` on terminal events, an optional nullable field. OpenRouter's `cache_write_tokens_details` is an optional TTL breakdown on supported backends, not a separate total. Messages uses `cache_creation_input_tokens` and can report an Anthropic TTL split. Missing OpenRouter totals stay unknown; there is no documented alternate total to substitute. DeepSeek Chat documents hit and miss counts, not writes; DeepSeek Responses documents `input_tokens_details.cached_tokens` for hits only. A miss is not a write. DeepSeek Messages documents `cache_creation_input_tokens` as currently zero; only an actually reported zero counts as zero in the results.
 
 OpenRouter results also show the charge **reported by OpenRouter** in USD, separately from the estimate. JSONL has a `usage.reportedCost.perRequest` entry for each admitted request in send order, plus subtotals and unknown-request counts by case, model, and run. A missing charge is unknown, not free. OpenRouter documents `usage.cost` on the Chat usage chunk and `response.usage.cost` on terminal Responses events. The Messages streaming schema does not guarantee a charge; an explicit `message_delta.usage.cost` is used if present. No extra billing request is made. Both reported and estimated rehearsal amounts are synthetic, not real.
 
@@ -96,19 +101,50 @@ Requests 2 and 3 each get two independent observations:
 
 The terminal and JSONL show input, cache read and write, output, estimated cost and (for OpenRouter) reported cost per request and case. The cache read/input ratio is relative to the input of that request (or to the sum across the case); the continuation also shows read/previous input, which is the actual hit test. An unknown numerator or denominator leaves the ratio unknown. The end-of-run table totals cache outcomes by model. The fixture simulates a cache from the prompt it receives, including breakpoint coverage, and can report a small hit or omit cache usage. It does not predict a production provider's tokenizer, cache, backend, or price.
 
+## Reasoning replay
+
+Each case asks the client to Read one file and solve a randomly generated ordering and arithmetic puzzle. The harness verifies the actual tool data, the exact final answer, completion of both requests, and the reasoning replayed in the second outbound request. A completed puzzle with no observed tool-turn reasoning is `reasoning_unverified`, not a replay pass. `reasoning_not_replayed` and `reasoning_observation_failed` are failures.
+
+DeepSeek runs `deepseek-flash` across all four client/format rows: thinking enabled in Chat and Messages, `high` in Responses (also the Chat default with thinking enabled). DeepSeek documents sending prior `reasoning_content` unchanged when Chat tools are present. Messages replays its native `thinking` blocks; Responses replays plaintext `reasoning.content`, not encrypted items or summaries. OpenRouter runs Sonnet 5.6 in both Messages clients and GPT-6.2 Sol in OpenCode Chat and Responses. Both use `medium`, a documented effort above `low` that leaves more of the 4096-token cap for the answer than `high`.
+
+## Cross-protocol Combos
+
+One Read with the following directions; the same two requests must complete through the sole Combo candidate, and the call and result must survive in both formats:
+
+| Client | Downstream → upstream |
+| --- | --- |
+| Claude Code | Messages → Chat; Messages → Responses |
+| OpenCode | Chat → Messages; Responses → Messages; Chat → Responses; Responses → Chat |
+
+OpenRouter uses Haiku 5.5 for Messages and GPT-6 Luna for Chat and Responses. DeepSeek uses `deepseek-flash`. `cross.dropped` lists fixed field names observed absent after translation (for example `metadata`, `include`, `prompt_cache_key`, or `cache_control` when no markers remain), not field values or a claim of semantic equivalence.
+
+## Combo failover
+
+A single conversation does two dependent Reads. The gate admits A on turn 1, synthesizes a temporary `injected_failure` **before transmission** for A on turn 2, admits B on that same turn, and admits A again on turn 3. Only the three sends use the provider quota and usage counters. Each send is priced for its actual model. The harness checks a recognized client session, one binding under the same temporary key and Combo, the actual attempt order, regular completion, the tool results, and issuer-bound parts in the observed request bodies. B must receive no opaque history from A; the return to A must contain A's original parts in their original slots and no parts from B. If A produced no opaque part, the result is `opaque_unverified`; both issuers' observed presence is recorded separately.
+
+| Provider | Format and client | A → B → A |
+| --- | --- | --- |
+| OpenRouter | Messages, Claude Code and OpenCode | Sonnet 5.6 → Haiku 5.5 → Sonnet 5.6 |
+| OpenRouter | HTTP Responses, OpenCode | GPT-6.2 Sol → GPT-6 Luna → GPT-6.2 Sol |
+| DeepSeek | Messages, Claude Code and OpenCode | Two separate provider entries using `deepseek-flash` |
+
+Chat has no issuer-bound field recognized by the server's Combo continuity rules; DeepSeek Responses documents no encrypted reasoning. Those are not failover cases. The two DeepSeek Messages cases run the routing and record `opaque_unverified` against the unsigned fixture; opaque content is not guaranteed by the live API. Messages rehearsals with signed responses reach client retention, not restoration from disk. OpenCode HTTP Responses uses `store: false`; digest-only continuity deliberately cannot restore from `context.db`. No request is altered to induce restoration.
+
+Two fixture cases currently do not pass: DeepSeek Responses plaintext reasoning replay with OpenCode, and OpenRouter Responses failover, where A's encrypted item is lost on return even though OpenCode resends the payload without the optional response `status`. An individual launcher with the full tier still exits 1 and reports these non-passes. The corresponding `node:test` reproductions run with unchanged assertions and report their failures as TODOs; the rehearsal suite exits nonzero for other failures.
+
 ## What this does not show
 
-- WebSockets, `/compact`, the billing of caches, and Combos that change the protocol. Reasoning replay compares the native fields on the wire; it does not authenticate the provider's opaque data. Rehearsal does not exercise a live provider's cache.
+- WebSockets, `/compact`, or actual cache billing. Reasoning replay compares the native fields on the wire; it does not authenticate provider-issued opaque data. Rehearsal does not verify any real provider's cache or acceptance.
 - Which backend of OpenRouter answered, or how often OpenRouter tried another one by itself. ting-router refuses the `provider` field from clients, so this test cannot pin a backend.
 - The launcher passes the selected provider key over a pipe, not in the runner's initial environment, arguments, or a handoff file. The clients are given only temporary gateway credentials. This is not a sandbox against same-user processes: the operator's shell may still hold the key, and the runner uses it in memory. Run only trusted client binaries.
 - Proxy variables send other client connections to a wall that refuses and counts them. A client that ignores these variables is not stopped. Policies installed by a Claude Code administrator still apply.
 
 ## Where the values come from
 
-Read on 2026-12-30. Check them again before changing `plan.ts`.
+Rechecked for the backlog tiers on 2026-12-31. Check them again before changing `plan.ts`.
 
 - DeepSeek: [first call](https://api-docs.deepseek.com/), [Messages](https://api-docs.deepseek.com/guides/anthropic_api), [Responses](https://api-docs.deepseek.com/guides/responses_api), [thinking](https://api-docs.deepseek.com/guides/thinking_mode), [Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion)
-- OpenRouter: [authentication](https://openrouter.ai/docs/api/reference/authentication), [Responses](https://openrouter.ai/docs/api/reference/responses/overview), [Messages](https://openrouter.ai/docs/api/api-reference/anthropic-messages/create-a-message), [reasoning and native replay](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens.md), [provider-specific reasoning](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens-providers.md), [routing](https://openrouter.ai/docs/guides/routing/provider-selection)
+- OpenRouter: [authentication](https://openrouter.ai/docs/api/reference/authentication), [Responses](https://openrouter.ai/docs/api/reference/responses/overview) and its [request and usage schema](https://openrouter.ai/docs/api/api-reference/responses/create-responses.md), [Chat request fields](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request.md), [Messages](https://openrouter.ai/docs/api/api-reference/anthropic-messages/create-a-message), [reasoning and native replay](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens.md), [provider-specific reasoning](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens-providers.md), [routing](https://openrouter.ai/docs/guides/routing/provider-selection)
 - Prompt caching: [DeepSeek KV cache](https://api-docs.deepseek.com/zh-cn/guides/kv_cache) (cache builds in seconds), [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) (client markers and a 512-token minimum for Haiku 5.5 and Sonnet 5.6), and [OpenRouter prompt caching](https://openrouter.ai/docs/guides/best-practices/prompt-caching.md) (Anthropic markers, automatic OpenAI caching from 1,024 tokens, and sticky routing).
 - [Anthropic adaptive thinking](https://platform.claude.com/docs/en/build-with-claude/adaptive-thinking) explains why a tool turn may have no reasoning even with effort configured. [OpenRouter usage accounting](https://openrouter.ai/docs/cookbook/administration/usage-accounting.md) and its linked API references distinguish reported charges and token counters.
 - [Pricing table](pricing.ts) (2026-12-30): [DeepSeek list prices](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) and [OpenRouter public model list and reasoning capabilities](https://openrouter.ai/api/v1/models). DeepSeek rates use each request's send time in Beijing: peak Monday–Friday 09:00–12:00 and 14:00–18:00, otherwise off-peak. Chinese public holidays are not computed, and estimates that use a peak rate say so.
@@ -118,7 +154,7 @@ Read on 2026-12-30. Check them again before changing `plan.ts`.
 
 ```sh
 npm run check:live
-TING_CLAUDE=/path/claude TING_OPENCODE=/path/opencode node --test --test-concurrency=1 tests/live/rehearsal.test.ts
+TING_CLAUDE=/path/claude TING_OPENCODE=/path/opencode node --test tests/live/rehearsal.test.ts
 ```
 
-The first command needs neither client nor network. The second one runs both real clients against the fixture, and is best run where there is no network but loopback. `npm run check` and CI cover nothing in this directory.
+The first command needs neither client nor network. The second runs both real clients against the fixture, and is best run where there is no network but loopback. It runs independent fixture plans in up to four lanes, keeps each plan serial, and isolates the timeout and process-cleanup checks from those lanes. It runs each launcher's full matrix once. `npm run check` and CI cover nothing in this directory.

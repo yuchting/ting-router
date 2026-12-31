@@ -25,6 +25,7 @@ export interface Vendor {
   label: string;
   keyVariable: string;
   maxRunPosts: number;
+  maxRunInjections: number;
   isKey(key: string): boolean;
   /** A key of the right form that belongs to nobody. */
   syntheticKey(random: string): string;
@@ -41,7 +42,8 @@ export const VENDORS: Record<Vendor["id"], Vendor> = {
     id: "deepseek",
     label: "DeepSeek",
     keyVariable: "DEEPSEEK_API_KEY",
-    maxRunPosts: 24,
+    maxRunPosts: 50,
+    maxRunInjections: 2,
     // A key with the prefix of another vendor would be shown to the wrong one.
     isKey: (key) => PRINTABLE.test(key) && !/^sk-(?:or|ant|proj)-/.test(key),
     syntheticKey: (random) => `sk-synthetic${random}`,
@@ -56,7 +58,8 @@ export const VENDORS: Record<Vendor["id"], Vendor> = {
     id: "openrouter",
     label: "OpenRouter",
     keyVariable: "OPENROUTER_API_KEY",
-    maxRunPosts: 48,
+    maxRunPosts: 77,
+    maxRunInjections: 3,
     // The API-key format, not an access token: see OpenRouter Authentication, "Accepted credentials".
     isKey: (key) => /^sk-or-v1-[0-9a-f]{64}$/.test(key),
     syntheticKey: (random) => `sk-or-v1-${random.padEnd(64, "0").slice(0, 64)}`,
@@ -70,8 +73,8 @@ export const VENDORS: Record<Vendor["id"], Vendor> = {
 };
 
 export type ClientName = "claude" | "opencode";
-export type Task = "short" | "read" | "cache";
-export type Reasoning = "off" | "low";
+export type Task = "short" | "read" | "cache" | "reasoning" | "cross" | "failover";
+export type Reasoning = "off" | "low" | "medium" | "high";
 
 export interface CaseSpec {
   id: string;
@@ -81,9 +84,15 @@ export interface CaseSpec {
   task: Task;
   reasoning: Reasoning;
   outputCap: number;
-  /** Requests to the provider: one short reply, two with a Read, three with two sequential Reads. */
+  /** Maximum transmitted requests; the one local failure never uses this allowance. */
   maxPosts: number;
+  upstreamProtocol?: Protocol;
+  backupModel?: string;
 }
+
+export const upstreamOf = (spec: CaseSpec) => spec.upstreamProtocol ?? spec.protocol;
+export const chained = ({ task }: CaseSpec) => task === "cache" || task === "failover";
+export const needsReplay = ({ task, reasoning }: CaseSpec) => task === "reasoning" || (task === "read" && reasoning === "low");
 
 type Row = [client: ClientName, short: string, protocol: Protocol];
 const MESSAGES: Row[] = [["claude", "messages", "anthropic-messages"], ["opencode", "messages", "anthropic-messages"]];
@@ -97,7 +106,7 @@ function casesOf(model: string, reasoning: Reasoning, rows: Row[], prefix = ""):
 }
 
 export const CASES: readonly CaseSpec[] = casesOf("deepseek-flash", "off", [MESSAGES[0]!, ...OPENAI, MESSAGES[1]!]);
-const MODEL_CASES: Record<Vendor["id"], readonly CaseSpec[]> = {
+const NATIVE_CASES: Record<Vendor["id"], readonly CaseSpec[]> = {
   deepseek: CASES,
   openrouter: ([
     ["anthropic/claude-haiku-5.5", "off", MESSAGES],
@@ -107,18 +116,62 @@ const MODEL_CASES: Record<Vendor["id"], readonly CaseSpec[]> = {
   ] satisfies [string, Reasoning, Row[]][]).flatMap(([model, reasoning, rows]) => casesOf(model, reasoning, rows, `${model.split("/")[1]}-`)),
 };
 
+const HAIKU = "anthropic/claude-haiku-5.5";
+const SONNET = "anthropic/claude-sonnet-5.6";
+const LUNA = "openai/gpt-6-luna";
+const SOL = "openai/gpt-6.2-sol";
+const CROSS: readonly [Row, Protocol, string][] = [
+  [MESSAGES[0]!, "openai-chat", "chat"], [MESSAGES[0]!, "openai-responses", "responses"],
+  [OPENAI[0]!, "anthropic-messages", "messages"], [OPENAI[1]!, "anthropic-messages", "messages"],
+  [OPENAI[0]!, "openai-responses", "responses"], [OPENAI[1]!, "openai-chat", "chat"],
+];
+
+function backlog(deepseek: boolean): CaseSpec[] {
+  const flash = "deepseek-flash";
+  return [
+    ...[...MESSAGES, ...OPENAI].map(([client, short, protocol]): CaseSpec => ({
+      id: `reasoning-${client}-${short}`, client, protocol, model: deepseek ? flash : protocol === "anthropic-messages" ? SONNET : SOL,
+      task: "reasoning", reasoning: deepseek ? "high" : "medium", outputCap: 4096, maxPosts: 2,
+    })),
+    ...CROSS.map(([[client, short, protocol], upstreamProtocol, to]): CaseSpec => ({
+      id: `cross-${client}-${short}-to-${to}`, client, protocol, upstreamProtocol, model: deepseek ? flash : upstreamProtocol === "anthropic-messages" ? HAIKU : LUNA,
+      task: "cross", reasoning: "off", outputCap: 512, maxPosts: 2,
+    })),
+    // Chat has no issuer-bound field in ting-router; DeepSeek Responses explicitly does not support encrypted reasoning.
+    ...(deepseek ? MESSAGES : [...MESSAGES, OPENAI[1]!]).map(([client, short, protocol]): CaseSpec => ({
+      id: `failover-${client}-${short}`, client, protocol, model: deepseek ? flash : protocol === "anthropic-messages" ? SONNET : SOL,
+      backupModel: deepseek ? flash : protocol === "anthropic-messages" ? HAIKU : LUNA,
+      task: "failover", reasoning: deepseek ? "high" : "medium", outputCap: 4096, maxPosts: 3,
+    })),
+  ];
+}
+
+const MODEL_CASES = { deepseek: [...NATIVE_CASES.deepseek, ...backlog(true)], openrouter: [...NATIVE_CASES.openrouter, ...backlog(false)] };
+
 export function contractOf(vendor: Vendor, spec: CaseSpec): Contract {
   const contract = vendor.contracts[spec.protocol];
+  if (spec.task === "cross" && spec.protocol === "openai-chat") return { ...contract, settings: { reasoning_effort: "none" } };
   if (spec.reasoning === "off") return contract;
-  // OpenRouter's unified reasoning guide documents the two OpenAI shapes and native Messages mapping.
-  const settings = spec.protocol === "anthropic-messages" ? { thinking: { type: "adaptive" }, output_config: { effort: "low" } } : { reasoning: { effort: "low" } };
+  const { reasoning: effort } = spec;
+  const settings = spec.protocol === "anthropic-messages"
+    ? { thinking: { type: vendor.id === "deepseek" && spec.task === "reasoning" ? "enabled" : "adaptive" }, output_config: { effort } }
+    : vendor.id === "deepseek" && spec.protocol === "openai-chat" ? { thinking: { type: "enabled" } } : { reasoning: { effort } };
   return { ...contract, settings };
+}
+
+/** Exact final wire contract for the chosen route. The translator uses the documented legacy Chat cap and effort. */
+export function outboundContract(vendor: Vendor, spec: CaseSpec): Contract {
+  const protocol = upstreamOf(spec);
+  if (spec.task !== "cross") return contractOf(vendor, spec);
+  const base = vendor.contracts[protocol];
+  return protocol === "openai-chat" ? { ...base, cap: "max_tokens", settings: { reasoning_effort: "none" } } : base;
 }
 
 export interface Plan {
   vendor: Vendor;
   cases: readonly CaseSpec[];
   maxPosts: number;
+  maxInjections: number;
 }
 
 export interface Command {
@@ -137,8 +190,9 @@ export class UsageError extends Error {
 
 export function planOf(vendor: Vendor, cases: readonly CaseSpec[]): Plan {
   const maxPosts = cases.reduce((sum, { maxPosts: own }) => sum + own, 0);
-  if (cases.length === 0 || maxPosts > vendor.maxRunPosts) throw new UsageError(`A run has at least one case and at most ${vendor.maxRunPosts} requests.`);
-  return { vendor, cases, maxPosts };
+  const maxInjections = cases.filter(({ task }) => task === "failover").length;
+  if (cases.length === 0 || maxPosts > vendor.maxRunPosts || maxInjections > vendor.maxRunInjections) throw new UsageError(`A run has at least one case and at most ${vendor.maxRunPosts} provider requests and ${vendor.maxRunInjections} local failures.`);
+  return { vendor, cases, maxPosts, maxInjections };
 }
 
 export function parseCommand(vendorId: string | undefined, argv: string[]): Command {
@@ -163,8 +217,8 @@ export function parseCommand(vendorId: string | undefined, argv: string[]): Comm
   if (models.length === 0) throw new UsageError(`Allowed models: ${modelNames(available)}.`);
   const cases = id !== undefined ? models.filter((entry) => entry.id === id) :
     tier === undefined || tier === "full" ? models :
-    tier === "basic" || tier === "cache" ? models.filter(({ task }) => task === (tier === "basic" ? "short" : "cache")) : [];
-  if (cases.length === 0) throw new UsageError(`Unknown --tier or --case. Tiers: basic, cache, full. Cases: ${models.map(({ id }) => id).join(", ")}.`);
+    ["basic", "cache", "reasoning", "cross", "failover"].includes(tier) ? models.filter(({ task }) => task === (tier === "basic" ? "short" : tier)) : [];
+  if (cases.length === 0) throw new UsageError(`Unknown --tier or --case. Tiers: basic, cache, reasoning, cross, failover, full. Cases: ${models.map(({ id }) => id).join(", ")}.`);
   if (log === "") throw new UsageError("--log must name a new file for the results.");
   return { kind: isPlan ? "plan" : "run", plan: planOf(vendor, cases), rehearse, execute, log };
 }
@@ -176,7 +230,8 @@ export const usage = ({ plan: { vendor, cases } }: Command) => `Usage: tests/liv
 Runs the installed Claude Code and OpenCode through a temporary ting-router against ${vendor.label}.
 This costs money. Nothing is sent before you agree to the plan.
 
-  --tier basic|cache|full   basic: short replies only (${cases.filter(({ task }) => task === "short").length} requests); cache: long-prefix cases only (${cases.filter(({ task }) => task === "cache").length * 3} requests); full (default): both plus Read cases (at most ${vendor.maxRunPosts} requests).
+  --tier basic|cache|reasoning|cross|failover|full
+                      Select one tier. Full (default): all cases, at most ${vendor.maxRunPosts} provider requests and ${vendor.maxRunInjections} unsent local failures.
   --case ID           one case only: ${cases.map(({ id }) => id).join(", ")}
   --model NAME        narrow to one of: ${modelNames(cases)}
   --log FILE          a new results file outside the repository, or live-smoke-* directly in data/log/ (default: a private file there)
@@ -188,26 +243,34 @@ This costs money. Nothing is sent before you agree to the plan.
 Environment: ${vendor.keyVariable} (otherwise prompt with terminal echo), and TING_CLAUDE and TING_OPENCODE for the exact paths of the clients if they are not in PATH.
 `;
 
-export function describePlan({ vendor, cases, maxPosts }: Plan, rehearse: boolean): string {
+export function describePlan({ vendor, cases, maxPosts, maxInjections }: Plan, rehearse: boolean): string {
   const target = rehearse ? "a LOCAL FIXTURE with a synthetic key. This is no live test." : `${vendor.label}, for real and at your cost`;
   const models = Map.groupBy(cases, ({ model }) => model);
   const cacheCases = cases.filter(({ task }) => task === "cache");
   const cacheCost = planCost(vendor.id, cacheCases, CACHE_PREFIX_TOKENS);
+  const extra = cases.filter(({ task }) => task === "reasoning" || task === "cross" || task === "failover");
   return `${[
     `Target:   ${target}`,
     `Provider: ${vendor.label}`,
     ...(vendor.id === "openrouter" ? ["Anthropic models use the Anthropic Messages format; OpenAI models use Chat Completions and Responses to test each format natively."] : []),
     ...[...models].flatMap(([model, own]) => [
-      `Model:    ${model} (at most ${own.reduce((sum, entry) => sum + entry.maxPosts, 0)} requests)`,
-      ...own.map((spec) => `  ${spec.id}: ${spec.protocol} via ${spec.client}, reasoning ${spec.reasoning}, cap ${spec.outputCap} output tokens, at most ${spec.maxPosts} request${spec.maxPosts === 1 ? "" : "s"} to ${rehearse ? "the fixture in place of " : ""}${vendor.contracts[spec.protocol].url}`),
+      `Model:    ${model} (primary or sole model)`,
+      ...own.map((spec) => `  ${spec.id}: ${spec.protocol}${spec.task === "cross" ? ` -> ${upstreamOf(spec)}` : ""} via ${spec.client}, reasoning ${spec.reasoning}, cap ${spec.outputCap} output tokens, at most ${spec.maxPosts} request${spec.maxPosts === 1 ? "" : "s"} to ${rehearse ? "the fixture in place of " : ""}${vendor.contracts[upstreamOf(spec)].url}${spec.backupModel ? `; A -> B (${spec.backupModel}, separate provider entry) -> A, 1 unsent injected_failure on turn 2` : ""}`),
     ]),
-    `Limit:    at most ${maxPosts} POST requests to the provider in total.`,
+    `Limit:    at most ${maxPosts} POST requests to the provider in total${maxInjections ? `, plus ${maxInjections} unsent local failures (${maxPosts + maxInjections} total admissions)` : ""}.`,
+    ...(extra.length ? [
+      `Extra tiers list-price estimate (${PRICE_DATE}): typical ${planCost(vendor.id, extra, 0, true)}; full cap ${planCost(vendor.id, extra, 0)}.`,
+      "          Assumes 2,500 uncached input tokens/send, up to 256 output tokens with thinking off or 1,024 with thinking on for typical; full cap charges every output token allowed. Local failures cost nothing. Neither is a spending limit.",
+    ] : []),
     ...(cacheCases.length ? [
       `Cache:    ${cacheCases.length} conversations × 3 requests, each with a fresh synthetic prefix of about 8,000 tokens.`,
       `          Later live requests wait ${CACHE_PAUSE_MS / 1_000}s after admission for the provider to build its cache; no delay in rehearsal.`,
       `          Cache-only extra list-price estimate (${PRICE_DATE}): ${cacheCost}; assumes 2,500 other input tokens/request and full output caps.`,
       "          Hit scenario: the first request writes the prefix, the next two read it. No-hit scenario includes applicable write premiums. Neither is a spending limit.",
       `Estimate: entire selected plan: ${planCost(vendor.id, cases, CACHE_PREFIX_TOKENS)} (same assumptions, not a bill).`,
+    ] : []),
+    ...(vendor.id === "deepseek" && cases.some(({ protocol, reasoning }) => protocol === "anthropic-messages" && reasoning !== "off") ? [
+      "          DeepSeek documents that Messages compatibility can raise the effective output cap for certain thinking requests from these clients.",
     ] : []),
     "          This is a limit of requests, NOT a limit in USD or CNY. Input tokens and the prices of the provider are not limited here.",
     `Note:     ${vendor.note}`,

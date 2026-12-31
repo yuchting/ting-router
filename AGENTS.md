@@ -31,6 +31,12 @@
 
 - Start with a focused failing regression test for behavior changes.
 - Run `npm run check` on Node 24 before handoff (lint, typecheck, unit/integration tests, tool check, production build, and runtime tests) using temporary directories, loopback fixtures, and synthetic credentials.
+- Exception for changes confined to `tests/live/`, plus prose in documents that no test reads: run `npm run check:live` and the `tests/live` rehearsal instead of `npm run check`. A change to `package.json`, the lint or type-check settings, `tests/support/` or anything else needs the full check.
+- For `tests/live`, Node 26 needs only `npm run check:live`. Run the rehearsal on Node 26 as well when a launcher script or process handling changes.
+- While editing, run only the affected tests. Run the whole rehearsal once, on the final candidate.
+- When a few tests of a large run fail, rerun only the files that hold them, one file at a time (`node --test <file>`), not a single test by name: tests in one file may build on each other. A file that fails again is investigated. One that passes does not block, but the report names it as flaky and keeps the failed log. This shortcut does not apply to a test of behaviour that the change touches, or when more than five tests fail at once. Fix a test that is flaky again instead of rerunning it. Never repeat a paid live case automatically.
+- Run independent tests in parallel wherever that does not change what they prove. Keep serial only what shares a port, a service, a directory or a measured time.
+- Keep new tests cheap: cover a rule without a client process or a server where that proves it, start a real client only for what only a real client can show, let several assertions share one expensive run, and make each test own its ports and directories so that files can run in parallel.
 - Exercise changed operator commands in isolation before recommending them. Automated tests parse and execute documented snippets in `README.md` and `docs/deployment.md`, so re-run the relevant tests after doc edits.
 - Report what actually ran and what was skipped.
 

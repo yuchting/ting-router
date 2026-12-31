@@ -90,7 +90,7 @@ export async function main(argv: string[], { env, key, repository, say, ask, sig
       const { client_changed_prefix, client_cache_markers_missing, upstream_cache_miss, cache_unverified } = summary.cache;
       say(`Cache non-passes (separate from failures): ${client_changed_prefix} client changed prefix, ${client_cache_markers_missing} missing client markers, ${upstream_cache_miss} upstream miss, ${cache_unverified} unverified.`);
     }
-    say(`${transport.mode === "live" ? "Live run" : "Rehearsal with a fixture, NOT a live result"}: ${summary.passed} passed, ${summary.failed} failed, ${summary.unsupported} unsupported, ${summary.notRun} not run, ${summary.posts} of at most ${plan.maxPosts} requests used.`);
+    say(`${transport.mode === "live" ? "Live run" : "Rehearsal with a fixture, NOT a live result"}: ${summary.passed} passed, ${summary.failed} failed, ${summary.unsupported} unsupported, ${summary.notRun} not run, ${summary.posts} of at most ${plan.maxPosts} requests used${plan.maxInjections ? `; ${summary.injectedFailures ?? 0} of at most ${plan.maxInjections} local injected failures (not sent)` : ""}.`);
     return summary.passed === plan.cases.length ? 0 : 1;
   } catch (error) {
     if (!(error instanceof UsageError)) throw error;

@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { listenLoopback } from "../support/proxy.ts";
 import { tempDir } from "../support/temp.ts";
 import { ALIAS, type Gateway } from "./gateway.ts";
-import { UsageError, type CaseSpec, type ClientName, type Contract, type Json } from "./plan.ts";
+import { chained, UsageError, type CaseSpec, type ClientName, type Contract, type Json } from "./plan.ts";
 
 /** The first synthetic file. Cache cases add a second with an unpredictable name. */
 export const NOTE = "note.txt";
@@ -22,11 +22,12 @@ interface Program {
   version: RegExp;
   /** The version whose requests and events this test was written for. */
   tested: string;
+  minimum?: string;
 }
 
 const PROGRAMS: Record<ClientName, Program> = {
   claude: { label: "Claude Code", variable: "TING_CLAUDE", install: "npm install -g @anthropic-ai/claude-code", version: /^(\d+\.\d+\.\d+) \(Claude Code\)$/, tested: "2.1.358" },
-  opencode: { label: "OpenCode", variable: "TING_OPENCODE", install: "npm install -g @opencode/cli", version: /^opencode v(\d+\.\d+\.\d+)$/, tested: "2.6.7" },
+  opencode: { label: "OpenCode", variable: "TING_OPENCODE", install: "npm install -g @opencode/cli", version: /^opencode v(\d+\.\d+\.\d+)$/, tested: "2.7.0", minimum: "2.6.7" },
 };
 
 export interface Client {
@@ -77,7 +78,7 @@ export function assertClientsPresent(names: Iterable<ClientName>, env: NodeJS.Pr
 }
 
 export async function findClient(name: ClientName, env: NodeJS.ProcessEnv): Promise<Client> {
-  const { label, variable, version: pattern, tested } = PROGRAMS[name];
+  const { label, variable, version: pattern, tested, minimum = tested } = PROGRAMS[name];
   const path = programPath(name, env);
   if (path === undefined) throw new UsageError(missingProgram(name));
   const home = tempDir();
@@ -85,9 +86,9 @@ export async function findClient(name: ClientName, env: NodeJS.ProcessEnv): Prom
     const { status, output } = await launch([path, "--version"], { env: baseEnv(home.path), cwd: home.path, timeoutMs: 30_000, signal: new AbortController().signal });
     const version = pattern.exec(output.trim())?.[1];
     if (status !== 0 || version === undefined) throw new UsageError(`The program for ${label} does not report a version of ${label}. Set ${variable} to the right executable.`);
-    const [found, known] = [version, tested].map((text) => text.split(".").map(Number)) as [number[], number[]];
+    const [found, known] = [version, minimum].map((text) => text.split(".").map(Number)) as [number[], number[]];
     const isOlder = found[1]! < known[1]! || (found[1] === known[1] && found[2]! < known[2]!);
-    if (found[0] !== known[0] || isOlder) throw new UsageError(`${label} ${version} is not supported here. This test needs ${tested} or a later ${known[0]}.x version.`);
+    if (found[0] !== known[0] || isOlder) throw new UsageError(`${label} ${version} is not supported here. This test needs ${minimum} or a later ${known[0]}.x version.`);
     return { name, path, version, isTested: version === tested };
   } finally {
     home.remove();
@@ -237,7 +238,7 @@ type Setup = (options: Pick<RunOptions, "client" | "spec" | "contract" | "gatewa
 const claude: Setup = ({ spec, contract, gateway, directory, prompt, readable }) => ({
   command: [
     "--bare", "--restricted", "-p", "--model", ALIAS, "--tools", spec.task !== "short" ? TOOL.claude : "",
-    ...(spec.task === "cache" ? ["--allowedTools", ...readable.map((name) => `Read(./${name})`)] : []),
+    ...(chained(spec) ? ["--allowedTools", ...readable.map((name) => `Read(./${name})`)] : []),
     "--permission-mode", "dontAsk", "--strict-mcp-config", "--disable-slash-commands",
     "--no-session-persistence", "--max-turns", String(spec.maxPosts), "--output-format", "stream-json", "--verbose", prompt,
   ],

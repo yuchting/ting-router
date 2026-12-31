@@ -1,53 +1,49 @@
 import { randomInt } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
 
-const LABELS = ["A", "B", "C", "D"] as const;
-const HEAD = "ROUTE PUZZLE v1 (label: start, change, multiplier)";
+const LABELS = ["A", "B", "C", "D", "E", "F"] as const;
+const HEAD = "ROUTE PUZZLE v2 (label: start, change, multiplier)";
 const END = "END ROUTE PUZZLE";
-const INSTRUCTION = "Solve the route puzzle in the file. For each row, add start and change to get its score. Sort the rows from highest score to lowest, breaking ties by alphabetical label. Start with a balance of zero and visit the rows in that order. At each row, replace the balance with (current balance times that row's multiplier) plus that row's score. Reply with only the four labels in visit order, a hyphen, and the final balance in decimal, without spaces or explanation. Use no other tool.";
+const END_FILES = "END ROUTE FILES";
+const FILE_COUNT = 4;
+const RULES = "For each row add start and change to get its score. Sort the six rows from highest score to lowest, breaking ties by alphabetical label. Starting at zero, visit them in that order, replacing the balance with (balance times that row's multiplier) plus that row's score. Divide the final balance by 4 and use its remainder (0 to 3) as the FILE number. Do this before calling the tool: read only the selected file, not the other candidates. Remember the visit order and final balance for your reply.";
 
 type Row = { label: (typeof LABELS)[number]; start: number; change: number; multiplier: number };
+type Route = { paths: readonly string[]; choice: number; prefix: string };
 
-function answerOf(rows: Row[]): string {
+function routeOf(rows: Row[], paths: readonly string[]): Route {
   const score = ({ start, change }: Row) => start + change;
   const ordered = rows.toSorted((a, b) => score(b) - score(a) || a.label.charCodeAt(0) - b.label.charCodeAt(0));
   const balance = ordered.reduce((own, row) => own * row.multiplier + score(row), 0);
-  return `${ordered.map(({ label }) => label).join("")}-${balance}`;
+  return { paths, choice: balance % FILE_COUNT, prefix: `${ordered.map(({ label }) => label).join("")}-${balance}` };
 }
 
-function dataOf(text: string): Row[] | null {
-  // The fixture sees a JSON serialization of the tool result. Read can also number each line.
-  const lines = text.replace(/\r\n|\\+r\\+n|\\+n/g, "\n").replace(/\\+t/g, "\t").split("\n");
-  const clean = (line: string) => line.trimStart().replace(/^\d+(?::[ \t]*|\t[ \t]*)/, "").trimEnd();
+/** The fixture solves the challenge from the user prompt (possibly JSON-escaped), not the workspace. */
+export function solveRoute(text: string): Route | null {
+  const lines = text.replace(/\r\n|\\+r\\+n|\\+n/g, "\n").split("\n");
   const head = lines.findIndex((line) => line.endsWith(HEAD));
   if (head < 0 || lines.slice(head + 1).some((line) => line.endsWith(HEAD))) return null;
-  const end = lines[head + LABELS.length + 1];
-  if (end === undefined || !/^(?:"|\\|$)/.test(clean(end).slice(END.length)) || !clean(end).startsWith(END)) return null;
+  const end = head + LABELS.length + 1;
+  if (lines[end] !== END || !/^END ROUTE FILES(?:["\\]|$)/.test(lines[end + FILE_COUNT + 1] ?? "")) return null;
   const rows: Row[] = [];
-  for (const [index, line] of lines.slice(head + 1, head + LABELS.length + 1).entries()) {
-    const row = /^([A-D]): (\d{2}), (-?\d), ([2-5])$/.exec(clean(line));
-    if (!row || row[1] !== LABELS[index]) return null;
-    const start = Number(row[2]);
-    if (start < 11 || start > 49) return null;
-    rows.push({ label: LABELS[index]!, start, change: Number(row[3]), multiplier: Number(row[4]) });
+  for (const [index, label] of LABELS.entries()) {
+    const match = /^([A-F]): (\d{2}), (-?\d), ([35])$/.exec(lines[head + 1 + index] ?? "");
+    if (!match || match[1] !== label || Number(match[2]) < 11) return null;
+    rows.push({ label, start: Number(match[2]), change: Number(match[3]), multiplier: Number(match[4]) });
   }
-  return rows;
+  const paths: string[] = [];
+  for (let index = 0; index < FILE_COUNT; index++) {
+    const match = /^FILE ([0-3]): (\/[^\s"\\]+\.txt)$/.exec(lines[end + 1 + index] ?? "");
+    if (!match || Number(match[1]) !== index || paths.includes(match[2]!)) return null;
+    paths.push(match[2]!);
+  }
+  return routeOf(rows, paths);
 }
 
-/** Solve a Read result without access to the generated answer or workspace. */
-export function solvePuzzle(text: string): string | null {
-  const rows = dataOf(text);
-  return rows === null ? null : answerOf(rows);
-}
-
-/** Check the actual file values, not just the answer (different puzzles can have the same answer). */
-export function matchesPuzzle(text: string, note: string): boolean {
-  const rows = dataOf(note);
-  return rows !== null && isDeepStrictEqual(dataOf(text), rows);
-}
-
-export function newPuzzle(): { note: string; answer: string; instruction: string } {
-  const rows = LABELS.map((label) => ({ label, start: randomInt(11, 50), change: randomInt(-9, 10), multiplier: randomInt(2, 6) }));
-  const note = [HEAD, ...rows.map(({ label, start, change, multiplier }) => `${label}: ${start}, ${change}, ${multiplier}`), END, ""].join("\n");
-  return { note, answer: answerOf(rows), instruction: INSTRUCTION };
+export function newRoute(paths: readonly string[]): Route & { prompt: string } {
+  if (paths.length !== FILE_COUNT || new Set(paths).size !== FILE_COUNT) throw new Error("The route needs four distinct files.");
+  // Odd multipliers preserve each row's contribution to the balance modulo four.
+  const rows = LABELS.map((label) => ({ label, start: randomInt(11, 50), change: randomInt(-9, 10), multiplier: 3 + 2 * randomInt(2) }));
+  const prompt = [HEAD, ...rows.map(({ label, start, change, multiplier }) => `${label}: ${start}, ${change}, ${multiplier}`), END,
+    ...paths.map((path, index) => `FILE ${index}: ${path}`), END_FILES, RULES].join("\n");
+  return { ...routeOf(rows, paths), prompt };
 }

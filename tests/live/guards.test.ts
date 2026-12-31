@@ -641,7 +641,9 @@ test("observing an answer changes none of its bytes, and an observation that fai
       assert.ok(Buffer.concat(received).equals(Buffer.concat(chunks)), name);
     }
     uninstall();
-    assert.equal(own.reasoningReplay("call_a"), replay, name);
+    assert.deepEqual(own.reasoningReplay("call_a"), {
+      replay, issue: replay === "observation_failed" ? "invalid_stream" : null, shape: { blocks: 0, withText: 0, withSignature: 0 },
+    }, name);
     assert.deepEqual(own.reportedCosts, costs, name);
   }
 });

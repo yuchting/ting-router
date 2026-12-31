@@ -52,7 +52,7 @@ In the native matrix, Anthropic models use Messages and OpenAI models use Chat C
 | --- | --- |
 | `--tier basic` | Short replies only: at most 4 DeepSeek or 8 OpenRouter requests. |
 | `--tier cache` | Long-prefix cache cases only: at most 12 DeepSeek or 24 OpenRouter requests. |
-| `--tier reasoning` | Four two-request reasoning puzzle cases per provider, at most 8 requests. |
+| `--tier reasoning` | Four two-request cases per provider: solve the route before the first Read, then check replay. At most 8 requests. |
 | `--tier cross` | Six two-request cross-protocol Combo Read cases per provider, at most 12 requests. |
 | `--tier failover` | Two DeepSeek or three OpenRouter cases, at most 6 or 9 requests plus 2 or 3 unsent local failures. |
 | `--tier full` | The default. All tiers and the original Read cases: 24 DeepSeek or 37 OpenRouter cases, at most 50 or 77 requests plus 2 or 3 unsent local failures. |
@@ -88,7 +88,9 @@ OpenRouter results also show the charge **reported by OpenRouter** in USD, separ
 | `unsupported` | The provider answered with status 404: it does not have this model or endpoint. |
 | `not_run` | The run was interrupted, or the provider had refused the key before. |
 
-The case line, JSONL `reasoningReplay` field, and run totals distinguish `verified`, `not_produced`, and `not_applicable`. `not_produced` means the tool turn was observed with no reasoning and replay was **not verified**. Missing or altered history is `not_replayed` and fails the case. A witness parse error or size limit is `observation_failed`, not evidence of absent reasoning; a tool turn the witness could not observe is `not_observed`.
+The case line, JSONL `reasoningReplay` field, and run totals distinguish `verified`, `not_produced`, and `not_applicable`. `not_produced` means the tool turn was observed with no reasoning and replay was **not verified**. A completed empty block (no text, signature or data) counts toward shape, not as evidence of reasoning. A block containing only a signature or opaque data must still be compared when the protocol supports that trace. Missing or altered history is `not_replayed` and fails the case.
+
+The terminal and JSONL `reasoningObservation` show tool-turn counts of blocks, blocks with text, and blocks with signatures or opaque data. Responses does not count a repeated terminal copy twice; Chat counts the plaintext field, when nonempty, separately from streamed detail blocks. An unknown shape is `null`. An observation issue is reported by a fixed name: `invalid_stream` (parse or size failure), `client_call_missing`, `call_not_observed`, `incomplete_block`, `block_without_trace` (a required trace is missing or only partial), or `unsupported_trace`. These are not evidence of absent reasoning. The observation counts can be partial on a failed stream. No field holds any reasoning, signature or encrypted content.
 
 ## Long-prefix prompt cache cases
 
@@ -103,7 +105,9 @@ The terminal and JSONL show input, cache read and write, output, estimated cost 
 
 ## Reasoning replay
 
-Each case asks the client to Read one file and solve a randomly generated ordering and arithmetic puzzle. The harness verifies the actual tool data, the exact final answer, completion of both requests, and the reasoning replayed in the second outbound request. A completed puzzle with no observed tool-turn reasoning is `reasoning_unverified`, not a replay pass. `reasoning_not_replayed` and `reasoning_observation_failed` are failures.
+The first prompt presents a fresh six-row ordering and arithmetic puzzle. The model must compute a visit order and a running balance, then use the remainder of that balance modulo four to select one of four allow-listed synthetic files **before** its first Read. The final answer combines the order and balance with two random values that appear only in the selected file. The harness checks the selected path, the actual tool data, the exact answer, completion of both requests, and any reasoning replayed in the second outbound request. A wrong synthetic file or wrong final answer is reported as `model_wrong_file` or `model_wrong_answer`, distinct from replay failures.
+
+Solving the puzzle does not guarantee that the provider emits reasoning. A completed puzzle with no observed tool-turn reasoning is `reasoning_unverified`, not a replay pass. `reasoning_not_replayed` and `reasoning_observation_failed` are failures. The plan still assumes 2,500 uncached input tokens per send for these cases; a long replay can exceed that estimate. Request limits, effort and output caps are unchanged.
 
 DeepSeek runs `deepseek-flash` across all four client/format rows: thinking enabled in Chat and Messages, `high` in Responses (also the Chat default with thinking enabled). DeepSeek documents sending prior `reasoning_content` unchanged when Chat tools are present. Messages replays its native `thinking` blocks; Responses replays plaintext `reasoning.content`, not encrypted items or summaries. OpenRouter runs Sonnet 5.6 in both Messages clients and GPT-6.2 Sol in OpenCode Chat and Responses. Both use `medium`, a documented effort above `low` that leaves more of the 4096-token cap for the answer than `high`.
 
@@ -120,7 +124,7 @@ OpenRouter uses Haiku 5.5 for Messages and GPT-6 Luna for Chat and Responses. De
 
 ## Combo failover
 
-A single conversation does two dependent Reads. The gate admits A on turn 1, synthesizes a temporary `injected_failure` **before transmission** for A on turn 2, admits B on that same turn, and admits A again on turn 3. Only the three sends use the provider quota and usage counters. Each send is priced for its actual model. The harness checks a recognized client session, one binding under the same temporary key and Combo, the actual attempt order, regular completion, the tool results, and issuer-bound parts in the observed request bodies. B must receive no opaque history from A; the return to A must contain A's original parts in their original slots and no parts from B. If A produced no opaque part, the result is `opaque_unverified`; both issuers' observed presence is recorded separately.
+A single conversation does two dependent Reads. It solves the same kind of route puzzle before it calls the first Read; the selected file reveals the otherwise unknown path of the second Read. The exact answer combines the route result with hidden values from the second file. The gate admits A on turn 1, synthesizes a temporary `injected_failure` **before transmission** for A on turn 2, admits B on that same turn, and admits A again on turn 3. Only the three sends use the provider quota and usage counters. Each send is priced for its actual model. The harness checks a recognized client session, one binding under the same temporary key and Combo, the actual attempt order, regular completion, the tool results, and issuer-bound parts in the observed request bodies. B must receive no opaque history from A; the return to A must contain A's original parts in their original slots and no parts from B. If A produced no opaque part, the result is `opaque_unverified`; both issuers' observed presence and tool-turn block counts (`failover.thinking.a` and `.b`) are recorded separately. A wrong route or exact answer is reported as a model error, not an opaque replay failure.
 
 | Provider | Format and client | A → B → A |
 | --- | --- | --- |

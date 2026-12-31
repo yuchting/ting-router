@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AttemptRecord } from "../../server/inference/telemetry.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
@@ -14,8 +14,8 @@ import { Gate, type CaseGate, type Transport } from "./gate.ts";
 import { ALIAS, startGateway, type Gateway } from "./gateway.ts";
 import type { Journal } from "./journal.ts";
 import { chained, contractOf, needsReplay, upstreamOf, type CaseSpec, type ClientName, type Json, type Plan } from "./plan.ts";
-import { matchesPuzzle, newPuzzle } from "./puzzle.ts";
-import type { ReasoningReplay } from "./reasoning.ts";
+import { newRoute } from "./puzzle.ts";
+import { missingReasoning, type ReasoningReplay, type ReasoningShape } from "./reasoning.ts";
 import { caseUsage, formatUsage, totalUsage, type UsageReport } from "./usage.ts";
 
 /** What the server says about a failed attempt if the provider was the reason. Nothing that happens here can cause one of these. */
@@ -28,7 +28,7 @@ const TRANSPORT = ["timeout", "connect_timeout", "connect_failed", "connection_f
 type Category =
   | (typeof PROVIDER)[number] | (typeof TRANSPORT)[number] | "none" | "attempt_failed" | "answer_incomplete" | "budget_exhausted" | "request_blocked" | "client_timeout" | "client_failed" | "wrong_protocol" | "tool_not_used" | "tool_result_missing"
   | "reasoning_observation_failed" | "reasoning_not_replayed" | "marker_missing" | "harness_error" | "interrupted" | "access_refused_before" | CacheCategory
-  | "reasoning_unverified" | "opaque_unverified" | "opaque_observation_failed" | "opaque_isolation_failed" | "opaque_recovery_failed" | "failover_route_changed";
+  | "model_wrong_file" | "model_wrong_answer" | "reasoning_unverified" | "opaque_unverified" | "opaque_observation_failed" | "opaque_isolation_failed" | "opaque_recovery_failed" | "failover_route_changed";
 const NON_PASSES = ["client_changed_prefix", "client_cache_markers_missing", "upstream_cache_miss", "cache_unverified"] as const;
 type CacheNonPass = typeof NON_PASSES[number];
 type BacklogNonPass = "reasoning_unverified" | "opaque_unverified";
@@ -84,6 +84,7 @@ export interface RunCasesOptions {
 }
 
 const random = () => randomBytes(5).toString("hex").toUpperCase();
+const formatShape = (shape: ReasoningShape | null) => shape === null ? "shape unknown" : `${shape.blocks} blocks, ${shape.withText} with text, ${shape.withSignature} with signature/data`;
 const REPLAY_LABEL: Record<ReasoningReplay, string> = {
   verified: "reasoning replay verified",
   not_produced: "reasoning replay NOT verified (not produced)",
@@ -118,7 +119,7 @@ export async function runCases(plan: Plan, options: RunCasesOptions): Promise<Su
       const client = clients.get(spec.client)!;
       const reason = signal.aborted ? "interrupted" : stop;
       const { outcome, category, row, usage, reasoningReplay, modelUsage } = reason === null ? await runCase(plan, spec, gate, client, options) : {
-        outcome: "not_run" as const, category: reason, row: { posts: 0, cache: null, cross: null, failover: null, injectedFailures: 0 }, usage: caseUsage(plan.vendor.id, spec.model, 0, []),
+        outcome: "not_run" as const, category: reason, row: { posts: 0, cache: null, cross: null, failover: null, injectedFailures: 0, reasoningObservation: null }, usage: caseUsage(plan.vendor.id, spec.model, 0, []),
         reasoningReplay: needsReplay(spec) ? "not_observed" as const : "not_applicable" as const, modelUsage: [] as [string, UsageReport][],
       };
       for (const [model, report] of modelUsage) byModel.get(model)!.push(report);
@@ -130,8 +131,15 @@ export async function runCases(plan: Plan, options: RunCasesOptions): Promise<Su
       else if (outcome === "reasoning_unverified" || outcome === "opaque_unverified") summary.backlogUnverified![outcome] += 1;
       else summary[outcome === "not_run" ? "notRun" : outcome] += 1;
       say(`${transport.mode === "live" ? "LIVE   " : "FIXTURE"} ${spec.id} ${outcome}${category === "none" || category === outcome ? "" : ` (${category})`}: ${formatUsage(usage, transport.mode)}; ${REPLAY_LABEL[reasoningReplay]}`);
+      if (row.reasoningObservation) {
+        const { issue, shape } = row.reasoningObservation;
+        say(`  Tool-turn reasoning: ${formatShape(shape)}${issue ? `; ${issue}` : ""}.`);
+      }
       if (row.cross) say(`  Translation: ${row.cross.upstreamProtocol}; dropped: ${row.cross.dropped.join(", ") || "none observed"}.`);
-      if (row.failover) say(`  Failover: ${row.injectedFailures} injected_failure (not sent); opaque A ${row.failover.opaque.a}, B ${row.failover.opaque.b}; ${row.failover.opaque.outcome}, ${row.failover.opaque.replay}.`);
+      if (row.failover) {
+        say(`  Failover: ${row.injectedFailures} injected_failure (not sent); opaque A ${row.failover.opaque.a}, B ${row.failover.opaque.b}; ${row.failover.opaque.outcome}, ${row.failover.opaque.replay}.`);
+        say(`  Tool-turn reasoning: A ${formatShape(row.failover.thinking.a)}; B ${formatShape(row.failover.thinking.b)}.`);
+      }
       if (spec.task === "cache" && row.cache) {
         say(`  Case cache read/input: ${formatHitRatio(row.cache.hitRatio)}`);
         for (const { request, usage: own, hitRatio, check } of row.cache.requests as CacheRequest[]) {
@@ -188,36 +196,46 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
   directories.add(root);
   const [state, home] = [join(root, "state"), join(root, "home")];
   for (const path of [state, home]) mkdirSync(path);
-  // The answer is nowhere in the prompt as it has to be given, so that no repetition of the prompt can pass for it.
-  const [left, right] = [random(), random()];
-  const puzzle = spec.task === "reasoning" ? newPuzzle() : null;
-  const marker = puzzle?.answer ?? `${left}-${right}`;
   const isCross = spec.task === "cross";
   const isFailover = spec.task === "failover";
   const isCombo = isCross || isFailover;
-  const isRead = spec.task === "read" || isCross || puzzle !== null;
-  const replay = needsReplay(spec);
   const isCache = spec.task === "cache";
   const isChain = chained(spec);
+  const routed = spec.task === "reasoning" || isFailover;
+  const isRead = spec.task === "read" || isCross || spec.task === "reasoning";
+  const replay = needsReplay(spec);
   const upstream = upstreamOf(spec);
+  const work = workspaceOf(home);
   const expectedPrefix = isCache ? cachePrefix(randomBytes(12).toString("hex")) : "";
-  const parts = `RIGHT: ${right}\nLEFT: ${left}\n`;
-  const next = isChain ? { name: `next-${random()}.txt`, text: parts } : undefined;
-  const nextPath = next ? join(workspaceOf(home), next.name) : null;
-  const note = puzzle?.note ?? (nextPath ? `NEXT: ${nextPath}\n` : isRead ? replay ? parts : `${marker}\n` : null);
-  const useRead = `Use the ${TOOL[spec.client]} tool once to read the file ${join(workspaceOf(home), NOTE)}. `;
+  const names = routed ? Array.from({ length: 4 }, () => `route-${random()}.txt`) : [NOTE];
+  const paths = names.map((name) => join(work, name));
+  const route = routed ? newRoute(paths) : null;
+  const files: { name: string; text: string }[] = [];
+  // Only the matching path's hidden values can complete the answer. Decoys have independent values and, in failover, their own NEXT files.
+  const candidates = names.map((name) => {
+    const [left, right] = [random(), random()];
+    const parts = `RIGHT: ${right}\nLEFT: ${left}\n`;
+    const next = isChain ? `next-${random()}.txt` : null;
+    const nextPath = next ? join(work, next) : null;
+    if (next) files.push({ name: next, text: parts });
+    if (nextPath || isRead) files.push({ name, text: nextPath ? `NEXT: ${nextPath}\n` : replay ? parts : `${left}-${right}\n` });
+    return { left, right, nextPath };
+  });
+  const choice = route?.choice ?? 0;
+  const { left, right, nextPath } = candidates[choice]!;
+  const marker = `${route ? `${route.prefix}-` : ""}${left}-${right}`;
+  const useRead = route ? `${route.prompt}\nUse the ${TOOL[spec.client]} tool once with the selected path. ` : `Use the ${TOOL[spec.client]} tool once to read the file ${paths[0]}. `;
   const joinParts = "Take the value labelled LEFT and then the value labelled RIGHT, preserving every character. Join them with one hyphen and reply with only that result.";
-  const prompt = isChain ? `${isCache ? `${expectedPrefix}Ignore the synthetic text above. ` : ""}${useRead}Wait for its result: it contains a NEXT path. Call the same tool once to read only that path. After the second result, ${joinParts}` : isRead
-    ? useRead + (puzzle?.instruction ?? (replay ? joinParts : "Then reply with only the token that the file contains."))
+  const routeAnswer = "Reply with only the six labels in visit order, a hyphen, the final balance in decimal, a hyphen, the LEFT value, a hyphen, and the RIGHT value. Use no spaces or explanation.";
+  const prompt = isChain ? `${isCache ? `${expectedPrefix}Ignore the synthetic text above. ` : ""}${useRead}Wait for its result: it contains a NEXT path. Call the same tool once to read only that path. After the second result, ${route ? routeAnswer : joinParts}` : isRead
+    ? useRead + (route ? routeAnswer : replay ? joinParts : "Then reply with only the token that the file contains.")
     : `Join these two parts with a hyphen and reply with only the result: "${left}" and "${right}"`;
   const hasResult = (value: unknown): boolean => {
     const text = JSON.stringify(value ?? null);
-    if (puzzle) return matchesPuzzle(text, puzzle.note);
     return replay || isChain ? text.includes(`LEFT: ${left}`) && text.includes(`RIGHT: ${right}`) : text.includes(marker);
   };
   const leakedResult = (value: unknown): boolean => {
     const text = JSON.stringify(value);
-    if (puzzle) return text.includes(marker) || matchesPuzzle(text, puzzle.note);
     return replay || isChain ? text.includes(left) || text.includes(right) : text.includes(marker);
   };
 
@@ -239,7 +257,7 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
   try {
     gateway = await startGateway(plan, spec, transport, state, onAttempt);
     entry = gate.open(spec, () => over.abort(), gateway.markSent, gateway.candidate);
-    ran = await runClient({ client, spec, contract: contractOf(plan.vendor, spec), gateway, directory: home, prompt, note, ...(next ? { next } : {}), timeoutMs: caseTimeoutMs, signal: AbortSignal.any([signal, over.signal]) });
+    ran = await runClient({ client, spec, contract: contractOf(plan.vendor, spec), gateway, directory: home, prompt, files, timeoutMs: caseTimeoutMs, signal: AbortSignal.any([signal, over.signal]) });
     bindings = gateway.sessionBindings();
   } catch {
     // The error could name anything, so only the fact is recorded.
@@ -258,11 +276,22 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
   const seen = ran?.events ? READERS[spec.client](ran.events, spec, client) : null;
   const call = seen?.calls.length === 1 ? seen.calls[0]! : null;
   const [firstRead, secondRead] = seen?.calls ?? [];
+  const readPath = (protocol: Protocol, body: Json | undefined, read?: Call) => {
+    const path = read && replayedPath(protocol, body, read);
+    return path ? resolve(work, path) : null;
+  };
+  const chosen = readPath(spec.protocol, gateway?.inbound[1], firstRead);
+  const chosenNext = isChain ? readPath(spec.protocol, gateway?.inbound[2], secondRead) : null;
+  const isSynthetic = (path: string | null) => path !== null && files.some(({ name }) => path === join(work, name));
+  const wrongFile = !!route && ((isSynthetic(chosen) && chosen !== paths[choice]) || (isChain && isSynthetic(chosenNext) && chosenNext !== nextPath));
+  const rightFiles = !route || (chosen === paths[choice] && (!isChain || chosenNext === nextPath));
+  const pathsSent = !route || (readPath(upstream, bodies[1], firstRead) === paths[choice] && (!isChain || readPath(upstream, bodies[2], secondRead) === nextPath));
   const pointsToNext = (value: unknown) => nextPath !== null && JSON.stringify(value ?? null).includes(`NEXT: ${nextPath}`);
   const chainSent = isChain && firstRead && secondRead && bodies.length === 3 &&
     !JSON.stringify(bodies[0]).includes(nextPath!) && !bodies.slice(0, 2).some(leakedResult) &&
     returnsResult(upstream, bodies[1]!, firstRead, pointsToNext) && returnsResult(upstream, bodies[2]!, secondRead, hasResult);
-  const reasoningReplay = entry?.reasoningReplay(call?.id ?? null) ?? (replay ? "not_observed" : "not_applicable");
+  const callId = call?.id ?? null;
+  const { replay: reasoningReplay, ...reasoningObservation } = entry?.reasoningReplay(callId) ?? missingReasoning(replay, callId);
   const actual = attempts.filter((attempt) => !isInjected(attempt, entry));
   const crossInbound = gateway?.inbound[1];
   const cross = isCross ? { upstreamProtocol: upstream, dropped: witnessCrossDrops(spec.protocol, upstream, (gateway?.inbound ?? []).filter((body): body is Json => body !== undefined), bodies) } : null;
@@ -282,12 +311,12 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
     protocol: requests.length > 0 && requests.every(({ protocol, stream, alias, route }) => protocol === spec.protocol && stream && alias === ALIAS && route?.kind === (isCombo ? "combo" : "model")) && actual.every(({ format }) => format === upstream),
     answersComplete: actual.length > 0 && actual.every(({ outcome, contacted }) => outcome === "completed" && contacted) && requests.every(({ outcome }) => outcome === "completed"),
     requestCount: refused.length === 0 && [posts, requests.length, actual.length].every((count) => count === spec.maxPosts) && (!isFailover || !!injected),
-    toolUsed: isChain ? seen?.calls.length === 2 && seen.calls.every(({ name, succeeded }) => name === TOOL[spec.client] && succeeded) && pointsToNext(firstRead?.output) && hasResult(secondRead?.output) :
-      isRead ? call !== null && call.name === TOOL[spec.client] && call.succeeded && hasResult(call.output) : seen?.calls.length === 0,
-    toolResultSent: isChain ? !!chainSent : isRead ? call !== null && bodies.length === 2 && !leakedResult(bodies[0]) &&
-      returnsResult(upstream, bodies[1]!, call, hasResult) && (!isCross || (crossInbound !== undefined && returnsResult(spec.protocol, crossInbound, call, hasResult))) : bodies.length === 1 && !leakedResult(bodies[0]),
+    toolUsed: rightFiles && (isChain ? seen?.calls.length === 2 && seen.calls.every(({ name, succeeded }) => name === TOOL[spec.client] && succeeded) && pointsToNext(firstRead?.output) && hasResult(secondRead?.output) :
+      isRead ? call !== null && call.name === TOOL[spec.client] && call.succeeded && hasResult(call.output) : seen?.calls.length === 0),
+    toolResultSent: pathsSent && (isChain ? !!chainSent : isRead ? call !== null && bodies.length === 2 && !leakedResult(bodies[0]) &&
+      returnsResult(upstream, bodies[1]!, call, hasResult) && (!isCross || (crossInbound !== undefined && returnsResult(spec.protocol, crossInbound, call, hasResult))) : bodies.length === 1 && !leakedResult(bodies[0])),
     reasoningReplayed: reasoningReplay === "verified" ? true : reasoningReplay === "not_replayed" ? false : null,
-    marker: puzzle ? seen?.text.trim() === marker : seen?.text.includes(marker) === true,
+    marker: route ? seen?.text.trim() === marker : seen?.text.includes(marker) === true,
   };
   const backupModel = spec.backupModel;
   const modelUsage: [string, UsageReport][] = [];
@@ -314,16 +343,17 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
     hitRatio: hitRatio(usage), checks: cacheWitness,
     requests: requestsUsage.map((usage, index): CacheRequest => ({ request: index + 1, usage, hitRatio: hitRatio(usage), check: cacheWitness[index - 1] ?? null })),
   } : null;
-  const baseCategory = isBroken ? "harness_error" : signal.aborted ? "interrupted" : judge(checks, actual, refused, ran, first, reasoningReplay);
+  const baseCategory = isBroken ? "harness_error" : signal.aborted ? "interrupted" : judge(checks, actual, refused, ran, first, reasoningReplay, route !== null, wrongFile);
   const opaqueCategories = { verified: "none", not_produced: "opaque_unverified", observation_failed: "opaque_observation_failed", isolation_failed: "opaque_isolation_failed", recovery_failed: "opaque_recovery_failed" } as const;
   const category: Category = baseCategory !== "none" ? baseCategory : isCache ? cacheCategory(cacheWitness) :
-    isFailover ? sequence ? opaqueCategories[opaque.outcome] : "failover_route_changed" : puzzle && reasoningReplay === "not_produced" ? "reasoning_unverified" : "none";
+    isFailover ? sequence ? opaqueCategories[opaque.outcome] : "failover_route_changed" : route && reasoningReplay === "not_produced" ? "reasoning_unverified" : "none";
   const outcome: Outcome = category === "none" ? "passed" : category === "provider_not_found" ? "unsupported" : nonPass(category) || category === "reasoning_unverified" || category === "opaque_unverified" ? category : "failed";
   return {
     outcome, category, reasoningReplay, usage, modelUsage,
     row: { posts, blocked: refused.length, blockedFor: [...new Set(refused)], latencyMs, clientOutsideAttempts: ran?.outside ?? null, clientLeftovers: ran?.leftovers ?? null, checks,
       answers: attempts.slice(0, spec.maxPosts + Number(isFailover)).map((attempt) => isInjected(attempt, entry) ? { outcome: "injected_failure" } : describe(attempt, attempt.position === 1 && backupModel ? backupModel : spec.model)),
-      ...(cache ? { cache } : {}), ...(cross ? { cross } : {}), ...(isFailover ? { injectedFailures: Number(!!entry?.injected), failover: { sequence, session, opaque } } : {}),
+      ...(replay ? { reasoningObservation } : {}), ...(cache ? { cache } : {}), ...(cross ? { cross } : {}),
+      ...(isFailover ? { injectedFailures: Number(!!entry?.injected), failover: { sequence, session, opaque, thinking: { a: entry?.thinkingShape(0) ?? null, b: entry?.thinkingShape(1) ?? null } } } : {}),
     },
   };
 }
@@ -333,7 +363,7 @@ function isInjected(record: AttemptRecord, entry: CaseGate | null): boolean {
 }
 
 /** The first cause, not its consequences: the end of a case cancels whatever still runs. */
-function judge(checks: Checks, attempts: readonly AttemptRecord[], refused: readonly string[], ran: Ran | null, first: AttemptRecord | null, reasoningReplay: ReasoningReplay): Category {
+function judge(checks: Checks, attempts: readonly AttemptRecord[], refused: readonly string[], ran: Ran | null, first: AttemptRecord | null, reasoningReplay: ReasoningReplay, routed: boolean, wrongFile: boolean): Category {
   const codeOf = (known: readonly Category[], attempt: AttemptRecord | null | undefined) => known.find((code) => code === attempt?.failure?.code);
   if (attempts.some(({ outcome }) => outcome === "incomplete")) return "answer_incomplete";
   const reported = attempts.map((attempt) => codeOf(PROVIDER, attempt)).find((code) => code !== undefined);
@@ -345,8 +375,10 @@ function judge(checks: Checks, attempts: readonly AttemptRecord[], refused: read
   if (refused.length > 0) return refused.every((reason) => reason === "case_budget" || reason === "run_budget") ? "budget_exhausted" : "request_blocked";
   if (first) return "attempt_failed";
   if (!checks.protocol && attempts.length > 0) return "wrong_protocol";
+  if (wrongFile) return "model_wrong_file";
   if (!checks.toolUsed) return "tool_not_used";
   if (!checks.toolResultSent) return "tool_result_missing";
+  if (routed && checks.clientFinished && checks.answersComplete && checks.requestCount && !checks.marker) return "model_wrong_answer";
   if (reasoningReplay === "observation_failed" || reasoningReplay === "not_observed") return "reasoning_observation_failed";
   if (reasoningReplay === "not_replayed") return "reasoning_not_replayed";
   if (!checks.marker) return "marker_missing";
@@ -404,6 +436,27 @@ const READERS: Record<ClientName, (events: Json[], spec: CaseSpec, client: Clien
     };
   },
 };
+
+/** Check which file the client chose using its actual echoed call, not by parsing display text. */
+function replayedPath(protocol: Protocol, body: Json | undefined, { id, name }: Call): string | null {
+  const entries = (body?.messages ?? body?.input ?? []) as Json[];
+  const tool = (body?.tools as Json[] | undefined)?.[0];
+  const schema = protocol === "openai-chat" ? tool?.function?.parameters : tool?.input_schema ?? tool?.parameters;
+  const field: unknown = schema?.required?.[0];
+  if (typeof field !== "string") return null;
+  let input: Json | undefined;
+  if (protocol === "anthropic-messages") {
+    input = entries.filter((entry) => entry.role === "assistant" && Array.isArray(entry.content)).flatMap((entry) => entry.content as Json[])
+      .find((own) => own.type === "tool_use" && own.id === id && own.name === name)?.input as Json | undefined;
+  } else {
+    const args: unknown = protocol === "openai-chat" ? entries.filter((entry) => entry.role === "assistant" && Array.isArray(entry.tool_calls))
+      .flatMap((entry) => entry.tool_calls as Json[]).find((own) => own.id === id && own.function?.name === name)?.function?.arguments
+      : entries.find((own) => own.type === "function_call" && own.call_id === id && own.name === name)?.arguments;
+    if (typeof args !== "string") return null;
+    try { input = JSON.parse(args) as Json; } catch { return null; }
+  }
+  return typeof input?.[field] === "string" ? input[field] : null;
+}
 
 /** The second request has the call as one of the assistant, and right after it the result in the role for results. */
 function returnsResult(protocol: Protocol, body: Json, { id, name }: Call, holds: (value: unknown) => boolean): boolean {

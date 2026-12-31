@@ -40,7 +40,7 @@ export async function startGateway(plan: Plan, spec: CaseSpec, transport: Transp
   const inbound: (Json | undefined)[] = [];
   const admittedTraces: (string | null)[] = [];
   const combo = spec.task === "cross" || spec.task === "failover";
-  const captureBodies = combo || spec.task === "cache";
+  const captureBodies = combo || spec.task === "cache" || spec.task === "reasoning";
   let pending: (Candidate & { original: Json | undefined }) | null = null;
   const markSent = (sentAt: number) => {
     if (pending) sentAtByTrace.set(pending.traceId, sentAt);

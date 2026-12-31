@@ -8,7 +8,8 @@ const event = (json: unknown) => `data: ${JSON.stringify(json)}\n\n`;
 const observe = (...args: ConstructorParameters<typeof ReasoningWitness>) => {
   const reasoning = new ReasoningWitness(...args);
   const stream = new StreamWitness((frame) => reasoning.observe(frame));
-  return { feed: (text: string) => stream.feed(Buffer.from(text)), stream, result: (...args: Parameters<ReasoningWitness["replayed"]>) => stream.failed ? "observation_failed" : reasoning.replayed(...args) };
+  const inspect = (body: object, id: string | null) => reasoning.inspect(body, id, stream.failed);
+  return { feed: (text: string) => stream.feed(Buffer.from(text)), stream, inspect, result: (body: object, id: string) => inspect(body, id).replay };
 };
 
 test("Messages requires the ordered thinking content and signature before the matching tool use", () => {
@@ -190,17 +191,19 @@ test("DeepSeek Responses requires native reasoning text as content, not an item 
   assert.equal(check({ ...reasoning, encrypted_content: "synthetic" }), "not_replayed");
 });
 
-test("an item ID or unsupported encrypted-only item is not evidence of native Responses replay", () => {
+test("an empty Responses item is not reasoning; unsupported encrypted history is an observation failure", () => {
   const call = { type: "function_call", call_id: "call_a" };
   for (const proof of [observe("openai-responses", "deepseek"), observe("openai-responses")]) {
     const item = { type: "reasoning", id: "rs_a", content: [], summary: [] };
     for (const body of [item, call]) proof.feed(event({ type: "response.output_item.done", item: body }));
-    assert.equal(proof.result({ input: [item, call] }, call.call_id), "observation_failed");
+    assert.equal(proof.result({ input: [item, call] }, call.call_id), "not_produced");
   }
   const proof = observe("openai-responses", "deepseek");
   const item = { type: "reasoning", id: "rs_a", encrypted_content: "synthetic" };
   for (const body of [item, call]) proof.feed(event({ type: "response.output_item.done", item: body }));
-  assert.equal(proof.result({ input: [item, call] }, call.call_id), "observation_failed");
+  assert.deepEqual(proof.inspect({ input: [item, call] }, call.call_id), {
+    replay: "observation_failed", issue: "unsupported_trace", shape: { blocks: 1, withText: 0, withSignature: 1 },
+  });
 });
 
 test("a native Responses text delta without a completed reasoning item is not silently counted absent", () => {
@@ -211,12 +214,61 @@ test("a native Responses text delta without a completed reasoning item is not si
   assert.equal(proof.result({ input: [call] }, call.call_id), "observation_failed");
 });
 
+test("empty Messages blocks are not produced; signature-only and redacted blocks must replay", () => {
+  const call = { type: "tool_use", id: "call_a" };
+  const empty = { type: "thinking", thinking: "", signature: "" };
+  const withSignature = { ...empty, signature: "synthetic" };
+  const redacted = { type: "redacted_thinking", data: "synthetic" };
+  for (const vendor of ["deepseek", "openrouter"] as const) {
+    for (const [block, absent] of [[empty, true], [withSignature, false], [redacted, false]] as const) {
+      const proof = observe("anthropic-messages", vendor);
+      for (const [index, content_block] of [block, call].entries()) {
+        proof.feed(event({ type: "content_block_start", index, content_block }));
+        proof.feed(event({ type: "content_block_stop", index }));
+      }
+      const check = (...content: unknown[]) => proof.result({ messages: [{ role: "assistant", content }] }, call.id);
+      assert.equal(check(call), absent ? "not_produced" : "not_replayed");
+      assert.equal(check(block, call), absent ? "not_produced" : "verified");
+      assert.equal(check(empty, call), absent ? "not_produced" : "not_replayed");
+    }
+  }
+});
+
+test("empty Chat detail metadata is not produced but signature-only details must replay", () => {
+  const calls = [{ id: "call_a" }];
+  const empty = { type: "reasoning.text", id: "rs_a", index: 0, text: "", signature: null };
+  for (const signature of [null, "synthetic"]) {
+    const proof = observe("openai-chat");
+    const detail = { ...empty, signature };
+    for (const delta of [{ reasoning: "", reasoning_details: [detail] }, { tool_calls: calls }]) proof.feed(event({ choices: [{ index: 0, delta }] }));
+    const check = (reasoning_details: unknown[]) => proof.result({ messages: [{ role: "assistant", tool_calls: calls, reasoning_details }] }, "call_a");
+    assert.equal(check([]), signature ? "not_replayed" : "not_produced");
+    assert.equal(check([detail]), signature ? "verified" : "not_produced");
+  }
+});
+
+test("Messages diagnostics distinguish incomplete, unsigned and unseen tool turns", () => {
+  const proof = observe("anthropic-messages");
+  const id = "call_a";
+  const thinking = { type: "thinking", thinking: "synthetic" };
+  const shape = { blocks: 1, withText: 1, withSignature: 0 };
+  proof.feed(event({ type: "content_block_start", index: 0, content_block: thinking }));
+  assert.deepEqual(proof.inspect({}, id), { replay: "observation_failed", issue: "incomplete_block", shape });
+  proof.feed(event({ type: "content_block_stop", index: 0 }));
+  assert.deepEqual(proof.inspect({}, id), { replay: "observation_failed", issue: "call_not_observed", shape });
+  proof.feed(event({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id } }));
+  assert.deepEqual(proof.inspect({}, id), { replay: "observation_failed", issue: "block_without_trace", shape });
+  assert.deepEqual(proof.inspect({}, null), { replay: "not_observed", issue: "client_call_missing", shape });
+});
+
 test("malformed JSON, invalid UTF-8 and the witness size limit never count as no reasoning", () => {
   const call = { type: "function_call", call_id: "call_a" };
   for (const broken of [Buffer.from("data: {oops}\n\n"), Buffer.from([0xff]), Buffer.alloc(2 * 1024 * 1024 + 1)]) {
     const proof = observe("openai-responses");
     proof.feed(event({ type: "response.output_item.done", item: call }));
     proof.stream.feed(broken);
-    assert.equal(proof.result({ input: [call] }, "call_a"), "observation_failed");
+    assert.deepEqual(proof.inspect({ input: [call] }, call.call_id), {
+      replay: "observation_failed", issue: "invalid_stream", shape: { blocks: 0, withText: 0, withSignature: 0 },
+    });
   }
 });

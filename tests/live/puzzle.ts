@@ -74,6 +74,16 @@ export function diagnoseAnswer(text: string, expected: string): AnswerDiagnosis 
   return { format, exactWithExtras: !exact && containsExact, matches: { order: !!order, balance: !!balance, left: !!left, right: !!right } };
 }
 
+/** Unlike substring diagnostics, this needs two complete, adjacent values in order. */
+export function matchesToolValues(text: string, left: string, right: string): boolean {
+  let previous: string | undefined;
+  for (const [word] of text.matchAll(/[\p{L}\p{N}]+/gu)) {
+    if (previous === left && word === right) return true;
+    previous = word;
+  }
+  return false;
+}
+
 export function newRoute(paths: readonly string[]): Route & { prompt: string } {
   if (paths.length !== FILE_COUNT || new Set(paths).size !== FILE_COUNT) throw new Error("The route needs four distinct files.");
   // Odd multipliers preserve each row's contribution to the balance modulo four.

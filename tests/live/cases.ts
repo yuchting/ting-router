@@ -14,8 +14,8 @@ import { Gate, type CaseGate, type Transport } from "./gate.ts";
 import { ALIAS, startGateway, type Gateway } from "./gateway.ts";
 import type { Journal } from "./journal.ts";
 import { chained, contractOf, needsReplay, upstreamOf, type CaseSpec, type ClientName, type Json, type Plan } from "./plan.ts";
-import { diagnoseAnswer, newRoute, type AnswerDiagnosis } from "./puzzle.ts";
-import { missingReasoning, type ReasoningReplay, type ReasoningShape } from "./reasoning.ts";
+import { diagnoseAnswer, matchesToolValues, newRoute, type AnswerDiagnosis } from "./puzzle.ts";
+import { assessReplay, missingReasoning, type ReasoningReplay, type ReasoningShape } from "./reasoning.ts";
 import { caseUsage, formatUsage, totalUsage, type UsageReport } from "./usage.ts";
 
 /** What the server says about a failed attempt if the provider was the reason. Nothing that happens here can cause one of these. */
@@ -27,13 +27,16 @@ const PROVIDER = [
 const TRANSPORT = ["timeout", "connect_timeout", "connect_failed", "connection_failed", "dns_failed", "tls_failed"] as const;
 type Category =
   | (typeof PROVIDER)[number] | (typeof TRANSPORT)[number] | "none" | "attempt_failed" | "answer_incomplete" | "budget_exhausted" | "request_blocked" | "client_timeout" | "client_failed" | "wrong_protocol" | "tool_not_used" | "tool_result_missing"
-  | "reasoning_observation_failed" | "reasoning_not_replayed" | "marker_missing" | "harness_error" | "interrupted" | "access_refused_before" | CacheCategory
-  | "model_wrong_file" | "model_wrong_answer" | "reasoning_unverified" | "opaque_unverified" | "opaque_observation_failed" | "opaque_isolation_failed" | "opaque_recovery_failed" | "failover_route_changed";
+  | "reasoning_observation_failed" | "reasoning_not_replayed" | "reasoning_gateway_changed" | "marker_missing" | "harness_error" | "interrupted" | "access_refused_before" | CacheCategory
+  | "model_wrong_file" | NonBlocking | "reasoning_unverified" | "opaque_unverified" | "opaque_observation_failed" | "opaque_isolation_failed" | "opaque_recovery_failed" | "failover_route_changed";
 const NON_PASSES = ["client_changed_prefix", "client_cache_markers_missing", "upstream_cache_miss", "cache_unverified"] as const;
 type CacheNonPass = typeof NON_PASSES[number];
 type BacklogNonPass = "reasoning_unverified" | "opaque_unverified";
-type Outcome = "passed" | "failed" | "unsupported" | "not_run" | CacheNonPass | BacklogNonPass;
+const NON_BLOCKING = ["model_wrong_answer", "known_client_limitation"] as const;
+type NonBlocking = typeof NON_BLOCKING[number];
+type Outcome = "passed" | "failed" | "unsupported" | "not_run" | CacheNonPass | BacklogNonPass | NonBlocking;
 
+const isNonBlocking = (outcome: Outcome | Category): outcome is NonBlocking => NON_BLOCKING.some((name) => name === outcome);
 const nonPass = (category: Category | Outcome): category is CacheNonPass => NON_PASSES.some((name) => name === category);
 
 /** Each has to be true. One that could not be judged is false. */
@@ -70,6 +73,7 @@ export interface Summary {
   notRun: number;
   posts: number;
   injectedFailures?: number;
+  nonBlocking?: Record<NonBlocking, number>;
   backlogUnverified?: Record<BacklogNonPass, number>;
   cache?: Record<CacheNonPass, number>;
 }
@@ -105,7 +109,7 @@ process.on("exit", () => directories.forEach((path) => rmSync(path, { recursive:
 export async function runCases(plan: Plan, options: RunCasesOptions): Promise<Summary> {
   const { transport, clients, journal, signal, say } = options;
   const gate = new Gate(plan, transport);
-  const summary: Summary = { passed: 0, failed: 0, unsupported: 0, notRun: 0, posts: 0 };
+  const summary: Summary = { passed: 0, failed: 0, unsupported: 0, notRun: 0, posts: 0, nonBlocking: { model_wrong_answer: 0, known_client_limitation: 0 } };
   const replayTotals: Record<ReasoningReplay, number> = { verified: 0, not_produced: 0, not_replayed: 0, observation_failed: 0, not_observed: 0, not_applicable: 0 };
   const head = { mode: transport.mode, provider: plan.vendor.id };
   const byModel = new Map([...new Set(plan.cases.flatMap(({ model, backupModel }) => backupModel ? [model, backupModel] : [model]))].map((model) => [model, [] as UsageReport[]]));
@@ -123,18 +127,21 @@ export async function runCases(plan: Plan, options: RunCasesOptions): Promise<Su
       const client = clients.get(spec.client)!;
       const reason = signal.aborted ? "interrupted" : stop;
       const { outcome, category, row, usage, reasoningReplay, modelUsage } = reason === null ? await runCase(plan, spec, gate, client, options) : {
-        outcome: "not_run" as const, category: reason, row: { posts: 0, cache: null, cross: null, failover: null, injectedFailures: 0, reasoningObservation: null, routedAnswer: null }, usage: caseUsage(plan.vendor.id, spec.model, 0, []),
+        outcome: "not_run" as const, category: reason, row: { posts: 0, cache: null, cross: null, failover: null, injectedFailures: 0, reasoningObservation: null, routedAnswer: null, reasoningBoundary: null }, usage: caseUsage(plan.vendor.id, spec.model, 0, []),
         reasoningReplay: needsReplay(spec) ? "not_observed" as const : "not_applicable" as const, modelUsage: [] as [string, UsageReport][],
       };
       for (const [model, report] of modelUsage) byModel.get(model)!.push(report);
       replayTotals[reasoningReplay] += 1;
       const isClean = journal.write({ type: "case", ...head, model: spec.model, case: spec.id, client: client.name, clientVersion: client.version, clientTested: client.isTested, protocol: spec.protocol, outcome, category, maxPosts: spec.maxPosts, ...row, reasoningReplay, usage });
-      if (spec.task === "cache" && outcome !== "reasoning_unverified" && outcome !== "opaque_unverified") cacheByModel.get(spec.model)![isClean ? outcome : "failed"] += 1;
+      if (spec.task === "cache" && !isNonBlocking(outcome) && outcome !== "reasoning_unverified" && outcome !== "opaque_unverified") cacheByModel.get(spec.model)![isClean ? outcome : "failed"] += 1;
       if (!isClean) summary.failed += 1;
+      else if (isNonBlocking(outcome)) summary.nonBlocking![outcome] += 1;
       else if (nonPass(outcome)) summary.cache![outcome] += 1;
       else if (outcome === "reasoning_unverified" || outcome === "opaque_unverified") summary.backlogUnverified![outcome] += 1;
       else summary[outcome === "not_run" ? "notRun" : outcome] += 1;
-      say(`${transport.mode === "live" ? "LIVE   " : "FIXTURE"} ${spec.id} ${outcome}${category === "none" || category === outcome ? "" : ` (${category})`}: ${formatUsage(usage, transport.mode)}; ${REPLAY_LABEL[reasoningReplay]}`);
+      const boundary = row.reasoningBoundary ? `; continuation boundary ${row.reasoningBoundary}` : "";
+      const opaque = row.failover ? `; opaque ${row.failover.opaque.outcome}` : "";
+      say(`${transport.mode === "live" ? "LIVE   " : "FIXTURE"} ${spec.id} ${outcome}${category === "none" || category === outcome ? "" : ` (${category})`}: ${formatUsage(usage, transport.mode)}; ${REPLAY_LABEL[reasoningReplay]}${boundary}${opaque}`);
       if (row.routedAnswer) say(`  ${formatAnswer(row.routedAnswer)}`);
       if (row.reasoningObservation) {
         const { issue, shape } = row.reasoningObservation;
@@ -163,6 +170,7 @@ export async function runCases(plan: Plan, options: RunCasesOptions): Promise<Su
     uninstall();
     summary.posts = gate.posts;
     if (plan.maxInjections) summary.injectedFailures = gate.injections;
+    say(`Non-blocking outcomes (not passed; do not by themselves make exit status 1): ${summary.nonBlocking!.model_wrong_answer} model wrong answer, ${summary.nonBlocking!.known_client_limitation} known client limitation.`);
     if (summary.backlogUnverified) say(`Unverified backlog cases: ${summary.backlogUnverified.reasoning_unverified} reasoning, ${summary.backlogUnverified.opaque_unverified} opaque failover.`);
     const models = [...byModel].map(([model, reports]) => ({ model, usage: totalUsage(plan.vendor.id, reports) }));
     for (const row of models) {
@@ -293,9 +301,15 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
   const rightFiles = !route || (chosen === paths[choice] && (!isChain || chosenNext === nextPath));
   const pathsSent = !route || (readPath(upstream, bodies[1], firstRead) === paths[choice] && (!isChain || readPath(upstream, bodies[2], secondRead) === nextPath));
   const pointsToNext = (value: unknown) => nextPath !== null && JSON.stringify(value ?? null).includes(`NEXT: ${nextPath}`);
+  const toolResultSent = (index: number, read: Call, holds: (value: unknown) => boolean) => {
+    const sent = bodies[index];
+    const original = gateway?.inbound[index];
+    return sent !== undefined && returnsResult(upstream, sent, read, (value) => holds(value) &&
+      (!route || (original !== undefined && returnsResult(spec.protocol, original, read, (before) => isDeepStrictEqual(before, value)))));
+  };
   const chainSent = isChain && firstRead && secondRead && bodies.length === 3 &&
     !JSON.stringify(bodies[0]).includes(nextPath!) && !bodies.slice(0, 2).some(leakedResult) &&
-    returnsResult(upstream, bodies[1]!, firstRead, pointsToNext) && returnsResult(upstream, bodies[2]!, secondRead, hasResult);
+    toolResultSent(1, firstRead, pointsToNext) && toolResultSent(2, secondRead, hasResult);
   const callId = call?.id ?? null;
   const { replay: reasoningReplay, ...reasoningObservation } = entry?.reasoningReplay(callId) ?? missingReasoning(replay, callId);
   const actual = attempts.filter((attempt) => !isInjected(attempt, entry));
@@ -320,7 +334,7 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
     toolUsed: rightFiles && (isChain ? seen?.calls.length === 2 && seen.calls.every(({ name, succeeded }) => name === TOOL[spec.client] && succeeded) && pointsToNext(firstRead?.output) && hasResult(secondRead?.output) :
       isRead ? call !== null && call.name === TOOL[spec.client] && call.succeeded && hasResult(call.output) : seen?.calls.length === 0),
     toolResultSent: pathsSent && (isChain ? !!chainSent : isRead ? call !== null && bodies.length === 2 && !leakedResult(bodies[0]) &&
-      returnsResult(upstream, bodies[1]!, call, hasResult) && (!isCross || (crossInbound !== undefined && returnsResult(spec.protocol, crossInbound, call, hasResult))) : bodies.length === 1 && !leakedResult(bodies[0])),
+      toolResultSent(1, call, hasResult) && (!isCross || (crossInbound !== undefined && returnsResult(spec.protocol, crossInbound, call, hasResult))) : bodies.length === 1 && !leakedResult(bodies[0])),
     reasoningReplayed: reasoningReplay === "verified" ? true : reasoningReplay === "not_replayed" ? false : null,
     marker: route ? routedAnswer !== null && routedAnswer.format !== "other" : seen?.text.includes(marker) === true,
   };
@@ -349,14 +363,40 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
     hitRatio: hitRatio(usage), checks: cacheWitness,
     requests: requestsUsage.map((usage, index): CacheRequest => ({ request: index + 1, usage, hitRatio: hitRatio(usage), check: cacheWitness[index - 1] ?? null })),
   } : null;
-  const baseCategory = isBroken ? "harness_error" : signal.aborted ? "interrupted" : judge(checks, actual, refused, ran, first, reasoningReplay, route !== null, wrongFile);
+  const { boundary: reasoningBoundary, category: reasoningCategory } = assessReplay(plan.vendor.id, spec, reasoningReplay, callId, gateway?.inbound[1], bodies[1]);
+  const answerOther = route !== null && routedAnswer !== null && routedAnswer.format === "other";
+  const answerExact = route ? !answerOther && routedAnswer !== null : checks.marker;
+  const toolResultValues = seen !== null && routedAnswer?.matches.left === true && routedAnswer.matches.right && matchesToolValues(seen.text, left, right);
+  // Answer classification never bypasses routing, tool-result, replay, opaque or client checks.
+  const baseCategory = isBroken ? "harness_error" : signal.aborted ? "interrupted" : judgeChecks(checks, actual, refused, ran, first, wrongFile);
   const opaqueCategories = { verified: "none", not_produced: "opaque_unverified", observation_failed: "opaque_observation_failed", isolation_failed: "opaque_isolation_failed", recovery_failed: "opaque_recovery_failed" } as const;
-  const category: Category = baseCategory !== "none" ? baseCategory : isCache ? cacheCategory(cacheWitness) :
-    isFailover ? sequence ? opaqueCategories[opaque.outcome] : "failover_route_changed" : route && reasoningReplay === "not_produced" ? "reasoning_unverified" : "none";
-  const outcome: Outcome = category === "none" ? "passed" : category === "provider_not_found" ? "unsupported" : nonPass(category) || category === "reasoning_unverified" || category === "opaque_unverified" ? category : "failed";
+  let category: Category = baseCategory;
+  if (category === "none" && isCache) category = cacheCategory(cacheWitness);
+  if (category === "none" && isFailover) {
+    if (!sequence) category = "failover_route_changed";
+    else if (opaque.outcome !== "verified") category = opaqueCategories[opaque.outcome];
+    else if (answerOther) category = "model_wrong_answer";
+    else if (!answerExact) category = "marker_missing";
+  } else if (category === "none" && route) {
+    if (reasoningCategory === "known_client_limitation") category = answerExact ? "known_client_limitation" : "reasoning_not_replayed";
+    else if (reasoningCategory) category = reasoningCategory;
+    else if (reasoningReplay === "not_produced") category = "reasoning_unverified";
+    else if (reasoningReplay === "verified") category = answerOther ? "model_wrong_answer" : answerExact ? "none" : "marker_missing";
+    else category = "reasoning_not_replayed";
+  } else if (category === "none" && !route) {
+    if (reasoningCategory) category = reasoningCategory;
+    else if (!checks.marker) category = "marker_missing";
+  }
+  const outcome: Outcome = category === "none" ? "passed"
+    : category === "provider_not_found" ? "unsupported"
+    : category === "model_wrong_answer" ? (toolResultValues ? "model_wrong_answer" : "failed")
+    : category === "known_client_limitation" ? "known_client_limitation"
+    : category === "reasoning_unverified" ? (answerOther ? "failed" : "reasoning_unverified")
+    : category === "opaque_unverified" ? (answerOther ? "failed" : "opaque_unverified")
+    : nonPass(category) ? category : "failed";
   return {
     outcome, category, reasoningReplay, usage, modelUsage,
-    row: { posts, blocked: refused.length, blockedFor: [...new Set(refused)], latencyMs, clientOutsideAttempts: ran?.outside ?? null, clientLeftovers: ran?.leftovers ?? null, checks,
+    row: { ...(reasoningBoundary ? { reasoningBoundary } : {}), posts, blocked: refused.length, blockedFor: [...new Set(refused)], latencyMs, clientOutsideAttempts: ran?.outside ?? null, clientLeftovers: ran?.leftovers ?? null, checks,
       answers: attempts.slice(0, spec.maxPosts + Number(isFailover)).map((attempt) => isInjected(attempt, entry) ? { outcome: "injected_failure" } : describe(attempt, attempt.position === 1 && backupModel ? backupModel : spec.model)),
       ...(route ? { routedAnswer } : {}), ...(replay ? { reasoningObservation } : {}), ...(cache ? { cache } : {}), ...(cross ? { cross } : {}),
       ...(isFailover ? { injectedFailures: Number(!!entry?.injected), failover: { sequence, session, opaque, thinking: { a: entry?.thinkingShape(0) ?? null, b: entry?.thinkingShape(1) ?? null } } } : {}),
@@ -369,7 +409,7 @@ function isInjected(record: AttemptRecord, entry: CaseGate | null): boolean {
 }
 
 /** The first cause, not its consequences: the end of a case cancels whatever still runs. */
-function judge(checks: Checks, attempts: readonly AttemptRecord[], refused: readonly string[], ran: Ran | null, first: AttemptRecord | null, reasoningReplay: ReasoningReplay, routed: boolean, wrongFile: boolean): Category {
+function judgeChecks(checks: Checks, attempts: readonly AttemptRecord[], refused: readonly string[], ran: Ran | null, first: AttemptRecord | null, wrongFile: boolean): Category {
   const codeOf = (known: readonly Category[], attempt: AttemptRecord | null | undefined) => known.find((code) => code === attempt?.failure?.code);
   if (attempts.some(({ outcome }) => outcome === "incomplete")) return "answer_incomplete";
   const reported = attempts.map((attempt) => codeOf(PROVIDER, attempt)).find((code) => code !== undefined);
@@ -384,11 +424,9 @@ function judge(checks: Checks, attempts: readonly AttemptRecord[], refused: read
   if (wrongFile) return "model_wrong_file";
   if (!checks.toolUsed) return "tool_not_used";
   if (!checks.toolResultSent) return "tool_result_missing";
-  if (routed && checks.clientFinished && checks.answersComplete && checks.requestCount && !checks.marker) return "model_wrong_answer";
-  if (reasoningReplay === "observation_failed" || reasoningReplay === "not_observed") return "reasoning_observation_failed";
-  if (reasoningReplay === "not_replayed") return "reasoning_not_replayed";
-  if (!checks.marker) return "marker_missing";
-  return Object.values(checks).includes(false) ? "client_failed" : "none";
+  if (!checks.clientFinished || !checks.answersComplete || !checks.requestCount || checks.clientConfined === false) return "client_failed";
+  // Reasoning, opaque and answer verdicts are classified after these intact-path checks.
+  return "none";
 }
 
 /** Numbers and fixed words only. The provider chooses the name of its model freely, so only the comparison is kept. */

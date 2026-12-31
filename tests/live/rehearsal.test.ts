@@ -181,10 +181,9 @@ function hostileProfile(home: string): Record<string, string> {
   return { ANTHROPIC_API_KEY: "sk-ant-of-the-operator", ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ANTHROPIC_MODEL: "of-the-operator", HTTPS_PROXY: "http://127.0.0.1:9", OPENCODE_CONFIG_CONTENT: '{"providers":{}}', XDG_CONFIG_HOME: home, TING_DATA_DIR: join(home, "data") };
 }
 
-// This checks launcher accounting and exit status, not the correctness of a
-// non-pass. The focused DeepSeek Responses test below still requires replay.
+// Launcher accounting and exit status. Focused tests below prove the reasons and outcomes in detail.
 const FIXTURE_NON_PASSES = new Map([
-  ["deepseek:reasoning-opencode-responses", ["failed", "reasoning_not_replayed"]],
+  ["deepseek:reasoning-opencode-responses", ["known_client_limitation", "known_client_limitation"]],
   ["deepseek:failover-claude-messages", ["opaque_unverified", "opaque_unverified"]],
   ["deepseek:failover-opencode-messages", ["opaque_unverified", "opaque_unverified"]],
 ]);
@@ -198,11 +197,16 @@ function assertLauncherOutcomes(plan: Plan, rows: Json[], code: number | null, o
   }
   const passed = cases.filter(({ outcome }) => outcome === "passed").length;
   const failed = cases.filter(({ outcome }) => outcome === "failed").length;
-  assert.equal(code, passed === plan.cases.length ? 0 : 1, output);
+  const known = cases.filter(({ outcome }) => outcome === "known_client_limitation").length;
+  const modelWrong = cases.filter(({ outcome }) => outcome === "model_wrong_answer").length;
+  const summary = rows.at(-1)!;
+  const unverified = Number(summary.backlogUnverified?.reasoning_unverified ?? 0) + Number(summary.backlogUnverified?.opaque_unverified ?? 0);
+  assert.equal(code, failed + unverified === 0 ? 0 : 1, output);
+  assert.deepEqual([summary.passed, summary.failed, summary.nonBlocking], [passed, failed, { model_wrong_answer: modelWrong, known_client_limitation: known }]);
   const local = plan.maxInjections ? `; ${plan.maxInjections} of at most ${plan.maxInjections} local injected failures (not sent)` : "";
-  assert.ok(output.includes(`NOT a live result: ${passed} passed, ${failed} failed, 0 unsupported, 0 not run, ${plan.maxPosts} of at most ${plan.maxPosts} requests used${local}.`));
-  assert.equal(rows.at(-1)?.usage.requests, plan.maxPosts);
-  assert.equal(rows.at(-1)?.injectedFailures ?? 0, plan.maxInjections);
+  assert.ok(output.includes(`NOT a live result: ${passed} passed, ${failed} failed, 0 unsupported, 0 not run, ${plan.maxPosts} of at most ${plan.maxPosts} requests used${local}. Non-blocking (not passed): ${modelWrong} model wrong answer, ${known} known client limitation.`));
+  assert.equal(summary.usage.requests, plan.maxPosts);
+  assert.equal(summary.injectedFailures ?? 0, plan.maxInjections);
 }
 
 function checkLaunchers(): void {
@@ -458,13 +462,17 @@ void describe("independent real-client fixture checks", { concurrency: true }, (
   test("routed answer diagnostics accept wrapping but reject extra text without exposing parts", async () => {
     await together([
       ["reasoning-claude-messages", "wrapped-final", "wrapped", "passed", "none", 2],
-      ["reasoning-claude-messages", "extra-final", "other", "failed", "model_wrong_answer", 2],
-      ["failover-opencode-messages", "extra-final", "other", "failed", "model_wrong_answer", 3],
+      ["reasoning-claude-messages", "extra-final", "other", "model_wrong_answer", "model_wrong_answer", 2],
+      ["failover-opencode-messages", "extra-final", "other", "model_wrong_answer", "model_wrong_answer", 3],
     ] as const, async ([id, fault, format, outcome, category, posts]) => {
-      const { cases, fixture, said, text } = await rehearse([id], { vendor: "openrouter", fault });
+      const { cases, fixture, said, text, rows } = await rehearse([id], { vendor: "openrouter", fault });
       assert.deepEqual(cases.map((row) => [row.outcome, row.category, row.posts, row.routedAnswer]), [[outcome, category, posts, {
         format, exactWithExtras: true, matches: { order: true, balance: true, left: true, right: true },
       }]]);
+      assert.deepEqual([rows.at(-1)?.passed, rows.at(-1)?.failed, rows.at(-1)?.nonBlocking], [Number(outcome === "passed"), 0, { model_wrong_answer: Number(outcome === "model_wrong_answer"), known_client_limitation: 0 }]);
+      const row = cases[0]!;
+      if (id.startsWith("reasoning")) assert.equal(row.reasoningReplay, "verified");
+      else assert.equal(row.failover.opaque.outcome, "verified");
       assert.match(said, new RegExp(`Routed answer: ${format}; order match, balance match, LEFT match, RIGHT match; exact answer with extras: yes`));
       const continuation = JSON.stringify(fixture.requests.at(-1)?.body);
       for (const label of ["LEFT", "RIGHT"]) {
@@ -473,6 +481,22 @@ void describe("independent real-client fixture checks", { concurrency: true }, (
         assert.ok(!said.includes(value) && !text.includes(value));
       }
       assert.ok(!said.includes("The result is") && !text.includes("The result is"));
+    });
+  });
+
+  test("a wrong tool value or wrong answer without verified replay remains a failure", async () => {
+    await together([
+      ["openrouter", "reasoning-claude-messages", "wrong-left", 2],
+      ["deepseek", "failover-claude-messages", "extra-final", 3],
+      ["deepseek", "reasoning-opencode-responses", "wrong-left", 2],
+    ] as const, async ([vendor, id, fault, posts]) => {
+      const { cases, rows } = await rehearse([id], { vendor, fault });
+      const row = cases[0]!;
+      assert.deepEqual([row.outcome, row.posts, row.checks.toolResultSent, row.checks.toolUsed], ["failed", posts, true, true]);
+      assert.equal(row.routedAnswer.matches.left, fault !== "wrong-left");
+      assert.equal(row.routedAnswer.matches.right, true);
+      if (id.startsWith("failover")) assert.equal(row.failover.opaque.outcome, "not_produced");
+      assert.deepEqual(rows.at(-1)?.nonBlocking, { model_wrong_answer: 0, known_client_limitation: 0 });
     });
   });
 
@@ -491,10 +515,22 @@ void describe("independent real-client fixture checks", { concurrency: true }, (
 
   test("every DeepSeek reasoning wire format replays the exact tool-turn history", { concurrency: true }, async (t) => {
     await Promise.all(parseCommand("deepseek", ["--tier", "reasoning"]).plan.cases.map(({ id }) =>
-      t.test(id, { todo: id === "reasoning-opencode-responses" && "OpenCode omits DeepSeek Responses plaintext reasoning.content on replay" }, async () => {
-        const { cases, fixture } = await rehearse([id]);
+      t.test(id, async () => {
+        const { cases, fixture, rows, said } = await rehearse([id]);
         assert.equal(fixture.requests.length, 2);
-        assert.deepEqual(cases.map((row) => [row.outcome, row.category, row.reasoningReplay]), [["passed", "none", "verified"]]);
+        const row = cases[0]!;
+        if (id !== "reasoning-opencode-responses" || row.reasoningReplay === "verified") {
+          assert.deepEqual([row.outcome, row.category, row.reasoningReplay], ["passed", "none", "verified"]);
+          return;
+        }
+        assert.deepEqual([row.outcome, row.category, row.reasoningReplay, row.reasoningBoundary], ["known_client_limitation", "known_client_limitation", "not_replayed", "client_missing"]);
+        assert.equal(row.reasoningObservation.shape.withText, 1);
+        assert.equal(row.checks.marker, true);
+        // This client replays at most an empty/summary shell, never the native reasoning_text content.
+        const replayReasoning = (fixture.requests[1]?.body.input as Json[]).filter(({ type }) => type === "reasoning");
+        assert.ok(replayReasoning.every((item) => !(Array.isArray(item.content) && (item.content as Json[]).some(({ type }) => type === "reasoning_text"))));
+        assert.deepEqual([rows.at(-1)?.passed, rows.at(-1)?.failed, rows.at(-1)?.nonBlocking], [0, 0, { model_wrong_answer: 0, known_client_limitation: 1 }]);
+        assert.match(said, /known_client_limitation[^\n]+reasoning replay NOT verified/);
       })));
   });
 

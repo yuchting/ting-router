@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ReasoningWitness } from "./reasoning.ts";
+import { assessReplay, ReasoningWitness } from "./reasoning.ts";
 import { StreamWitness } from "./stream-witness.ts";
 
 const event = (json: unknown) => `data: ${JSON.stringify(json)}\n\n`;
@@ -189,6 +189,39 @@ test("DeepSeek Responses requires native reasoning text as content, not an item 
   assert.equal(check({ type: "reasoning", id: "rs_a", summary: [{ type: "summary_text", text: "native text" }] }), "not_replayed");
   assert.equal(check({ ...reasoning, content: [{ type: "reasoning_text", text: "edited" }] }), "not_replayed");
   assert.equal(check({ ...reasoning, encrypted_content: "synthetic" }), "not_replayed");
+});
+
+test("DeepSeek Responses distinguishes client omission, native replay and gateway-side drop or alteration", () => {
+  const proof = observe("openai-responses", "deepseek");
+  const item = { type: "reasoning", id: "rs_a", content: [{ type: "reasoning_text", text: "synthetic plaintext" }] };
+  const call = { type: "function_call", call_id: "call_a" };
+  const result = { type: "function_call_output", call_id: call.call_id, output: "synthetic output" };
+  for (const emitted of [item, call]) proof.feed(event({ type: "response.output_item.done", item: emitted }));
+  const intact = { input: [item, call, result] };
+  const omitted = { input: [call, result] };
+  const altered = { input: [{ ...item, content: [{ type: "reasoning_text", text: "edited" }] }, call, result] };
+  const empty = { input: [{ type: "reasoning", id: item.id }, call, result] };
+  const summaryOnly = { input: [{ type: "reasoning", id: item.id, summary: [{ type: "summary_text", text: "synthetic summary" }] }, call, result] };
+  const emptyNative = { input: [{ ...item, content: [{ type: "reasoning_text", text: "" }] }, call, result] };
+  const spec = { task: "reasoning", client: "opencode", protocol: "openai-responses" } as const;
+  const verdict = (inbound: object | undefined, outbound: object, vendor = "deepseek" as "deepseek" | "openrouter") =>
+    assessReplay(vendor, spec, proof.result(outbound, call.call_id), call.call_id, inbound, outbound);
+  // Fault: the captured inbound still contains the observed item, the captured outbound does not.
+  // Synthetic bodies exercise the same adjudicator without changing what a real client sends.
+  assert.deepEqual(verdict(intact, omitted), { boundary: "gateway_changed", category: "reasoning_gateway_changed" });
+  assert.deepEqual(verdict(intact, altered), { boundary: "gateway_changed", category: "reasoning_gateway_changed" });
+  assert.deepEqual(verdict(empty, omitted), { boundary: "gateway_changed", category: "reasoning_gateway_changed" });
+  assert.deepEqual(verdict(altered, altered), { boundary: "unchanged", category: "reasoning_not_replayed" });
+  assert.deepEqual(verdict(intact, intact), { boundary: "unchanged", category: null });
+  assert.deepEqual(verdict(omitted, omitted), { boundary: "client_missing", category: "known_client_limitation" });
+  assert.deepEqual(verdict(summaryOnly, summaryOnly), { boundary: "client_missing", category: "known_client_limitation" });
+  assert.deepEqual(verdict(emptyNative, emptyNative), { boundary: "unchanged", category: "reasoning_not_replayed" });
+  assert.deepEqual(verdict(undefined, omitted), { boundary: "unobserved", category: "reasoning_not_replayed" });
+  assert.deepEqual(verdict({ input: [call] }, omitted), { boundary: "unobserved", category: "reasoning_not_replayed" });
+  assert.deepEqual(verdict({ input: [call, { ...result, output: "changed" }] }, omitted), { boundary: "unobserved", category: "reasoning_not_replayed" });
+  assert.deepEqual(verdict(omitted, omitted, "openrouter"), { boundary: null, category: "reasoning_not_replayed" });
+  assert.deepEqual(assessReplay("deepseek", { ...spec, client: "claude" }, "not_replayed", call.call_id, omitted, omitted), { boundary: null, category: "reasoning_not_replayed" });
+  assert.deepEqual(assessReplay("deepseek", { ...spec, protocol: "openai-chat" }, "not_replayed", call.call_id, omitted, omitted), { boundary: null, category: "reasoning_not_replayed" });
 });
 
 test("an empty Responses item is not reasoning; unsupported encrypted history is an observation failure", () => {

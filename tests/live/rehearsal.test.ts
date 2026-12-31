@@ -182,12 +182,11 @@ function hostileProfile(home: string): Record<string, string> {
 }
 
 // This checks launcher accounting and exit status, not the correctness of a
-// non-pass. The focused client tests below still require replay and fail.
+// non-pass. The focused DeepSeek Responses test below still requires replay.
 const FIXTURE_NON_PASSES = new Map([
   ["deepseek:reasoning-opencode-responses", ["failed", "reasoning_not_replayed"]],
   ["deepseek:failover-claude-messages", ["opaque_unverified", "opaque_unverified"]],
   ["deepseek:failover-opencode-messages", ["opaque_unverified", "opaque_unverified"]],
-  ["openrouter:failover-opencode-responses", ["failed", "opaque_recovery_failed"]],
 ]);
 
 function assertLauncherOutcomes(plan: Plan, rows: Json[], code: number | null, output: string): void {
@@ -531,17 +530,18 @@ void describe("independent real-client fixture checks", { concurrency: true }, (
     assert.deepEqual(rows.filter(({ type }) => type === "model").map(({ usage }) => usage.requests), [2, 1]);
   });
 
-  // Focused failing reproduction: the client omits the optional output status,
-  // but the native Combo loses A's encrypted item even though the prefix and IDs match.
-  test("Responses Combo retains A's unchanged encrypted block with OpenCode HTTP store:false", { todo: "Responses Combo rejects A's otherwise unchanged reasoning item when OpenCode omits optional status" }, async () => {
+  test("Responses Combo retains A's unchanged encrypted block with OpenCode HTTP store:false", async () => {
     const run = await rehearse(["failover-opencode-responses"], { vendor: "openrouter" });
     const row = run.cases[0]!;
     assert.equal(run.fixture.requests.length, 3);
     assert.deepEqual([row.posts, row.injectedFailures, row.failover.session.bindings], [3, 1, 1]);
-    assert.equal(row.failover.opaque.a, "produced");
-    assert.equal(row.failover.opaque.b, "produced");
-    assert.equal(row.failover.opaque.outcome, "verified");
+    assert.deepEqual(row.failover.opaque, { outcome: "verified", a: "produced", b: "produced", replay: "client_retained" });
     assert.equal(row.outcome, "passed");
+    // The fixture issues the item with completed status, but OpenCode omits it.
+    const { input, store } = run.fixture.requests[2]!.body as Json;
+    const reasoning = (input as Json[]).filter(({ type }) => type === "reasoning");
+    assert.equal(store, false);
+    assert.deepEqual(reasoning.map((item) => Object.hasOwn(item, "status")), [false]);
   });
 
   test("no reasoning before the Read call may pass without verifying replay", async () => {

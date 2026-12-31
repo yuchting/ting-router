@@ -10,6 +10,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Worker } from "node:worker_threads";
 import { ContextAccess } from "../../server/context-access.ts";
 import { AppError } from "../../server/errors.ts";
+import type { ContextKeys } from "../../server/context-store.ts";
+import { canonicalJson } from "../../server/inference/json.ts";
 import { digestOf, lineOf } from "../../server/inference/opaque-parts.ts";
 import type { ModifierRule } from "../../server/modifier-rules.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
@@ -728,25 +730,68 @@ test("manual thinking in a running tool loop: proven parts go on, lost ones come
 });
 
 test("another protocol, and another provider of the same one, get a Responses conversation without the encrypted items", async () => {
-  const answer = [reasoning("one"), output("Hello"), functionCall("c1")];
+  const encrypted = reasoning("one");
+  const answer = [{ ...encrypted, status: "completed" }, output("Hello"), functionCall("c1")];
+  const replayed = [encrypted, ...answer.slice(1)];
   for (const format of [CHAT, MESSAGES, RESPONSES]) {
     await begunResponses(answer, [RESPONSES, format]);
     setup.replies.a = DOWN;
     setup.replies.b = json(TOOL_ANSWER[format].body);
     setup.reset();
-    // Without the status, which says nothing, since no other protocol has it.
-    const replayed = answer.map((item) => item);
     await ok(responses([user("hi"), ...replayed, functionOutput("c1")]));
     assert.deepEqual(setup.tried(), ["a", "b"], format);
     assert.doesNotMatch(JSON.stringify(received("b")), /synthetic-encrypted|rs_one/, format);
     setup.replies.a = json(response([output("next")]));
-    for (const items of [answer, answer.slice(1)]) {
+    for (const [items, expected] of [[replayed, replayed], [answer.slice(1), answer]] as const) {
       await ok(responses([user("hi"), ...items, functionOutput("c1")]));
-      assert.deepEqual(received().input, [user("hi"), ...answer, functionOutput("c1")], format);
+      assert.deepEqual(received().input, [user("hi"), ...expected, functionOutput("c1")], format);
     }
     await setup.stop();
   }
   setup = undefined as never;
+});
+
+test("a v2 Responses sidecar opens after restart but cannot admit or restore a part", async () => {
+  const prompt = user("hi");
+  const part = reasoning("old");
+  const tool = functionCall("c1");
+  await begunResponses([part, tool]);
+  await stored(1);
+  // Reuse the actual issuer scope, but seal the entry with the previous prefix rules.
+  const old = rows()[0]! as ContextKeys["signature_sidecar"];
+  const prefix = canonicalJson(["ting-prefix-v2", "openai-responses", {}, true]);
+  const key = { ...old, block_prefix_hash: digestOf(`${prefix}\n${canonicalJson(prompt)}\n`) };
+  const payload = Buffer.from(JSON.stringify({ content: digestOf(`${canonicalJson(tool)}\n`), part }));
+  const fields = { blob_digest: digestOf(canonicalJson(part)), rejected: 0 as const };
+  change("DELETE FROM signature_sidecar");
+  const context = new ContextAccess(configIn(setup.ting.dataDir), { readMs: 10_000 });
+  try {
+    const request = { store: undefined };
+    assert.equal(await context.put("signature_sidecar", key, fields, payload, request), true);
+    assert.deepEqual(await context.peek("signature_sidecar", key, request), { fields, payload });
+  } finally {
+    await context.close();
+  }
+
+  await restarted();
+  const without = [prompt, tool, functionOutput("c1")];
+  const withPart = [prompt, part, tool, functionOutput("c1")];
+  const ask = (input: Json[]) => ok(fetch(second!.origin + ROUTES[RESPONSES], {
+    method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${setup.secret}`, ...session() },
+    body: JSON.stringify({ model: "best", input }),
+  }));
+  for (const input of [withPart, without]) {
+    await ask(input);
+    assert.deepEqual(received().input, without);
+  }
+  assert.deepEqual(rows().map(({ block_prefix_hash }) => block_prefix_hash), [key.block_prefix_hash], "the old row is left for normal cleanup");
+
+  setup.replies.a = json(response([part, tool]));
+  await ask([prompt]);
+  await stored(2);
+  setup.replies.a = json(response([output("next")]));
+  await ask(withPart);
+  assert.deepEqual(received().input, withPart, "a new proof works in the same database");
 });
 
 // --- store: false ---

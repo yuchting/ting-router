@@ -9,7 +9,7 @@ import { fixtureTransport, liveTransport } from "./gate.ts";
 import { openJournal } from "./journal.ts";
 import { describePlan, parseCommand, usage, UsageError, VENDORS, type ClientName, type Plan, type Vendor } from "./plan.ts";
 
-/** 0: every case has passed. 1: at least one has not. 2: refused, and nothing was sent. */
+/** 0: all cases passed or had non-blocking outcomes. 1: another non-pass. 2: refused without sending. */
 export type ExitCode = 0 | 1 | 2;
 
 export interface Surroundings {
@@ -100,8 +100,9 @@ export async function main(argv: string[], { env, key, repository, say, terminal
       const { client_changed_prefix, client_cache_markers_missing, upstream_cache_miss, cache_unverified } = summary.cache;
       say(`Cache non-passes (separate from failures): ${client_changed_prefix} client changed prefix, ${client_cache_markers_missing} missing client markers, ${upstream_cache_miss} upstream miss, ${cache_unverified} unverified.`);
     }
-    say(`${transport.mode === "live" ? "Live run" : "Rehearsal with a fixture, NOT a live result"}: ${summary.passed} passed, ${summary.failed} failed, ${summary.unsupported} unsupported, ${summary.notRun} not run, ${summary.posts} of at most ${plan.maxPosts} requests used${plan.maxInjections ? `; ${summary.injectedFailures ?? 0} of at most ${plan.maxInjections} local injected failures (not sent)` : ""}.`);
-    return summary.passed === plan.cases.length ? 0 : 1;
+    const nonBlocking = summary.nonBlocking ?? { model_wrong_answer: 0, known_client_limitation: 0 };
+    say(`${transport.mode === "live" ? "Live run" : "Rehearsal with a fixture, NOT a live result"}: ${summary.passed} passed, ${summary.failed} failed, ${summary.unsupported} unsupported, ${summary.notRun} not run, ${summary.posts} of at most ${plan.maxPosts} requests used${plan.maxInjections ? `; ${summary.injectedFailures ?? 0} of at most ${plan.maxInjections} local injected failures (not sent)` : ""}. Non-blocking (not passed): ${nonBlocking.model_wrong_answer} model wrong answer, ${nonBlocking.known_client_limitation} known client limitation.`);
+    return summary.passed + nonBlocking.model_wrong_answer + nonBlocking.known_client_limitation === plan.cases.length ? 0 : 1;
   } catch (error) {
     if (!(error instanceof UsageError)) throw error;
     say(refusal(error));

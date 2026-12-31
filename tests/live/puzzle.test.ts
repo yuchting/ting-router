@@ -58,6 +58,16 @@ test("routed answer facts report parts separately without retaining client text 
   for (const content of ["arbitrary provider text", ...expected.split("-")]) assert.ok(!report.includes(content));
 });
 
+test("an exact substring alone does not prove the tool values are intact and in order", () => {
+  const [,, left, right] = expected.split("-") as [string, string, string, string];
+  for (const answer of [expected, `Wrong order: BADCFE-26325-${left}-${right}.`, `${left}, ${right}`]) {
+    assert.equal(puzzle.matchesToolValues(answer, left, right), true);
+  }
+  for (const answer of [`${expected}X`, `${right}, ${left}`, `${left}, another value, ${right}`, `${left}X-${right}`]) {
+    assert.equal(puzzle.matchesToolValues(answer, left, right), false);
+  }
+});
+
 test("generates varied routes with four distinct candidate paths and a hidden answer prefix", () => {
   const prefixes = new Set<string>();
   for (let i = 0; i < 16; i++) {

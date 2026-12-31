@@ -1,7 +1,7 @@
 // In-memory witness for a native reasoning/tool turn. Never records reasoning text or opaque values in results.
 import { isDeepStrictEqual } from "node:util";
 import type { Protocol } from "../../shared/provider-types.ts";
-import type { Json, Vendor } from "./plan.ts";
+import type { CaseSpec, Json, Vendor } from "./plan.ts";
 
 export type ReasoningReplay = "verified" | "not_produced" | "not_replayed" | "observation_failed" | "not_observed" | "not_applicable";
 export type ReasoningIssue = "invalid_stream" | "client_call_missing" | "call_not_observed" | "incomplete_block" | "block_without_trace" | "unsupported_trace";
@@ -48,6 +48,40 @@ function joinDetails(details: Json[]): Json[] {
 // Keep the call position in the evidence, but not the call itself. A move across the call is a change.
 const project = (items: Json[], isCall: (item: Json) => boolean, isProof: (item: Json) => boolean, select: (item: Json) => Json) =>
   items.flatMap((own) => isCall(own) ? [null] : isProof(own) ? [select(own)] : []);
+
+type ReplayBoundary = "client_missing" | "gateway_changed" | "unchanged" | "unobserved";
+
+/** Attribute a native plaintext replay loss only with the same observed continuation on both sides. */
+export function assessReplay(vendor: Vendor["id"], spec: Pick<CaseSpec, "task" | "client" | "protocol">, replay: ReasoningReplay, callId: string | null,
+  inbound: Json | undefined, outbound: Json | undefined) {
+  const scoped = vendor === "deepseek" && spec.task === "reasoning" && spec.client === "opencode" && spec.protocol === "openai-responses";
+  const boundary = scoped && (replay === "verified" || replay === "not_replayed") ? responsesBoundary(callId, inbound, outbound) : null;
+  const category = boundary === "gateway_changed" ? "reasoning_gateway_changed"
+    : replay === "observation_failed" || replay === "not_observed" ? "reasoning_observation_failed"
+    : replay === "not_replayed" ? boundary === "client_missing" ? "known_client_limitation" : "reasoning_not_replayed" : null;
+  return { boundary, category } as const;
+}
+
+function responsesBoundary(callId: string | null, inbound: Json | undefined, outbound: Json | undefined): ReplayBoundary {
+  if (callId === null) return "unobserved";
+  const isCall = (item: Json) => item.type === "function_call" && item.call_id === callId;
+  const continuation = (body: Json | undefined) => {
+    if (!Array.isArray(body?.input)) return null;
+    const items = rows(body.input);
+    if (items.length !== body.input.length || items.filter(isCall).length !== 1) return null;
+    const result = items[items.findIndex(isCall) + 1];
+    return result?.type === "function_call_output" && result.call_id === callId ? items : null;
+  };
+  const before = continuation(inbound);
+  const after = continuation(outbound);
+  if (!before || !after) return "unobserved";
+  // Include even empty reasoning items: an absent item is not the same as a client replaying an incomplete one.
+  if (!isDeepStrictEqual(project(before, isCall, isReasoning, (item) => item), project(after, isCall, isReasoning, (item) => item))) return "gateway_changed";
+  // A summary-only shell is not the native item. Malformed or empty text inside a supplied content part is an attempted replay, not omission.
+  const nativeContent = before.some((item) => isReasoning(item) && item.content != null && !(Array.isArray(item.content) && item.content.length === 0));
+  if (nativeContent) return "unchanged";
+  return isDeepStrictEqual(before, after) ? "client_missing" : "unobserved";
+}
 
 export class ReasoningWitness {
   private readonly blocks = new Map<number, Json>();

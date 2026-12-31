@@ -23,7 +23,7 @@ import { solveRoute } from "./puzzle.ts";
  * - cache-unverified: a long-prefix continuation does not report how much it read from the cache.
  * - reject-continuation: a provider refuses the second request, after a demonstrated tool call.
  */
-export type Fault = "wrong-file" | "wrapped-final" | "extra-final" | "empty-thinking" | "signature-only" | "wrong-final" | "reject-continuation" | "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | "cache-miss" | "cache-unverified" | { status: number };
+export type Fault = "wrong-file" | "wrong-left" | "wrapped-final" | "extra-final" | "empty-thinking" | "signature-only" | "wrong-final" | "reject-continuation" | "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | "cache-miss" | "cache-unverified" | { status: number };
 
 export interface Fixture extends Pick<FakeUpstream, "origin" | "requests" | "close"> {
   fault: Fault | null;
@@ -56,7 +56,8 @@ function nextStep(protocol: Protocol, body: Json, fault: Fault | null): Step {
     const left = /LEFT: ([0-9A-F]{10})/.exec(text)?.[1];
     const right = /RIGHT: ([0-9A-F]{10})/.exec(text)?.[1];
     if (left && right) {
-      const answer = `${route ? `${route.prefix}-` : ""}${left}-${right}`;
+      const wrongLeft = `${left.slice(0, -1)}${left.endsWith("0") ? "1" : "0"}`;
+      const answer = `${route ? `${route.prefix}-` : ""}${fault === "wrong-left" ? wrongLeft : left}-${right}`;
       return { text: fault === "wrapped-final" ? `**\`${answer}\`**` : fault === "extra-final" && protocol !== "anthropic-messages" ? `The result is ${answer}.` : answer };
     }
   }

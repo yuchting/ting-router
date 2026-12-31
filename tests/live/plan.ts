@@ -231,6 +231,7 @@ Runs the installed Claude Code and OpenCode through a temporary ting-router agai
 This costs money. Use --plan to preview without sending.
 Live runs start after the plan and key entry, or right after the plan if the key is already set.
 At the key prompt, an empty line or Ctrl+C cancels without sending. Live runs are refused in CI.
+Wrong computed answers and the scoped known client limitation are non-blocking outcomes, never passed.
 
   --tier basic|cache|reasoning|cross|failover|full
                       Select one tier. Full (default): all cases, at most ${vendor.maxRunPosts} provider requests and ${vendor.maxRunInjections} unsent local failures.
@@ -262,7 +263,7 @@ export function describePlan({ vendor, cases, maxPosts, maxInjections }: Plan, r
     `Limit:    at most ${maxPosts} POST requests to the provider in total${maxInjections ? `, plus ${maxInjections} unsent local failures (${maxPosts + maxInjections} total admissions)` : ""}.`,
     ...(cases.some(({ task }) => task === "reasoning" || task === "failover") ? [
       "Route:    Solve a randomized ordering and balance puzzle in the first prompt to select one of four synthetic files before the first Read.",
-      "          Verify the selected file and exact reply separately from reasoning or opaque replay. Missing traces are unverified, not a pass.",
+      "          Wrong computed answers and the scoped DeepSeek/OpenCode Responses client limitation are non-blocking, never passed; missing traces remain unverified and other failures still fail.",
     ] : []),
     ...(extra.length ? [
       `Extra tiers list-price estimate (${PRICE_DATE}): typical ${planCost(vendor.id, extra, 0, true)}; full cap ${planCost(vendor.id, extra, 0)}.`,

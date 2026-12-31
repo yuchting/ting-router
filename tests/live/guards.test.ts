@@ -13,6 +13,7 @@ import { parseUpstreamUrl } from "../../server/upstream-url.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
 import { ROUTES } from "../support/inference.ts";
 import { tempDir } from "../support/temp.ts";
+import type { Summary } from "./cases.ts";
 import { startFixture, type Fixture } from "./fixture.ts";
 import { fixtureTransport, Gate, liveTransport } from "./gate.ts";
 import { ALIAS, startGateway } from "./gateway.ts";
@@ -141,7 +142,7 @@ test("wrong arguments are refused without repeating them", () => {
 });
 
 /** Runs main() with programs that only know their version, and records whether it came as far as the first case. */
-async function attempt(t: TestContext, argv: string[], { env = {}, terminal = false, clients = true, explicitLog = true } = {}) {
+async function attempt(t: TestContext, argv: string[], { env = {}, terminal = false, clients = true, explicitLog = true, summary }: { env?: object; terminal?: boolean; clients?: boolean; explicitLog?: boolean; summary?: Summary } = {}) {
   const home = tempDir();
   t.after(home.remove);
   const programs = { claude: "2.1.358 (Claude Code)", opencode: "opencode v2.6.7" };
@@ -165,7 +166,7 @@ async function attempt(t: TestContext, argv: string[], { env = {}, terminal = fa
       reached.push(transport.mode);
       selectedKey = transport.credential === surroundings.key;
       casesRun = plan.cases;
-      return { passed: casesRun.length, failed: 0, unsupported: 0, notRun: 0, posts: 0 };
+      return summary ?? { passed: casesRun.length, failed: 0, unsupported: 0, notRun: 0, posts: 0 };
     },
   };
   const code = await main(explicitLog ? [...argv, "--log", log] : argv, surroundings);
@@ -244,7 +245,9 @@ test("the plan is shown first, says what it does not limit, and needs neither ke
   assert.deepEqual([help.code, help.hasLog, help.hasData], [0, false, false]);
   assert.match(help.said, /--execute +permits a non-terminal live run with an environment key/);
   assert.match(help.said, /an empty line or Ctrl\+C cancels without sending/);
+  assert.match(help.said, /non-blocking outcomes, never passed/i);
   assert.doesNotMatch(help.said, /Type "yes"|agrees to the plan/);
+  assert.match(said, /Wrong computed answers.*non-blocking, never passed/);
   for (const text of ["OpenRouter, for real and at your cost", "at most 77 POST requests", "3 unsent local failures", "8,000", "extra list-price estimate", "NOT a limit in USD", ...parseCommand("openrouter", []).plan.cases.map(({ id }) => id)]) assert.ok(said.includes(text), text);
 });
 
@@ -258,6 +261,24 @@ test("a terminal or explicitly non-terminal run starts once with the right provi
   assert.deepEqual([rehearsal.code, rehearsal.reached], [0, ["fixture"]]);
   assert.match(rehearsal.said, /LOCAL FIXTURE.*no live test/s);
   assert.match(rehearsal.said, /NOT a live result/);
+});
+
+test("non-blocking outcomes are counted separately and only other failures make the exit nonzero", async (t) => {
+  const summary = { passed: 0, failed: 0, unsupported: 0, notRun: 0, posts: 2 };
+  for (const key of ["known_client_limitation", "model_wrong_answer"] as const) {
+    const nonBlocking = { known_client_limitation: 0, model_wrong_answer: 0, [key]: 1 };
+    const accepted = await attempt(t, ["deepseek", "--rehearse", "--case", "reasoning-opencode-responses"], { summary: { ...summary, nonBlocking } });
+    assert.equal(accepted.code, 0);
+    assert.match(accepted.said, /0 passed, 0 failed/);
+    assert.match(accepted.said, new RegExp(`Non-blocking \\(not passed\\):[^\\n]*1 ${key.replaceAll("_", " ")}`));
+    for (const other of [{ failed: 1 }, { unsupported: 1 }, { notRun: 1 }, { backlogUnverified: { reasoning_unverified: 1, opaque_unverified: 0 } }]) {
+      const rejected = await attempt(t, ["deepseek", "--rehearse", "--tier", "reasoning"], { summary: { ...summary, passed: 2, nonBlocking, ...other } });
+      assert.equal(rejected.code, 1);
+    }
+  }
+  const cache = { client_changed_prefix: 0, client_cache_markers_missing: 0, upstream_cache_miss: 1, cache_unverified: 0 };
+  const miss = await attempt(t, ["deepseek", "--rehearse", "--tier", "cache"], { summary: { ...summary, passed: 3, cache } });
+  assert.equal(miss.code, 1, "a cache non-pass still makes the exit nonzero");
 });
 
 test("the launchers refuse in the same way, and drop variables that weaken TLS", async (t) => {

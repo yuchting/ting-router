@@ -33,14 +33,13 @@ case "$mode" in
     if [[ $key_is_set == true ]]; then
       builtin printf 'Using %s from the environment.\n' "$key_variable"
     elif [[ -t 0 && -t 2 ]]; then
-      # Bash restores the terminal modes when read ends, including on a signal.
+      # Leave terminal echo on so pasted input is visible.
       trap 'builtin printf "\nRefused: Interrupted.\nNothing was sent.\n" >&2; exit 130' INT
-      if ! IFS= builtin read -rs -p "input $provider key: " smoke_key || [[ -z $smoke_key ]]; then
+      if ! IFS= builtin read -r -p "input $provider key: " smoke_key || [[ -z $smoke_key ]]; then
         builtin printf '\nRefused: No key entered.\nNothing was sent.\n' >&2
         exit 2
       fi
       trap - INT
-      builtin printf '\n' >&2
     fi
     ;;
   *) exit 2 ;;

@@ -234,7 +234,7 @@ function assertUsage(usage: Json, vendor: Vendor["id"], specs: readonly CaseSpec
 
 test("the provider gets each request at its documented path, in its documented form", async (t) => {
   for (const vendor of ["deepseek", "openrouter"] as const) {
-    const specs = allCases(vendor);
+    const specs = allCases(vendor).filter(({ task }) => task !== "cache");
     const { fixture, cases, rows, credential, text, said } = await rehearse(t, specs.map(({ id }) => id), { vendor });
     for (const payload of REASONING_PAYLOADS) assert.ok(!text.includes(payload) && !said.includes(payload));
     assert.deepEqual(cases.map(({ outcome }) => outcome), specs.map(() => "passed"), JSON.stringify(cases.filter(({ outcome }) => outcome !== "passed")));
@@ -294,6 +294,45 @@ test("the provider gets each request at its documented path, in its documented f
     if (vendor === "openrouter") {
       assert.match(said, /^Run total: .*simulated OpenRouter-reported cost USD 0\.003474 \(lower bound; 12 incomplete\); rehearsal amounts are not real/m);
     }
+  }
+});
+
+test("both real clients send three chained cache requests on every native matrix row", async (t) => {
+  for (const vendor of ["deepseek", "openrouter"] as const) {
+    const specs = parseCommand(vendor, ["--tier", "cache"]).plan.cases;
+    const { cases, fixture, text, said } = await rehearse(t, specs.map(({ id }) => id), { vendor });
+    assert.equal(fixture.requests.length, specs.length * 3);
+    const nonces = new Set<string>();
+    for (const [index, row] of cases.entries()) {
+      const own = fixture.requests.slice(index * 3, index * 3 + 3).map(({ body }) => JSON.stringify(body));
+      const fresh = /LIVE_SMOKE_CACHE ([a-f0-9]{24})/.exec(own[0]!)?.[1];
+      assert.ok(fresh && !nonces.has(fresh), row.case);
+      nonces.add(fresh);
+      assert.ok(own.every((body) => body.includes(fresh)), row.case);
+      assert.ok(!text.includes(fresh) && !said.includes(fresh));
+      assert.deepEqual([row.posts, row.blocked, row.checks?.toolResultSent], [3, 0, true], row.case);
+      assert.deepEqual(row.cache?.checks.map(({ prefix }: Json) => prefix), ["preserved", "preserved"], row.case);
+      assert.ok(row.cache?.requests[0].usage.tokens.input.known >= 8_000, row.case);
+      assert.equal(row.cache?.requests[0].usage.tokens.cacheRead.known, 0, row.case);
+      assert.equal(row.outcome, "passed", row.case);
+      assert.deepEqual(row.cache?.checks.map(({ upstream }: Json) => upstream), ["hit", "hit"], row.case);
+      assert.ok(row.cache?.checks.every(({ previousInputHitRatio }: Json) => previousInputHitRatio >= 0.8), row.case);
+    }
+    assert.match(said, /Cache cases by model/);
+    assert.match(said, /Request 3: .*read\/previous input/);
+  }
+});
+
+test("a low but nonzero cache read and an unreported cache read are separate non-passes", async (t) => {
+  for (const [fault, category] of [["cache-miss", "upstream_cache_miss"], ["cache-unverified", "cache_unverified"]] as const) {
+    const { cases: [row], rows } = await rehearse(t, ["opencode-chat-cache"], { fault });
+    assert.equal(row?.outcome, category, JSON.stringify(row));
+    assert.equal(row?.posts, 3);
+    assert.deepEqual(row?.cache?.checks.map(({ prefix, upstream }: Json) => [prefix, upstream]), [["preserved", category], ["preserved", category]]);
+    const read = row?.cache?.requests[1].usage.tokens.cacheRead.known;
+    if (fault === "cache-miss") assert.ok(read > 0);
+    else assert.equal(read, null);
+    assert.deepEqual([rows.at(-1)?.passed, rows.at(-1)?.failed, rows.at(-1)?.cache?.[category], rows.at(-1)?.cacheRequests?.[category]], [0, 0, 1, 2]);
   }
 });
 

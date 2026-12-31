@@ -1,10 +1,11 @@
 // The last check before a request leaves the server. It wraps the only way out, Egress.request(), for the time of one run, and
 // changes nothing in it: a live request goes on exactly as the server made it, or not at all.
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { Egress, EgressError, type EgressRequest } from "../../server/egress.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
 import { TOOL } from "./clients.ts";
-import { contractOf, UsageError, type CaseSpec, type Contract, type Json, type Plan } from "./plan.ts";
+import { CACHE_PAUSE_MS, contractOf, UsageError, type CaseSpec, type Contract, type Json, type Plan } from "./plan.ts";
 import { ReasoningWitness, type ReasoningReplay } from "./reasoning.ts";
 import { OpenRouterCostObserver } from "./reported-cost.ts";
 import { StreamWitness } from "./stream-witness.ts";
@@ -54,7 +55,7 @@ interface Open {
 const FIELDS: Record<Protocol, readonly string[]> = {
   "openai-chat": ["model", "messages", "tools", "tool_choice", "stream", "stream_options"],
   "openai-responses": ["model", "input", "instructions", "tools", "tool_choice", "stream", "store", "include", "prompt_cache_key"],
-  "anthropic-messages": ["model", "messages", "system", "tools", "tool_choice", "stream", "metadata"],
+  "anthropic-messages": ["model", "messages", "system", "tools", "tool_choice", "stream", "metadata", "cache_control"],
 };
 
 export class Gate {
@@ -128,9 +129,9 @@ export class Gate {
   install(): () => void {
     const original = Egress.prototype.request;
     const admit = (request: EgressRequest) => this.admit(request);
-    const observe = () => {
-      const own = this.current!;
-      const index = own.posts - 1;
+    const active = () => this.current!;
+    const live = this.transport.mode === "live";
+    const observe = (own: Open, index: number) => {
       const reasoning = index === 0 ? own.reasoning : null;
       const cost = this.plan.vendor.id === "openrouter" ? new OpenRouterCostObserver(own.spec.protocol) : null;
       if (!reasoning && !cost) return null;
@@ -144,7 +145,12 @@ export class Gate {
     };
     Egress.prototype.request = async function (this: Egress, request) {
       const admitted = admit(request);
-      const observation = observe();
+      const own = active();
+      const index = own.posts - 1;
+      const observation = observe(own, index);
+      // Admission and accounting remain synchronous. Cancellation during this
+      // pause doesn't give a request back; its original bytes are untouched.
+      if (live && own.spec.task === "cache" && index > 0) await delay(CACHE_PAUSE_MS, undefined, { signal: admitted.signal });
       const response = await original.call(this, admitted);
       if (observation && response.statusCode === 200) {
         // Observe chunks as the server pulls them. Keep its original bytes, backpressure and body lifecycle.
@@ -206,7 +212,7 @@ export class Gate {
       (body.store ?? false) === false &&
       limit === spec.outputCap &&
       Object.entries(settings).every(([name, value]) => isDeepStrictEqual(body[name], value)) &&
-      Array.isArray(tools) && tools.length <= (spec.task === "read" ? 1 : 0) && tools.every(isTool);
+      Array.isArray(tools) && tools.length <= (spec.task === "short" ? 0 : 1) && tools.every(isTool);
     return isPlanned ? body : null;
   }
 }

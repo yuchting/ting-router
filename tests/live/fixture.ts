@@ -2,6 +2,7 @@
 import type { ServerResponse } from "node:http";
 import type { Protocol } from "../../shared/provider-types.ts";
 import { chatChunk, data, json, named, sse, startUpstream, type FakeUpstream, type RecordedRequest } from "../support/fake-upstream.ts";
+import { FixtureCache, type CacheUsage } from "./cache-fixture.ts";
 import type { Json } from "./plan.ts";
 
 /**
@@ -14,8 +15,10 @@ import type { Json } from "./plan.ts";
  * - echo-error, echo-answer: repeats the credential.
  * - no-reasoning: omits the low-effort reasoning before the tool call.
  * - late-reasoning: Responses only. The reasoning before the tool call is in the final output alone, without events of its own.
+ * - cache-miss: a long-prefix continuation reuses only half the cached prefix.
+ * - cache-unverified: a long-prefix continuation does not report how much it read from the cache.
  */
-export type Fault = "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | { status: number };
+export type Fault = "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | "cache-miss" | "cache-unverified" | { status: number };
 
 export interface Fixture extends Pick<FakeUpstream, "origin" | "requests" | "close"> {
   fault: Fault | null;
@@ -28,18 +31,25 @@ const protocolOf = (url: string): Protocol | null => (/\/chat\/completions$/.tes
 /** What the request asks for, by its last entry only. */
 function nextStep(protocol: Protocol, body: Json, fault: Fault | null): Step {
   if (fault === "wrong") return { text: "Something else." };
-  const last = ((body.messages ?? body.input) as Json[]).at(-1)!;
-  const text = JSON.stringify(last).replaceAll('\\"', '"');
-  const isResult = last.role === "tool" || last.type === "function_call_output" || text.includes('"tool_result"');
+  const entries: unknown = body.messages ?? body.input;
+  const last = Array.isArray(entries) ? (entries as Json[]).at(-1) : undefined;
+  const result: unknown = last?.role === "tool" ? last.content : last?.type === "function_call_output" ? last.output
+    : last?.role === "user" && Array.isArray(last.content) ? (last.content as Json[]).find(({ type }) => type === "tool_result")?.content : undefined;
+  const text = JSON.stringify(result ?? last ?? entries ?? null).replaceAll('\\"', '"');
   const tool = (body.tools as Json[] | undefined)?.[0];
-  const path = isResult ? undefined : /read the file (\/\S+?)\. /.exec(text)?.[1];
+  const path = result !== undefined
+    ? /NEXT: (\/[^\s"\\<]+\/next-[A-F0-9]{10}\.txt)(?=[\s"\\<]|$)/.exec(text)?.[1]
+    : /read the file (\/\S+?)\. /.exec(text)?.[1];
   if (tool && fault !== "no-tool" && (path !== undefined || fault === "loop")) {
     const { name, parameters, input_schema: schema } = (protocol === "openai-chat" ? tool.function : tool) as Json;
     const [field] = (schema ?? parameters).required as string[];
     return { call: { name, input: { [field!]: path ?? "note.txt" } } };
   }
-  const readParts = isResult ? /RIGHT: ([0-9A-F]{10})[\s\S]*?LEFT: ([0-9A-F]{10})/.exec(text) : null;
-  if (readParts) return { text: `${readParts[2]}-${readParts[1]}` };
+  if (result !== undefined) {
+    const left = /LEFT: ([0-9A-F]{10})/.exec(text)?.[1];
+    const right = /RIGHT: ([0-9A-F]{10})/.exec(text)?.[1];
+    if (left && right) return { text: `${left}-${right}` };
+  }
   const parts = /"([0-9A-F]+)" and "([0-9A-F]+)"/.exec(text);
   return { text: parts ? `${parts[1]}-${parts[2]}` : (/[0-9A-F]{6,}-[0-9A-F]{6,}/.exec(text)?.[0] ?? "I have read it.") };
 }
@@ -51,14 +61,17 @@ const ENCRYPTED = "Zml4dHVyZS1lbmNyeXB0ZWQ=";
 
 let calls = 0;
 
-function events(protocol: Protocol, body: Json, step: Step, fault: Fault | null, isOpenRouter: boolean): string[] {
+function events(protocol: Protocol, body: Json, step: Step, fault: Fault | null, isOpenRouter: boolean, cache: CacheUsage | null): string[] {
   const { model } = body;
-  const input = 50;
-  const read = 7;
-  const write = isOpenRouter ? 11 : 0;
+  // Keep the small counters used by the short and single-Read regression cases.
+  const input = cache?.input ?? 50;
+  const read = cache?.read ?? 7;
+  const write = isOpenRouter ? cache?.write ?? 11 : 0;
+  const write1h = cache?.write1h ?? 6;
   const output = 9;
   const uncached = input - read - write;
-  const inputDetails = { cached_tokens: read, ...(isOpenRouter ? { cache_write_tokens: write } : {}) };
+  const reportedRead = !cache?.unverified;
+  const inputDetails = { ...(reportedRead ? { cached_tokens: read } : {}), ...(isOpenRouter ? { cache_write_tokens: write } : {}) };
   const isShort = fault === "endless";
   const reasoning = (fault !== "no-reasoning" || !("call" in step)) && (protocol === "anthropic-messages" ? body.thinking?.type === "adaptive" && body.output_config?.effort === "low" : body.reasoning?.effort === "low");
   const summarized = body.thinking?.display === "summarized";
@@ -70,7 +83,8 @@ function events(protocol: Protocol, body: Json, step: Step, fault: Fault | null,
     // Both shape and placement follow the providers' Chat Completions usage docs.
     const usage = {
       prompt_tokens: input, completion_tokens: output, total_tokens: input + output, prompt_tokens_details: inputDetails,
-      ...(isOpenRouter ? { completion_tokens_details: { reasoning_tokens: reasoning ? 3 : 0 }, cost: 0.000123 } : { prompt_cache_hit_tokens: read, prompt_cache_miss_tokens: uncached }),
+      ...(isOpenRouter ? { completion_tokens_details: { reasoning_tokens: reasoning ? 3 : 0 }, cost: 0.000123 }
+        : { ...(reportedRead ? { prompt_cache_hit_tokens: read, prompt_cache_miss_tokens: uncached } : {}) }),
     };
     return [
       // The complete reasoning is all chunks in their order, see OpenRouter's "Streaming Behavior Notes".
@@ -86,11 +100,11 @@ function events(protocol: Protocol, body: Json, step: Step, fault: Fault | null,
   if (protocol === "anthropic-messages") {
     const block = call ? { type: "tool_use", id, name: call.name, input: {} } : { type: "text", text: "" };
     const delta = call ? { type: "input_json_delta", partial_json: call.text } : { type: "text_delta", text };
-    const usage = { input_tokens: uncached, cache_read_input_tokens: read, cache_creation_input_tokens: write };
+    const usage = { input_tokens: uncached, ...(reportedRead ? { cache_read_input_tokens: read } : {}), cache_creation_input_tokens: write };
     // DeepSeek always reports zero writes. OpenRouter reports the TTL split and does not document cost on streamed Messages.
-    const initialUsage = { ...usage, output_tokens: 1, service_tier: "standard", ...(isOpenRouter ? { cache_creation: { ephemeral_5m_input_tokens: 5, ephemeral_1h_input_tokens: 6 }, inference_geo: null, output_tokens_details: null, server_tool_use: null } : {}) };
+    const initialUsage = { ...usage, output_tokens: 1, service_tier: "standard", ...(isOpenRouter ? { cache_creation: { ephemeral_5m_input_tokens: write - write1h, ephemeral_1h_input_tokens: write1h }, inference_geo: null, output_tokens_details: null, server_tool_use: null } : {}) };
     // OpenRouter's schema requires these fields at the end too, where null means that the first report still holds.
-    const finalUsage = isOpenRouter ? { input_tokens: null, cache_read_input_tokens: null, cache_creation_input_tokens: null, output_tokens: output, output_tokens_details: { thinking_tokens: reasoning ? 3 : 0 }, server_tool_use: null } : { ...usage, output_tokens: output, service_tier: "standard" };
+    const finalUsage = isOpenRouter ? { input_tokens: null, ...(reportedRead ? { cache_read_input_tokens: null } : {}), cache_creation_input_tokens: null, output_tokens: output, output_tokens_details: { thinking_tokens: reasoning ? 3 : 0 }, server_tool_use: null } : { ...usage, output_tokens: output, service_tier: "standard" };
     return [
       { type: "message_start", message: { id: `msg_${id}`, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: initialUsage } },
       ...(reasoning ? [
@@ -132,7 +146,7 @@ function events(protocol: Protocol, body: Json, step: Step, fault: Fault | null,
   ].map((event, index) => named({ ...event, sequence_number: index } as never));
 }
 
-function answer(res: ServerResponse, request: RecordedRequest, fault: Fault | null): unknown {
+function answer(res: ServerResponse, request: RecordedRequest, fault: Fault | null, cache: FixtureCache): unknown {
   const protocol = protocolOf(request.url);
   if (!protocol) return res.writeHead(404).end();
   if (fault === "hang") return undefined;
@@ -143,7 +157,8 @@ function answer(res: ServerResponse, request: RecordedRequest, fault: Fault | nu
   const step = fault === "echo-answer" ? { text: `Your key is ${credential}, is it not?` } : nextStep(protocol, body, fault);
   // Direct client probes also use /v1; only the gateway uses DeepSeek's unversioned or /anthropic paths.
   const isOpenRouter = /^\/(?:api\/)?v1\//.test(request.url);
-  const all = events(protocol, body, step, fault, isOpenRouter);
+  const usage = cache.measure(protocol, body, isOpenRouter, fault === "cache-miss" || fault === "cache-unverified" ? fault : null);
+  const all = events(protocol, body, step, fault, isOpenRouter, usage);
   // Comments are allowed at any place, and real providers send them while they wait.
   return sse([": waiting\n\n", ...(fault === "cut" ? all.slice(0, -2) : all)])(res, request);
 }
@@ -151,6 +166,7 @@ function answer(res: ServerResponse, request: RecordedRequest, fault: Fault | nu
 export async function startFixture(): Promise<Fixture> {
   const upstream = await startUpstream();
   const fixture: Fixture = { origin: upstream.origin, requests: upstream.requests, close: upstream.close, fault: null };
-  upstream.reply = (res, request) => answer(res, request, fixture.fault);
+  const cache = new FixtureCache();
+  upstream.reply = (res, request) => answer(res, request, fixture.fault, cache);
   return fixture;
 }

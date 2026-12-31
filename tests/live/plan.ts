@@ -1,6 +1,10 @@
 // What a live smoke run may do: the providers, the cases and the limits. Nothing here contacts anything.
 import { parseArgs } from "node:util";
 import type { Protocol } from "../../shared/provider-types.ts";
+import { planCost, PRICE_DATE } from "./pricing.ts";
+
+export const CACHE_PREFIX_TOKENS = 8_000;
+export const CACHE_PAUSE_MS = 3_000;
 
 export type Json = Record<string, any>;
 
@@ -37,7 +41,7 @@ export const VENDORS: Record<Vendor["id"], Vendor> = {
     id: "deepseek",
     label: "DeepSeek",
     keyVariable: "DEEPSEEK_API_KEY",
-    maxRunPosts: 12,
+    maxRunPosts: 24,
     // A key with the prefix of another vendor would be shown to the wrong one.
     isKey: (key) => PRINTABLE.test(key) && !/^sk-(?:or|ant|proj)-/.test(key),
     syntheticKey: (random) => `sk-synthetic${random}`,
@@ -52,7 +56,7 @@ export const VENDORS: Record<Vendor["id"], Vendor> = {
     id: "openrouter",
     label: "OpenRouter",
     keyVariable: "OPENROUTER_API_KEY",
-    maxRunPosts: 24,
+    maxRunPosts: 48,
     // The API-key format, not an access token: see OpenRouter Authentication, "Accepted credentials".
     isKey: (key) => /^sk-or-v1-[0-9a-f]{64}$/.test(key),
     syntheticKey: (random) => `sk-or-v1-${random.padEnd(64, "0").slice(0, 64)}`,
@@ -66,7 +70,7 @@ export const VENDORS: Record<Vendor["id"], Vendor> = {
 };
 
 export type ClientName = "claude" | "opencode";
-export type Task = "short" | "read";
+export type Task = "short" | "read" | "cache";
 export type Reasoning = "off" | "low";
 
 export interface CaseSpec {
@@ -77,7 +81,7 @@ export interface CaseSpec {
   task: Task;
   reasoning: Reasoning;
   outputCap: number;
-  /** Requests to the provider that this case may make. A short reply needs one, a tool with its result two. */
+  /** Requests to the provider: one short reply, two with a Read, three with two sequential Reads. */
   maxPosts: number;
 }
 
@@ -86,9 +90,9 @@ const MESSAGES: Row[] = [["claude", "messages", "anthropic-messages"], ["opencod
 const OPENAI: Row[] = [["opencode", "chat", "openai-chat"], ["opencode", "responses", "openai-responses"]];
 
 function casesOf(model: string, reasoning: Reasoning, rows: Row[], prefix = ""): CaseSpec[] {
-  return (["short", "read"] as const).flatMap((task) => rows.map(([client, short, protocol]) => ({
+  return (["short", "read", "cache"] as const).flatMap((task) => rows.map(([client, short, protocol]) => ({
     id: `${prefix}${client}-${short}-${task}`, model, client, protocol, task, reasoning,
-    outputCap: reasoning === "low" ? 2048 : 512, maxPosts: task === "short" ? 1 : 2,
+    outputCap: reasoning === "low" ? 2048 : 512, maxPosts: task === "short" ? 1 : task === "read" ? 2 : 3,
   })));
 }
 
@@ -157,8 +161,10 @@ export function parseCommand(vendorId: string | undefined, argv: string[]): Comm
   if (tier !== undefined && id !== undefined) throw new UsageError("Choose either --tier or --case.");
   const models = model === undefined ? available : available.filter((entry) => entry.model === model);
   if (models.length === 0) throw new UsageError(`Allowed models: ${modelNames(available)}.`);
-  const cases = id === undefined ? (tier === "basic" ? models.filter(({ task }) => task === "short") : tier === undefined || tier === "full" ? models : []) : models.filter((entry) => entry.id === id);
-  if (cases.length === 0) throw new UsageError(`Unknown --tier or --case. Tiers: basic, full. Cases: ${models.map(({ id }) => id).join(", ")}.`);
+  const cases = id !== undefined ? models.filter((entry) => entry.id === id) :
+    tier === undefined || tier === "full" ? models :
+    tier === "basic" || tier === "cache" ? models.filter(({ task }) => task === (tier === "basic" ? "short" : "cache")) : [];
+  if (cases.length === 0) throw new UsageError(`Unknown --tier or --case. Tiers: basic, cache, full. Cases: ${models.map(({ id }) => id).join(", ")}.`);
   if (log === "") throw new UsageError("--log must name a new file for the results.");
   return { kind: isPlan ? "plan" : "run", plan: planOf(vendor, cases), rehearse, execute, log };
 }
@@ -170,7 +176,7 @@ export const usage = ({ plan: { vendor, cases } }: Command) => `Usage: tests/liv
 Runs the installed Claude Code and OpenCode through a temporary ting-router against ${vendor.label}.
 This costs money. Nothing is sent before you agree to the plan.
 
-  --tier basic|full   basic: short replies only, at most ${cases.filter(({ task }) => task === "short").length} requests. full (default): also Read round trips, at most ${vendor.maxRunPosts} requests.
+  --tier basic|cache|full   basic: short replies only (${cases.filter(({ task }) => task === "short").length} requests); cache: long-prefix cases only (${cases.filter(({ task }) => task === "cache").length * 3} requests); full (default): both plus Read cases (at most ${vendor.maxRunPosts} requests).
   --case ID           one case only: ${cases.map(({ id }) => id).join(", ")}
   --model NAME        narrow to one of: ${modelNames(cases)}
   --log FILE          a new results file outside the repository, or live-smoke-* directly in data/log/ (default: a private file there)
@@ -179,12 +185,14 @@ This costs money. Nothing is sent before you agree to the plan.
   --execute           agrees to the plan without a question
   --help              shows this text
 
-Environment: ${vendor.keyVariable} (otherwise prompt without echo), and TING_CLAUDE and TING_OPENCODE for the exact paths of the clients if they are not in PATH.
+Environment: ${vendor.keyVariable} (otherwise prompt with terminal echo), and TING_CLAUDE and TING_OPENCODE for the exact paths of the clients if they are not in PATH.
 `;
 
 export function describePlan({ vendor, cases, maxPosts }: Plan, rehearse: boolean): string {
   const target = rehearse ? "a LOCAL FIXTURE with a synthetic key. This is no live test." : `${vendor.label}, for real and at your cost`;
   const models = Map.groupBy(cases, ({ model }) => model);
+  const cacheCases = cases.filter(({ task }) => task === "cache");
+  const cacheCost = planCost(vendor.id, cacheCases, CACHE_PREFIX_TOKENS);
   return `${[
     `Target:   ${target}`,
     `Provider: ${vendor.label}`,
@@ -194,6 +202,13 @@ export function describePlan({ vendor, cases, maxPosts }: Plan, rehearse: boolea
       ...own.map((spec) => `  ${spec.id}: ${spec.protocol} via ${spec.client}, reasoning ${spec.reasoning}, cap ${spec.outputCap} output tokens, at most ${spec.maxPosts} request${spec.maxPosts === 1 ? "" : "s"} to ${rehearse ? "the fixture in place of " : ""}${vendor.contracts[spec.protocol].url}`),
     ]),
     `Limit:    at most ${maxPosts} POST requests to the provider in total.`,
+    ...(cacheCases.length ? [
+      `Cache:    ${cacheCases.length} conversations × 3 requests, each with a fresh synthetic prefix of about 8,000 tokens.`,
+      `          Later live requests wait ${CACHE_PAUSE_MS / 1_000}s after admission for the provider to build its cache; no delay in rehearsal.`,
+      `          Cache-only extra list-price estimate (${PRICE_DATE}): ${cacheCost}; assumes 2,500 other input tokens/request and full output caps.`,
+      "          Hit scenario: the first request writes the prefix, the next two read it. No-hit scenario includes applicable write premiums. Neither is a spending limit.",
+      `Estimate: entire selected plan: ${planCost(vendor.id, cases, CACHE_PREFIX_TOKENS)} (same assumptions, not a bill).`,
+    ] : []),
     "          This is a limit of requests, NOT a limit in USD or CNY. Input tokens and the prices of the provider are not limited here.",
     `Note:     ${vendor.note}`,
   ].join("\n")}\n`;

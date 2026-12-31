@@ -10,7 +10,7 @@ import { tempDir } from "../support/temp.ts";
 import { ALIAS, type Gateway } from "./gateway.ts";
 import { UsageError, type CaseSpec, type ClientName, type Contract, type Json } from "./plan.ts";
 
-/** The only file that a client may read. */
+/** The first synthetic file. Cache cases add a second with an unpredictable name. */
 export const NOTE = "note.txt";
 export const TOOL: Record<ClientName, string> = { claude: "Read", opencode: "read" };
 
@@ -186,6 +186,7 @@ export interface RunOptions {
   directory: string;
   prompt: string;
   note: string | null;
+  next?: { name: string; text: string };
   timeoutMs: number;
   signal: AbortSignal;
 }
@@ -193,10 +194,12 @@ export interface RunOptions {
 /** The directory in which the client works. */
 export const workspaceOf = (directory: string) => join(directory, "work");
 
-export async function runClient({ client, spec, contract, gateway, directory, prompt, note, timeoutMs, signal }: RunOptions): Promise<Ran> {
+export async function runClient({ client, spec, contract, gateway, directory, prompt, note, next, timeoutMs, signal }: RunOptions): Promise<Ran> {
   const work = workspaceOf(directory);
   mkdirSync(work, { recursive: true });
   if (note !== null) writeFileSync(join(work, NOTE), note);
+  if (next) writeFileSync(join(work, next.name), next.text);
+  const readable = [...(note === null ? [] : [NOTE]), ...(next ? [next.name] : [])];
   let outside = 0;
   // For everything that a client wants from elsewhere, such as updates and catalogs: the answer is no.
   const wall = http.createServer((_req, res) => {
@@ -209,7 +212,7 @@ export async function runClient({ client, spec, contract, gateway, directory, pr
   });
   const { origin: refused, close } = await listenLoopback(wall);
   try {
-    const { command, env } = (client.name === "claude" ? claude : openCode)({ client, spec, contract, gateway, directory, prompt });
+    const { command, env } = (client.name === "claude" ? claude : openCode)({ client, spec, contract, gateway, directory, prompt, readable });
     const local = "127.0.0.1,localhost,::1";
     const proxies = { HTTP_PROXY: refused, HTTPS_PROXY: refused, ALL_PROXY: refused, NO_PROXY: local, http_proxy: refused, https_proxy: refused, all_proxy: refused, no_proxy: local };
     const { output, ...ran } = await launch([client.path, ...command], { env: baseEnv(directory, { ...proxies, ...env }), cwd: work, timeoutMs, signal });
@@ -228,12 +231,14 @@ function parseEvents(output: string): Json[] | null {
   }
 }
 
-type Setup = (options: Pick<RunOptions, "client" | "spec" | "contract" | "gateway" | "directory" | "prompt">) => { command: string[]; env: Record<string, string> };
+type Setup = (options: Pick<RunOptions, "client" | "spec" | "contract" | "gateway" | "directory" | "prompt"> & { readable: string[] }) => { command: string[]; env: Record<string, string> };
 
 /** All variables and options are documented at https://code.claude.com/docs/en/env-vars and /cli-reference. */
-const claude: Setup = ({ spec, contract, gateway, directory, prompt }) => ({
+const claude: Setup = ({ spec, contract, gateway, directory, prompt, readable }) => ({
   command: [
-    "--bare", "--restricted", "-p", "--model", ALIAS, "--tools", spec.task === "read" ? TOOL.claude : "", "--permission-mode", "dontAsk", "--strict-mcp-config", "--disable-slash-commands",
+    "--bare", "--restricted", "-p", "--model", ALIAS, "--tools", spec.task !== "short" ? TOOL.claude : "",
+    ...(spec.task === "cache" ? ["--allowedTools", ...readable.map((name) => `Read(./${name})`)] : []),
+    "--permission-mode", "dontAsk", "--strict-mcp-config", "--disable-slash-commands",
     "--no-session-persistence", "--max-turns", String(spec.maxPosts), "--output-format", "stream-json", "--verbose", prompt,
   ],
   env: {
@@ -247,7 +252,7 @@ const claude: Setup = ({ spec, contract, gateway, directory, prompt }) => ({
 const PACKAGES = { "openai-chat": "@opencode/ai/providers/openai-compatible", "openai-responses": "@opencode/ai/providers/openai/responses", "anthropic-messages": "@opencode/ai/providers/anthropic" } as const;
 
 /** See https://opencode.ai/docs/config, /providers and /permissions. The title spares a request that would make one. */
-const openCode: Setup = ({ spec, contract, gateway, directory, prompt }) => {
+const openCode: Setup = ({ spec, contract, gateway, directory, prompt, readable }) => {
   const config = join(directory, ".config", "opencode");
   mkdirSync(config, { recursive: true });
   const provider = {
@@ -259,7 +264,7 @@ const openCode: Setup = ({ spec, contract, gateway, directory, prompt }) => {
   };
   writeFileSync(join(config, "opencode.json"), JSON.stringify({
     $schema: "https://opencode.ai/config.json", update: "disable", snapshots: false, formatter: false, lsp: false, compaction: { auto: false },
-    permissions: [{ action: "*", resource: "*", effect: "deny" }, ...(spec.task === "read" ? [{ action: "read", resource: NOTE, effect: "allow" }] : [])],
+    permissions: [{ action: "*", resource: "*", effect: "deny" }, ...readable.map((name) => ({ action: "read", resource: name, effect: "allow" }))],
     providers: { smoke: provider },
   }));
   return {

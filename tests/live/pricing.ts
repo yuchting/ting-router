@@ -1,7 +1,7 @@
-import { parseRate } from "../../server/cost.ts";
+import { formatCost, parseRate } from "../../server/cost.ts";
 import type { ObservedUsage } from "../../server/inference/usage.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
-import type { Vendor } from "./plan.ts";
+import type { CaseSpec, Vendor } from "./plan.ts";
 
 export const PRICE_DATE = "2026-12-30";
 
@@ -105,4 +105,18 @@ export function estimateCost(vendor: Vendor["id"], model: string, protocol: Prot
   add(cacheRead, readRate);
   add(output, outRate); // Reasoning is already part of this number.
   return { amount: missing && amount === 0n ? null : amount, lowerBound: missing, peak };
+}
+
+/** A planning scenario, not a bound on the inputs, backend charges, or applicable rates. */
+export function planCost(vendor: Vendor["id"], cases: readonly CaseSpec[], prefix: number): string {
+  const catalog: Readonly<Record<string, PriceRow>> = PRICE_LIST[vendor];
+  const cost = (peak: boolean, hits: boolean) => formatCost(cases.reduce((sum, { model, task, maxPosts, outputCap }) => {
+    const row = catalog[model]!;
+    const [inputRate, outputRate, readRate, writeRate = inputRate] = peak && row.peak ? row.peak : row.base;
+    const [input, output, read, write] = [inputRate, outputRate, readRate, writeRate].map((rate) => parseRate(rate)!) as [bigint, bigint, bigint, bigint];
+    const baseline = BigInt(maxPosts) * (2_500n * input + BigInt(outputCap) * output);
+    return sum + baseline + (task === "cache" ? BigInt(prefix) * (hits ? write + 2n * read : 3n * write) : 0n);
+  }, 0n));
+  const show = (hits: boolean) => vendor === "deepseek" ? `CNY ${cost(false, hits)} off-peak / ${cost(true, hits)} peak` : `USD ${cost(false, hits)}`;
+  return `${show(true)} with hits; ${show(false)} without hits`;
 }

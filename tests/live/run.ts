@@ -86,6 +86,10 @@ export async function main(argv: string[], { env, key, repository, say, ask, sig
     journal = openJournal(command.log, [transport.credential], { vendor: vendor.id, repository });
     say(`Results: ${journal.path}`);
     const summary = await run(plan, { transport, clients, journal, signal, say });
+    if (summary.cache) {
+      const { client_changed_prefix, client_cache_markers_missing, upstream_cache_miss, cache_unverified } = summary.cache;
+      say(`Cache non-passes (separate from failures): ${client_changed_prefix} client changed prefix, ${client_cache_markers_missing} missing client markers, ${upstream_cache_miss} upstream miss, ${cache_unverified} unverified.`);
+    }
     say(`${transport.mode === "live" ? "Live run" : "Rehearsal with a fixture, NOT a live result"}: ${summary.passed} passed, ${summary.failed} failed, ${summary.unsupported} unsupported, ${summary.notRun} not run, ${summary.posts} of at most ${plan.maxPosts} requests used.`);
     return summary.passed === plan.cases.length ? 0 : 1;
   } catch (error) {

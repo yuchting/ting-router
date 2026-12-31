@@ -8,7 +8,7 @@ import { Providers } from "../../server/providers.ts";
 import { SecretStore } from "../../server/secret-store.ts";
 import { startTing } from "../support/ting.ts";
 import type { Transport } from "./gate.ts";
-import type { CaseSpec, Plan } from "./plan.ts";
+import type { CaseSpec, Json, Plan } from "./plan.ts";
 
 /** The only model that the clients know. No client and no provider has one of this name. */
 export const ALIAS = "live-smoke";
@@ -22,6 +22,9 @@ export interface Gateway {
   attempts: AttemptRecord[];
   /** Gate admission times, keyed by server trace rather than attempt completion order. */
   sentAtByTrace: ReadonlyMap<string, number>;
+  /** Cache-case original bodies and traces, indexed by admission, never by completion. */
+  inbound: readonly (Json | undefined)[];
+  admittedTraces: readonly (string | null)[];
   markSent(sentAt: number): void;
   stop(): Promise<void>;
 }
@@ -31,10 +34,16 @@ export async function startGateway(plan: Plan, spec: CaseSpec, transport: Transp
   const requests: RequestRecord[] = [];
   const attempts: AttemptRecord[] = [];
   const sentAtByTrace = new Map<string, number>();
-  let pendingTrace: string | null = null;
+  const inbound: (Json | undefined)[] = [];
+  const admittedTraces: (string | null)[] = [];
+  let pending: { traceId: string; original: Json | undefined } | null = null;
   const markSent = (sentAt: number) => {
-    if (pendingTrace !== null) sentAtByTrace.set(pendingTrace, sentAt);
-    pendingTrace = null;
+    if (pending) sentAtByTrace.set(pending.traceId, sentAt);
+    if (spec.task === "cache") {
+      inbound.push(pending?.original);
+      admittedTraces.push(pending?.traceId ?? null);
+    }
+    pending = null;
   };
   // Plain HTTP and loopback are allowed for the fixture alone. In a live run the server is as strict as in production.
   const privateUpstreams = new Set(transport.origin === null ? [] : [transport.origin]);
@@ -46,16 +55,22 @@ export async function startGateway(plan: Plan, spec: CaseSpec, transport: Transp
     hooks: {
       request: (record) => void requests.push(record),
       attempt: (record) => (attempts.push(record), onAttempt(record)),
-      // Do not retain any content. The direct-model gateway calls attempt()
-      // and enters Egress.request() in the same turn. Only admission consumes
-      // the trace; refused and unsent attempts never enter the usage totals.
-      capture: (traceId) => ({
-        original() {}, modified() {}, failed() {}, answer() {},
-        attempt() {
-          pendingTrace = traceId;
-          queueMicrotask(() => { if (pendingTrace === traceId) pendingTrace = null; });
-        },
-      }),
+      // Cache cases retain the original only in memory, before any mutation.
+      // A direct model calls attempt() and enters Egress.request() in the same
+      // turn. Only admission consumes the snapshot and trace.
+      capture: (traceId) => {
+        let original: Json | undefined;
+        return {
+          original(body) { if (spec.task === "cache") original = structuredClone(body); },
+          modified() {}, failed() {}, answer() {},
+          attempt() {
+            const candidate = { traceId, original };
+            pending = candidate;
+            original = undefined;
+            queueMicrotask(() => { if (pending === candidate) pending = null; });
+          },
+        };
+      },
     },
   });
   try {
@@ -65,7 +80,7 @@ export async function startGateway(plan: Plan, spec: CaseSpec, transport: Transp
     const providers = new Providers(ting.db, new SecretStore(ting.db, join(ting.dataDir, "provider.key")), privateUpstreams);
     const { id } = providers.create({ name: plan.vendor.label, format: spec.protocol, baseUrl: plan.vendor.contracts[spec.protocol].base, apiKey: transport.credential });
     providers.setModels(id, [{ upstreamModel: spec.model, alias: ALIAS }]);
-    return { origin: ting.origin, secret, requests, attempts, sentAtByTrace, markSent, stop: ting.stop };
+    return { origin: ting.origin, secret, requests, attempts, sentAtByTrace, inbound, admittedTraces, markSent, stop: ting.stop };
   } catch (error) {
     await ting.stop();
     throw error;

@@ -7,7 +7,7 @@ import { assertClientsPresent, findClient, type Client } from "./clients.ts";
 import { startFixture } from "./fixture.ts";
 import { fixtureTransport, liveTransport } from "./gate.ts";
 import { openJournal } from "./journal.ts";
-import { describePlan, parseCommand, usage, UsageError, VENDORS, type ClientName, type Plan } from "./plan.ts";
+import { describePlan, parseCommand, usage, UsageError, VENDORS, type ClientName, type Plan, type Vendor } from "./plan.ts";
 
 /** 0: every case has passed. 1: at least one has not. 2: refused, and nothing was sent. */
 export type ExitCode = 0 | 1 | 2;
@@ -19,8 +19,10 @@ export interface Surroundings {
   /** Only tests override the checkout for results. */
   repository?: string;
   say(text: string): void;
-  /** Asks the operator, or returns null if there is nobody to ask. */
-  ask: ((question: string) => Promise<string>) | null;
+  terminal: boolean;
+  /** Launcher-only controls, neither of which applies to help, plans, or rehearsals. */
+  keyFromEnvironment?: boolean;
+  promptKey?: (vendor: Vendor["id"]) => Promise<string>;
   signal: AbortSignal;
   /** Replaced in tests, which have to see that a refused run gets nowhere near a provider. */
   run?: (plan: Plan, options: RunCasesOptions) => Promise<Summary>;
@@ -38,16 +40,21 @@ function checkLiveEnvironment(env: NodeJS.ProcessEnv): void {
 const selectedClients = (plan: Plan): Set<ClientName> => new Set(plan.cases.map(({ client }) => client));
 const refusal = (error: UsageError): string => `Refused: ${error.message}\nNothing was sent.`;
 
+function requireTerminal(terminal: boolean, execute: boolean): void {
+  if (!terminal && !execute) throw new UsageError("A live run requires a terminal unless --execute is given.");
+}
+
 /** Read-only launcher preflight. No key, version probes, fixture, or result file. */
-function launchMode(argv: string[], env: NodeJS.ProcessEnv): "live" | "keyless" {
+function launchMode(argv: string[], env: NodeJS.ProcessEnv, terminal: boolean): "live" | "keyless" {
   const command = parseCommand(argv[0], argv.slice(1));
   if (command.kind !== "run" || command.rehearse) return "keyless";
   checkLiveEnvironment(env);
   assertClientsPresent(selectedClients(command.plan), env);
+  requireTerminal(terminal, command.execute);
   return "live";
 }
 
-export async function main(argv: string[], { env, key, repository, say, ask, signal, run = runCases }: Surroundings): Promise<ExitCode> {
+export async function main(argv: string[], { env, key, repository, say, terminal, keyFromEnvironment, promptKey, signal, run = runCases }: Surroundings): Promise<ExitCode> {
   let journal = null;
   let fixture = null;
   try {
@@ -63,6 +70,14 @@ export async function main(argv: string[], { env, key, repository, say, ask, sig
     const { vendor } = plan;
     if (!rehearse) {
       checkLiveEnvironment(env);
+      requireTerminal(terminal, command.execute);
+      if (signal.aborted) throw new UsageError("Interrupted.");
+      if (keyFromEnvironment) say(`Using ${vendor.keyVariable} from the environment.`);
+      else if (promptKey) {
+        key = await promptKey(vendor.id);
+        if (signal.aborted) throw new UsageError("Interrupted.");
+        if (!key) throw new UsageError("No key entered.");
+      }
       if (!key) throw new UsageError(`Set ${vendor.keyVariable} in the environment of this command.`);
       if (!vendor.isKey(key)) throw new UsageError(`${vendor.keyVariable} does not have the form of a key of ${vendor.label}.`);
     }
@@ -73,11 +88,6 @@ export async function main(argv: string[], { env, key, repository, say, ask, sig
       const client = await findClient(name, env);
       clients.set(name, client);
       say(`Client:   ${name} ${client.version}${client.isTested ? "" : " (newer than the version that this test was written for)"}`);
-    }
-    if (!rehearse && !command.execute) {
-      if (ask === null) throw new UsageError("Nobody can be asked here. Add --execute to agree to the plan.");
-      const answer = await ask(`Send up to ${plan.maxPosts} paid requests to ${vendor.label}? Type "yes": `);
-      if (answer.trim() !== "yes") throw new UsageError("Not confirmed.");
     }
     if (signal.aborted) throw new UsageError("Interrupted.");
 
@@ -106,7 +116,7 @@ export async function main(argv: string[], { env, key, repository, say, ask, sig
   }
 }
 
-/** No real file or stdin is read for the key. Close this pipe before starting even a version probe. */
+/** Only the launcher's pipe may carry an environment key. Close it before key entry or client probes. */
 function readLauncherKey(): string | undefined {
   const descriptor = 3;
   if (!fstatSync(descriptor, { throwIfNoEntry: false })?.isFIFO()) return undefined;
@@ -116,6 +126,21 @@ function readLauncherKey(): string | undefined {
     return readFileSync(descriptor, "utf8");
   } finally {
     closeSync(descriptor);
+  }
+}
+
+async function readTerminalKey(vendor: Vendor["id"], signal: AbortSignal): Promise<string> {
+  // Let the terminal driver echo the key and deliver Ctrl+C. Keep Node out of raw mode.
+  const input = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
+  const closed = new AbortController();
+  input.once("close", () => closed.abort());
+  try {
+    return await input.question(`input ${vendor} key: `, { signal: AbortSignal.any([signal, closed.signal]) });
+  } catch {
+    if (signal.aborted) process.stderr.write("\n");
+    return "";
+  } finally {
+    input.close();
   }
 }
 
@@ -129,25 +154,20 @@ if (import.meta.main) {
       stopped.abort();
     });
   }
-  const ask = async (question: string) => {
-    const prompt = createInterface({ input: process.stdin, output: process.stdout });
-    // Ctrl+C at the question is an answer, too.
-    prompt.on("SIGINT", () => process.kill(process.pid, "SIGINT"));
-    try {
-      return await prompt.question(question, { signal: stopped.signal });
-    } catch {
-      return "";
-    } finally {
-      prompt.close();
-    }
-  };
   try {
     const argv = process.argv.slice(2);
     if (argv[0] === "--launch-check") {
-      console.log(launchMode(argv.slice(1), process.env));
+      // Stdout is captured by the launcher, which knows whether its own stdout is a terminal.
+      console.log(launchMode(argv.slice(2), process.env, argv[1] === "terminal"));
     } else {
       const key = readLauncherKey();
-      const result = await main(argv, { env: process.env, key, say: (text) => console.log(text), ask: process.stdin.isTTY && process.stdout.isTTY ? ask : null, signal: stopped.signal });
+      const launched = argv[0] === "--launch-key";
+      const terminal = !!(process.stdin.isTTY && process.stdout.isTTY);
+      const result = await main(launched ? argv.slice(2) : argv, {
+        env: process.env, key, terminal, say: (text) => console.log(text), signal: stopped.signal,
+        keyFromEnvironment: launched && argv[1] === "environment",
+        ...(launched && argv[1] === "terminal" && terminal && process.stderr.isTTY ? { promptKey: (vendor: Vendor["id"]) => readTerminalKey(vendor, stopped.signal) } : {}),
+      });
       process.exitCode = code ?? result;
     }
   } catch (error) {

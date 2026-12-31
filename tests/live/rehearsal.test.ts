@@ -456,6 +456,27 @@ void describe("independent real-client fixture checks", { concurrency: true }, (
     });
   });
 
+  test("routed answer diagnostics accept wrapping but reject extra text without exposing parts", async () => {
+    await together([
+      ["reasoning-claude-messages", "wrapped-final", "wrapped", "passed", "none", 2],
+      ["reasoning-claude-messages", "extra-final", "other", "failed", "model_wrong_answer", 2],
+      ["failover-opencode-messages", "extra-final", "other", "failed", "model_wrong_answer", 3],
+    ] as const, async ([id, fault, format, outcome, category, posts]) => {
+      const { cases, fixture, said, text } = await rehearse([id], { vendor: "openrouter", fault });
+      assert.deepEqual(cases.map((row) => [row.outcome, row.category, row.posts, row.routedAnswer]), [[outcome, category, posts, {
+        format, exactWithExtras: true, matches: { order: true, balance: true, left: true, right: true },
+      }]]);
+      assert.match(said, new RegExp(`Routed answer: ${format}; order match, balance match, LEFT match, RIGHT match; exact answer with extras: yes`));
+      const continuation = JSON.stringify(fixture.requests.at(-1)?.body);
+      for (const label of ["LEFT", "RIGHT"]) {
+        const value = new RegExp(`${label}: ([0-9A-F]{10})`).exec(continuation)?.[1];
+        assert.ok(value);
+        assert.ok(!said.includes(value) && !text.includes(value));
+      }
+      assert.ok(!said.includes("The result is") && !text.includes("The result is"));
+    });
+  });
+
   test("empty and signature-only Messages tool turns report shape without content", async () => {
     await together([
       ["deepseek", "empty-thinking", "reasoning_unverified", "not_produced", 0],

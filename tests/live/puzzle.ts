@@ -39,6 +39,41 @@ export function solveRoute(text: string): Route | null {
   return routeOf(rows, paths);
 }
 
+export interface AnswerDiagnosis {
+  format: "exact" | "wrapped" | "other";
+  exactWithExtras: boolean;
+  matches: { order: boolean; balance: boolean; left: boolean; right: boolean };
+}
+
+/** Inspect the final text without returning any answer text, including the expected parts. */
+export function diagnoseAnswer(text: string, expected: string): AnswerDiagnosis {
+  const exact = text === expected;
+  const at = text.indexOf(expected);
+  const containsExact = at !== -1;
+  const wrapping = /^[\s`*"'‘’“”]*$/;
+  const wrapped = containsExact && wrapping.test(text.slice(0, at)) && wrapping.test(text.slice(at + expected.length));
+  const format = exact ? "exact" : wrapped ? "wrapped" : "other";
+  const fields = expected.split("-");
+  let parts = fields.map(() => containsExact);
+  if (!containsExact) {
+    // Look at corresponding slots in a hyphenated answer, even if spacing or a part is wrong.
+    // Use the best matching candidate (first on ties), not parts from different candidates.
+    let best = -1;
+    for (const [, order, balance, left, right] of text.matchAll(/(?=\b([A-Za-z0-9]+)\s*-\s*([A-Za-z0-9]+)\s*-\s*([A-Za-z0-9]+)\s*-\s*([A-Za-z0-9]+)\b)/g)) {
+      const matches = [order, balance, left, right].map((part, index) => part === fields[index]);
+      const score = matches.filter(Boolean).length;
+      if (score > best) [best, parts] = [score, matches];
+    }
+    if (best < 0) {
+      // No four-slot answer to align. Report exact standalone parts, without accepting the reply.
+      const words = new Set(text.match(/[A-Za-z0-9]+/g));
+      parts = fields.map((field) => words.has(field));
+    }
+  }
+  const [order, balance, left, right] = parts;
+  return { format, exactWithExtras: !exact && containsExact, matches: { order: !!order, balance: !!balance, left: !!left, right: !!right } };
+}
+
 export function newRoute(paths: readonly string[]): Route & { prompt: string } {
   if (paths.length !== FILE_COUNT || new Set(paths).size !== FILE_COUNT) throw new Error("The route needs four distinct files.");
   // Odd multipliers preserve each row's contribution to the balance modulo four.

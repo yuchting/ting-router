@@ -35,9 +35,11 @@ tests/live/openrouter-live-smoke.sh
 
 The launcher checks that the clients needed by the selected cases are available on `PATH`. `TING_CLAUDE` and `TING_OPENCODE` can override their paths; neither is required for a client on `PATH`. Missing clients are listed together with installation hints; the launcher never installs anything.
 
-Without a provider key in the environment, enter it at `input deepseek key: ` or `input openrouter key: `. The terminal echoes the key: it stays visible on screen and in the terminal's scrollback (and in any terminal recording). An empty line or Ctrl+C cancels without sending anything. If `DEEPSEEK_API_KEY` or `OPENROUTER_API_KEY` is already set for the selected provider, the launcher says it is using that variable. Help, plans and rehearsals never prompt for a key. Live runs are refused in CI, and key entry requires a terminal.
+The launcher prints the plan once, before asking for a key. Without a provider key in the environment, read the plan and enter the key at `input deepseek key: ` or `input openrouter key: ` to start the paid run. The terminal echoes the key: it stays visible on screen and in the terminal's scrollback (and in any terminal recording). An empty line or Ctrl+C cancels at the key prompt without sending anything.
 
-Read the plan and then type `yes` to send the paid requests. DeepSeek uses `deepseek-flash` for every case. The original 12 DeepSeek and 24 OpenRouter native cases each have one short reply, one Read and one long-prefix cache case per model, client and format. OpenRouter's original native-format matrix is:
+If `DEEPSEEK_API_KEY` or `OPENROUTER_API_KEY` is already set for the selected provider, the launcher names the variable and starts right after the plan, without a question. Use `--plan` to preview without starting. A live run without a terminal requires both `--execute` and the environment key. Live runs are refused in CI even with `--execute`. Help, plans and rehearsals never prompt for a key.
+
+DeepSeek uses `deepseek-flash` for every case. The original 12 DeepSeek and 24 OpenRouter native cases each have one short reply, one Read and one long-prefix cache case per model, client and format. OpenRouter's original native-format matrix is:
 
 | OpenRouter model | Native format and clients | Reasoning | Output cap | Requests |
 | --- | --- | --- | ---: | ---: |
@@ -59,7 +61,7 @@ In the native matrix, Anthropic models use Messages and OpenAI models use Chat C
 | `--model NAME` | Select by sole or primary model, not by failover backup. A selected failover still uses its listed backup. A cross case is selected by upstream model and can require the other client. |
 | `--log FILE` | A new results file outside the repository, or a `live-smoke-*` file directly in `data/log/`. Otherwise, a new `0600` `data/log/live-smoke-<provider>-<UTC time>-<random>.jsonl` file is used. The path is printed at the start and end of the run. |
 | `--case ID` | One case only. `--help` lists them. |
-| `--execute` | Agrees to the plan without the question. |
+| `--execute` | Allows a live run without a terminal; supply the key in the environment. Not needed in a terminal. |
 | `--rehearse` | Uses a local fixture with a synthetic key. This shows that the test works, and nothing about the provider. |
 
 Exit status: 0 if every case has passed, 1 if not, 2 if the run was refused before anything was sent, 130 or 143 after a signal.
@@ -107,6 +109,8 @@ The terminal and JSONL show input, cache read and write, output, estimated cost 
 
 The first prompt presents a fresh six-row ordering and arithmetic puzzle. The model must compute a visit order and a running balance, then use the remainder of that balance modulo four to select one of four allow-listed synthetic files **before** its first Read. The final answer combines the order and balance with two random values that appear only in the selected file. The harness checks the selected path, the actual tool data, the exact answer, completion of both requests, and any reasoning replayed in the second outbound request. A wrong synthetic file or wrong final answer is reported as `model_wrong_file` or `model_wrong_answer`, distinct from replay failures.
 
+Reasoning and failover cases log `routedAnswer` and show the same facts in the terminal: `format` (`exact`, `wrapped`, or `other`), `exactWithExtras`, and separate matches for order, balance, LEFT and RIGHT. A recognizable four-part answer is checked by position; if none is recognizable, the flags show exact standalone parts found in the reply. These flags are diagnostic, not a pass criterion. The complete final reply, including every text block after the last Read, must be exact or surrounded only by whitespace, backticks, asterisks or straight/curly quotes. Explanations, other punctuation, and internal changes still fail even if all four parts match. Neither the reply nor any part of the expected answer is logged.
+
 Solving the puzzle does not guarantee that the provider emits reasoning. A completed puzzle with no observed tool-turn reasoning is `reasoning_unverified`, not a replay pass. `reasoning_not_replayed` and `reasoning_observation_failed` are failures. The plan still assumes 2,500 uncached input tokens per send for these cases; a long replay can exceed that estimate. Request limits, effort and output caps are unchanged.
 
 DeepSeek runs `deepseek-flash` across all four client/format rows: thinking enabled in Chat and Messages, `high` in Responses (also the Chat default with thinking enabled). DeepSeek documents sending prior `reasoning_content` unchanged when Chat tools are present. Messages replays its native `thinking` blocks; Responses replays plaintext `reasoning.content`, not encrypted items or summaries. OpenRouter runs Sonnet 5.6 in both Messages clients and GPT-6.2 Sol in OpenCode Chat and Responses. Both use `medium`, a documented effort above `low` that leaves more of the 4096-token cap for the answer than `high`.
@@ -140,7 +144,7 @@ Two fixture cases currently do not pass: DeepSeek Responses plaintext reasoning 
 
 - WebSockets, `/compact`, or actual cache billing. Reasoning replay compares the native fields on the wire; it does not authenticate provider-issued opaque data. Rehearsal does not verify any real provider's cache or acceptance.
 - Which backend of OpenRouter answered, or how often OpenRouter tried another one by itself. ting-router refuses the `provider` field from clients, so this test cannot pin a backend.
-- The launcher passes the selected provider key over a pipe, not in the runner's initial environment, arguments, or a handoff file. The clients are given only temporary gateway credentials. This is not a sandbox against same-user processes: the operator's shell may still hold the key, and the runner uses it in memory. Run only trusted client binaries.
+- The key is read from the terminal or, if set in the environment, handed from the launcher to the runner over a pipe. It is not in the runner's initial environment, arguments, or a handoff file. The clients are given only temporary gateway credentials. This is not a sandbox against same-user processes: the operator's shell may still hold the key, and the runner uses it in memory. Run only trusted client binaries.
 - Proxy variables send other client connections to a wall that refuses and counts them. A client that ignores these variables is not stopped. Policies installed by a Claude Code administrator still apply.
 
 ## Where the values come from
@@ -161,4 +165,4 @@ npm run check:live
 TING_CLAUDE=/path/claude TING_OPENCODE=/path/opencode node --test tests/live/rehearsal.test.ts
 ```
 
-The first command needs neither client nor network. The second runs both real clients against the fixture, and is best run where there is no network but loopback. It runs independent fixture plans in up to four lanes, keeps each plan serial, and isolates the timeout and process-cleanup checks from those lanes. It runs each launcher's full matrix once. `npm run check` and CI cover nothing in this directory.
+The first command needs neither client nor network; its terminal tests use the Linux `script` utility (util-linux). The second runs both real clients against the fixture, and is best run where there is no network but loopback. It runs independent fixture plans in up to four lanes, keeps each plan serial, and isolates the timeout and process-cleanup checks from those lanes. It runs each launcher's full matrix once. `npm run check` and CI cover nothing in this directory.

@@ -31,6 +31,33 @@ test("rejects incomplete, ambiguous or malformed route prompts", () => {
   }
 });
 
+const expected = "BDACEF-26325-12AB345678-CD12345678";
+const allParts = { order: true, balance: true, left: true, right: true };
+
+test("only permitted surrounding characters turn an exact routed answer into a wrapped pass", () => {
+  assert.deepEqual(puzzle.diagnoseAnswer(expected, expected), { format: "exact", exactWithExtras: false, matches: allParts });
+  for (const actual of [` ${expected}\n`, `\`\`\`\n${expected}\n\`\`\``, `  **\"${expected}\"**\t`, `‘${expected}’`]) {
+    assert.deepEqual(puzzle.diagnoseAnswer(actual, expected), { format: "wrapped", exactWithExtras: true, matches: allParts });
+  }
+  for (const actual of [`The result is ${expected}.`, `\`\`\`text\n${expected}\n\`\`\``, `(${expected})`, `_${expected}_`, `${expected} ${expected}`, `${expected}X`]) {
+    assert.deepEqual(puzzle.diagnoseAnswer(actual, expected), { format: "other", exactWithExtras: true, matches: allParts });
+  }
+});
+
+test("routed answer facts report parts separately without retaining client text or expected values", () => {
+  const diagnose = (text: string) => puzzle.diagnoseAnswer(text, expected);
+  for (const [index, field] of Object.keys(allParts).entries()) {
+    const parts = expected.split("-");
+    parts[index] = "NOTMATCHED";
+    assert.deepEqual(diagnose(parts.join("-")), { format: "other", exactWithExtras: false, matches: { ...allParts, [field]: false } });
+  }
+  assert.deepEqual(diagnose("BDACEF-26325-CD12345678-12AB345678").matches, { ...allParts, left: false, right: false });
+  assert.deepEqual(diagnose("BDACEF-26325-12AB345678").matches, { ...allParts, right: false });
+  assert.deepEqual(diagnose(expected.replaceAll("-", " - ")), { format: "other", exactWithExtras: false, matches: allParts });
+  const report = JSON.stringify(diagnose(`arbitrary provider text: ${expected}`));
+  for (const content of ["arbitrary provider text", ...expected.split("-")]) assert.ok(!report.includes(content));
+});
+
 test("generates varied routes with four distinct candidate paths and a hidden answer prefix", () => {
   const prefixes = new Set<string>();
   for (let i = 0; i < 16; i++) {

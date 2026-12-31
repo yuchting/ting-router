@@ -14,7 +14,7 @@ import { Gate, type CaseGate, type Transport } from "./gate.ts";
 import { ALIAS, startGateway, type Gateway } from "./gateway.ts";
 import type { Journal } from "./journal.ts";
 import { chained, contractOf, needsReplay, upstreamOf, type CaseSpec, type ClientName, type Json, type Plan } from "./plan.ts";
-import { newRoute } from "./puzzle.ts";
+import { diagnoseAnswer, newRoute, type AnswerDiagnosis } from "./puzzle.ts";
 import { missingReasoning, type ReasoningReplay, type ReasoningShape } from "./reasoning.ts";
 import { caseUsage, formatUsage, totalUsage, type UsageReport } from "./usage.ts";
 
@@ -84,7 +84,11 @@ export interface RunCasesOptions {
 }
 
 const random = () => randomBytes(5).toString("hex").toUpperCase();
+const hasRoutePuzzle = ({ task }: CaseSpec) => task === "reasoning" || task === "failover";
 const formatShape = (shape: ReasoningShape | null) => shape === null ? "shape unknown" : `${shape.blocks} blocks, ${shape.withText} with text, ${shape.withSignature} with signature/data`;
+const matchLabel = (matches: boolean) => matches ? "match" : "no match";
+const formatAnswer = ({ format, exactWithExtras, matches }: AnswerDiagnosis) =>
+  `Routed answer: ${format}; order ${matchLabel(matches.order)}, balance ${matchLabel(matches.balance)}, LEFT ${matchLabel(matches.left)}, RIGHT ${matchLabel(matches.right)}; exact answer with extras: ${exactWithExtras ? "yes" : "no"}.`;
 const REPLAY_LABEL: Record<ReasoningReplay, string> = {
   verified: "reasoning replay verified",
   not_produced: "reasoning replay NOT verified (not produced)",
@@ -119,7 +123,7 @@ export async function runCases(plan: Plan, options: RunCasesOptions): Promise<Su
       const client = clients.get(spec.client)!;
       const reason = signal.aborted ? "interrupted" : stop;
       const { outcome, category, row, usage, reasoningReplay, modelUsage } = reason === null ? await runCase(plan, spec, gate, client, options) : {
-        outcome: "not_run" as const, category: reason, row: { posts: 0, cache: null, cross: null, failover: null, injectedFailures: 0, reasoningObservation: null }, usage: caseUsage(plan.vendor.id, spec.model, 0, []),
+        outcome: "not_run" as const, category: reason, row: { posts: 0, cache: null, cross: null, failover: null, injectedFailures: 0, reasoningObservation: null, routedAnswer: null }, usage: caseUsage(plan.vendor.id, spec.model, 0, []),
         reasoningReplay: needsReplay(spec) ? "not_observed" as const : "not_applicable" as const, modelUsage: [] as [string, UsageReport][],
       };
       for (const [model, report] of modelUsage) byModel.get(model)!.push(report);
@@ -131,6 +135,7 @@ export async function runCases(plan: Plan, options: RunCasesOptions): Promise<Su
       else if (outcome === "reasoning_unverified" || outcome === "opaque_unverified") summary.backlogUnverified![outcome] += 1;
       else summary[outcome === "not_run" ? "notRun" : outcome] += 1;
       say(`${transport.mode === "live" ? "LIVE   " : "FIXTURE"} ${spec.id} ${outcome}${category === "none" || category === outcome ? "" : ` (${category})`}: ${formatUsage(usage, transport.mode)}; ${REPLAY_LABEL[reasoningReplay]}`);
+      if (row.routedAnswer) say(`  ${formatAnswer(row.routedAnswer)}`);
       if (row.reasoningObservation) {
         const { issue, shape } = row.reasoningObservation;
         say(`  Tool-turn reasoning: ${formatShape(shape)}${issue ? `; ${issue}` : ""}.`);
@@ -201,7 +206,7 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
   const isCombo = isCross || isFailover;
   const isCache = spec.task === "cache";
   const isChain = chained(spec);
-  const routed = spec.task === "reasoning" || isFailover;
+  const routed = hasRoutePuzzle(spec);
   const isRead = spec.task === "read" || isCross || spec.task === "reasoning";
   const replay = needsReplay(spec);
   const upstream = upstreamOf(spec);
@@ -274,6 +279,7 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
   const { requests = [], attempts = [] } = gateway ?? {};
   const { posts = 0, refused = [], bodies = [] } = entry ?? {};
   const seen = ran?.events ? READERS[spec.client](ran.events, spec, client) : null;
+  const routedAnswer = route && seen ? diagnoseAnswer(seen.text, marker) : null;
   const call = seen?.calls.length === 1 ? seen.calls[0]! : null;
   const [firstRead, secondRead] = seen?.calls ?? [];
   const readPath = (protocol: Protocol, body: Json | undefined, read?: Call) => {
@@ -316,7 +322,7 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
     toolResultSent: pathsSent && (isChain ? !!chainSent : isRead ? call !== null && bodies.length === 2 && !leakedResult(bodies[0]) &&
       returnsResult(upstream, bodies[1]!, call, hasResult) && (!isCross || (crossInbound !== undefined && returnsResult(spec.protocol, crossInbound, call, hasResult))) : bodies.length === 1 && !leakedResult(bodies[0])),
     reasoningReplayed: reasoningReplay === "verified" ? true : reasoningReplay === "not_replayed" ? false : null,
-    marker: route ? seen?.text.trim() === marker : seen?.text.includes(marker) === true,
+    marker: route ? routedAnswer !== null && routedAnswer.format !== "other" : seen?.text.includes(marker) === true,
   };
   const backupModel = spec.backupModel;
   const modelUsage: [string, UsageReport][] = [];
@@ -352,7 +358,7 @@ async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, {
     outcome, category, reasoningReplay, usage, modelUsage,
     row: { posts, blocked: refused.length, blockedFor: [...new Set(refused)], latencyMs, clientOutsideAttempts: ran?.outside ?? null, clientLeftovers: ran?.leftovers ?? null, checks,
       answers: attempts.slice(0, spec.maxPosts + Number(isFailover)).map((attempt) => isInjected(attempt, entry) ? { outcome: "injected_failure" } : describe(attempt, attempt.position === 1 && backupModel ? backupModel : spec.model)),
-      ...(replay ? { reasoningObservation } : {}), ...(cache ? { cache } : {}), ...(cross ? { cross } : {}),
+      ...(route ? { routedAnswer } : {}), ...(replay ? { reasoningObservation } : {}), ...(cache ? { cache } : {}), ...(cross ? { cross } : {}),
       ...(isFailover ? { injectedFailures: Number(!!entry?.injected), failover: { sequence, session, opaque, thinking: { a: entry?.thinkingShape(0) ?? null, b: entry?.thinkingShape(1) ?? null } } } : {}),
     },
   };
@@ -405,33 +411,37 @@ interface Seen {
   finished: boolean;
   /** Whether it has only the tools that it was given, if the client reports that. */
   confined: boolean | null;
-  /** The last text of the assistant. */
+  /** The final assistant reply for a route puzzle, or the last text for a native marker check. */
   text: string;
   calls: Call[];
 }
 
 const READERS: Record<ClientName, (events: Json[], spec: CaseSpec, client: Client) => Seen> = {
   claude(events, spec, client) {
-    const blocks = (type: string): Json[] => events.filter((event) => event.type === type).flatMap(({ message }) => (Array.isArray(message?.content) ? (message.content as Json[]) : []));
+    const content = ({ message }: Json): Json[] => Array.isArray(message?.content) ? message.content as Json[] : [];
+    const blocks = (type: string, from = events): Json[] => from.filter((event) => event.type === type).flatMap(content);
+    const finalTurn = events.slice(events.findLastIndex((event) => event.type === "user" && content(event).some(({ type }) => type === "tool_result")) + 1);
+    const reply = (from: Json[]) => blocks("assistant", from).filter(({ type }) => type === "text").map(({ text }) => String(text ?? ""));
     const [init, ...more] = events.filter(({ type, subtype }) => type === "system" && subtype === "init");
     const results = events.filter(({ type }) => type === "result");
     const returned = new Map(blocks("user").filter(({ type }) => type === "tool_result").map((block) => [block.tool_use_id as string, block]));
     return {
       finished: results.length === 1 && results[0]!.subtype === "success" && results[0]!.is_error === false && results[0]!.stop_reason === "end_turn",
       confined: more.length === 0 && init?.model === ALIAS && init.claude_code_version === client.version && isDeepStrictEqual([init.tools, init.mcp_servers], [spec.task === "short" ? [] : [TOOL.claude], []]),
-      text: String(blocks("assistant").filter(({ type }) => type === "text").at(-1)?.text ?? ""),
+      text: hasRoutePuzzle(spec) ? reply(finalTurn).join("") : reply(events).at(-1) ?? "",
       calls: blocks("assistant").filter(({ type }) => type === "tool_use").map(({ id, name }) => {
         const result = returned.get(id as string);
         return { id: String(id), name: String(name), succeeded: result !== undefined && result.is_error !== true, output: JSON.stringify(result?.content ?? null) };
       }),
     };
   },
-  opencode(events) {
-    const parts = (type: string): Json[] => events.filter((event) => event.type === type).map(({ part }) => (part ?? {}) as Json);
+  opencode(events, spec) {
+    const parts = (type: string, from = events): Json[] => from.filter((event) => event.type === type).map(({ part }) => (part ?? {}) as Json);
+    const finalTurn = events.slice(events.findLastIndex(({ type }) => type === "tool_use") + 1);
     return {
       finished: events.every(({ type }) => type !== "error") && parts("step_finish").at(-1)?.reason === "stop",
       confined: null,
-      text: String(parts("text").at(-1)?.text ?? ""),
+      text: hasRoutePuzzle(spec) ? parts("text", finalTurn).map(({ text }) => String(text ?? "")).join("") : String(parts("text").at(-1)?.text ?? ""),
       calls: parts("tool_use").map(({ id, tool, state }) => ({ id: String(id), name: String(tool), succeeded: state?.status === "completed", output: String(state?.output ?? "") })),
     };
   },

@@ -21,6 +21,9 @@ import { CASES, contractOf, parseCommand, planOf, UsageError, VENDORS, type Case
 import { main, type Surroundings } from "./run.ts";
 // Keep the check:live entry point under tests/live. Rehearsal uses real clients and remains separate.
 import "./cache.test.ts";
+import "./combo-witness.test.ts";
+import "./listener-check.test.ts";
+import "./puzzle.test.ts";
 import "./launch.test.ts";
 import "./reasoning.test.ts";
 import "./reported-cost.test.ts";
@@ -44,22 +47,37 @@ function bodyFor({ vendor, cases }: Plan, protocol: Protocol, extra: Json = {}):
 
 // --- The command ---
 
-test("OpenRouter defaults to exactly four native models, and selectors narrow the plan", () => {
+test("backlog tiers enumerate exact paid and injected counts", () => {
+  for (const [vendor, full, counts] of [["deepseek", 50, [8, 12, 6, 2]], ["openrouter", 77, [8, 12, 9, 3]]] as const) {
+    const plan = (...argv: string[]) => parseCommand(vendor, argv).plan;
+    assert.equal(plan().maxPosts, full);
+    assert.equal(plan("--tier", "reasoning").maxPosts, counts[0]);
+    assert.equal(plan("--tier", "cross").maxPosts, counts[1]);
+    assert.equal(plan("--tier", "failover").maxPosts, counts[2]);
+    assert.equal(plan("--tier", "failover").maxInjections, counts[3]);
+    assert.ok(plan("--tier", "reasoning").cases.every(({ outputCap }) => outputCap === 4096));
+    assert.equal(new Set(plan("--tier", "cross").cases.map(({ protocol, upstreamProtocol }) => `${protocol}:${upstreamProtocol}`)).size, 6);
+    assert.throws(() => planOf(VENDORS[vendor], [...plan().cases, plan().cases[0]!]), UsageError);
+  }
+});
+
+test("OpenRouter keeps its original native matrix, and selectors narrow the plan", () => {
   const command = (...argv: string[]) => parseCommand("openrouter", argv).plan;
-  const { cases, maxPosts } = command();
+  const native = (cases: readonly CaseSpec[]) => cases.filter(({ task }) => task === "short" || task === "read" || task === "cache");
+  const cases = native(command().cases);
   const matrix = [
     ["anthropic/claude-haiku-5.5", "off", 512, ["claude:anthropic-messages", "opencode:anthropic-messages"]],
     ["anthropic/claude-sonnet-5.6", "low", 2048, ["claude:anthropic-messages", "opencode:anthropic-messages"]],
     ["openai/gpt-6-luna", "off", 512, ["opencode:openai-chat", "opencode:openai-responses"]],
     ["openai/gpt-6.2-sol", "low", 2048, ["opencode:openai-chat", "opencode:openai-responses"]],
   ] as const;
-  assert.deepEqual([cases.length, new Set(cases.map(({ id }) => id)).size, maxPosts], [24, 24, 48]);
+  assert.deepEqual([cases.length, new Set(cases.map(({ id }) => id)).size, planOf(VENDORS.openrouter, cases).maxPosts], [24, 24, 48]);
   assert.equal(command("--tier", "basic").maxPosts, 8);
   assert.equal(command("--tier", "cache").maxPosts, 24);
   for (const [model, reasoning, outputCap, rows] of matrix) {
     const own = cases.filter((entry) => entry.model === model);
-    assert.deepEqual(command("--model", model).cases, own);
-    assert.equal(command("--model", model).maxPosts, 12);
+    assert.deepEqual(native(command("--model", model).cases), own);
+    assert.equal(planOf(VENDORS.openrouter, own).maxPosts, 12);
     for (const [task, posts] of [["short", 1], ["read", 2], ["cache", 3]] as const) {
       const entries = own.filter((entry) => entry.task === task);
       assert.deepEqual(entries.map(({ client, protocol }) => `${client}:${protocol}`).sort(), [...rows].sort());
@@ -69,7 +87,7 @@ test("OpenRouter defaults to exactly four native models, and selectors narrow th
       }
     }
   }
-  assert.throws(() => planOf(VENDORS.openrouter, [...cases, cases[0]!]), UsageError);
+  assert.throws(() => planOf(VENDORS.openrouter, [...command().cases, cases[0]!]), UsageError);
   assert.throws(() => command("--model", "author/model"), UsageError);
   assert.throws(() => parseCommand("deepseek", ["--model", "deepseek-v4-pro"]), UsageError);
 });
@@ -81,7 +99,7 @@ test("OpenRouter explains native formats and each case's endpoint, reasoning, ca
   for (const entry of parseCommand("openrouter", []).plan.cases) {
     const line = said.split("\n").find((row) => row.includes(entry.id));
     assert.ok(line);
-    for (const part of [entry.protocol, String(entry.outputCap), entry.client, entry.reasoning, `at most ${entry.maxPosts} request`, VENDORS.openrouter.contracts[entry.protocol].url]) assert.ok(line.includes(part), part);
+    for (const part of [entry.protocol, String(entry.outputCap), entry.client, entry.reasoning, `at most ${entry.maxPosts} request`, VENDORS.openrouter.contracts[entry.upstreamProtocol ?? entry.protocol].url]) assert.ok(line.includes(part), part);
     assert.ok(said.includes(entry.model));
   }
 });
@@ -97,14 +115,15 @@ test("gate checks the exact output cap rather than allowing any smaller cap", ()
 
 test("the plan has the promised limits, and a run cannot have more", () => {
   const command = (...argv: string[]) => parseCommand("deepseek", argv).plan;
-  assert.deepEqual([command().maxPosts, command().cases], [24, CASES]);
+  assert.deepEqual(command().cases.slice(0, CASES.length), CASES);
+  assert.equal(planOf(VENDORS.deepseek, CASES).maxPosts, 24);
   assert.deepEqual([command("--tier", "cache").maxPosts, command("--tier", "cache").cases.length], [12, 4]);
   assert.ok(command("--tier", "cache").cases.every(({ task, maxPosts }) => task === "cache" && maxPosts === 3));
   assert.deepEqual([command("--tier", "basic").maxPosts, command("--tier", "basic").cases.length], [4, 4]);
   assert.deepEqual(command("--tier", "full"), command());
   assert.deepEqual(command("--case", "opencode-chat-read").cases, [spec("opencode-chat-read")]);
   assert.equal(command("--case", "opencode-chat-read").maxPosts, 2);
-  assert.throws(() => planOf(VENDORS.deepseek, [...CASES, CASES[0]!]), UsageError);
+  assert.throws(() => planOf(VENDORS.deepseek, [...command().cases, CASES[0]!]), UsageError);
   for (const protocol of ["openai-chat", "openai-responses", "anthropic-messages"]) assert.ok(CASES.some((entry) => entry.protocol === protocol && entry.task === "read"));
 });
 
@@ -158,13 +177,15 @@ const KEYS = { DEEPSEEK_API_KEY: VENDORS.deepseek.syntheticKey(RANDOM), OPENROUT
 test("no arguments defaults to the confirmed full DeepSeek run and a new private log", async (t) => {
   const refused = await attempt(t, ["deepseek"], { env: KEYS, answer: "no", explicitLog: false });
   assert.deepEqual([refused.code, refused.reached, refused.hasData], [2, [], false]);
-  assert.match(refused.said, /at most 24 POST requests/);
+  assert.match(refused.said, /at most 50 POST requests/);
+  assert.match(refused.said, /2 unsent local failures/);
+  assert.match(refused.said, /Extra tiers list-price estimate.*typical.*full cap/);
   assert.match(refused.said, /Refused: Not confirmed/);
   assert.doesNotMatch(refused.said, /^Results:/m);
   const paths = new Set<string>();
   for (let i = 0; i < 2; i += 1) {
     const { code, reached, casesRun, repository, said } = await attempt(t, ["deepseek"], { env: KEYS, answer: "yes", explicitLog: false });
-    assert.deepEqual([code, reached, casesRun], [0, ["live"], CASES]);
+    assert.deepEqual([code, reached, casesRun], [0, ["live"], parseCommand("deepseek", []).plan.cases]);
     const path = /^Results: (.+)$/m.exec(said)?.[1];
     assert.ok(path);
     assert.match(relative(repository, path), /^data\/log\/live-smoke-deepseek-[^/]+\.jsonl$/);
@@ -220,7 +241,7 @@ test("the plan is shown first, says what it does not limit, and needs neither ke
   assert.deepEqual([code, reached, hasLog, hasData], [0, [], false, false]);
   const help = await attempt(t, ["openrouter", "--help"], { clients: false, explicitLog: false });
   assert.deepEqual([help.code, help.hasLog, help.hasData], [0, false, false]);
-  for (const text of ["OpenRouter, for real and at your cost", "at most 48 POST requests", "8,000", "extra list-price estimate", "NOT a limit in USD", ...parseCommand("openrouter", []).plan.cases.map(({ id }) => id)]) assert.ok(said.includes(text), text);
+  for (const text of ["OpenRouter, for real and at your cost", "at most 77 POST requests", "3 unsent local failures", "8,000", "extra list-price estimate", "NOT a limit in USD", ...parseCommand("openrouter", []).plan.cases.map(({ id }) => id)]) assert.ok(said.includes(text), text);
 });
 
 test("a confirmed run starts once with the right provider", async (t) => {
@@ -490,6 +511,40 @@ test("requests at the same time do not get past the limit of their case", async 
   assert.deepEqual([gate.posts, entry.posts, entry.refused.length, new Set(entry.refused)], [1, 1, 11, new Set(["case_budget"])]);
 });
 
+test("failover admits only A, an unsent second-turn A, B on that same turn, then A", async (t) => {
+  const plan = parseCommand("openrouter", ["--case", "failover-opencode-messages"]).plan;
+  const spec = plan.cases[0]!;
+  const key = plan.vendor.syntheticKey(RANDOM);
+  const gate = new Gate(plan, liveTransport(plan, key));
+  let candidate = { traceId: "first", position: 0 };
+  const entry = gate.open(spec, undefined, undefined, () => candidate);
+  const original = Egress.prototype.request;
+  const sent: EgressRequest[] = [];
+  Egress.prototype.request = async function (request) {
+    sent.push(request);
+    return { statusCode: 400 } as Awaited<ReturnType<typeof original>>;
+  };
+  const uninstall = gate.install();
+  t.after(() => { uninstall(); Egress.prototype.request = original; });
+  const egress = new Egress({} as never, {} as never, new Set());
+  const a = outbound(plan, spec.protocol, key);
+  const b = outbound(plan, spec.protocol, key, { body: bodyFor(plan, spec.protocol, { model: spec.backupModel }) });
+  await egress.request(a);
+  await assert.rejects(egress.request(a), { code: "live_gate_refused" });
+  candidate = { traceId: "second", position: 0 };
+  await assert.rejects(egress.request(a), { code: "connect_failed" });
+  assert.deepEqual([sent.length, entry.posts, gate.injections], [1, 1, 1]);
+  candidate = { traceId: "unrelated", position: 1 };
+  await assert.rejects(egress.request(b), { code: "live_gate_refused" });
+  candidate = { traceId: "second", position: 1 };
+  await egress.request(b);
+  candidate = { traceId: "third", position: 0 };
+  await egress.request(a);
+  await assert.rejects(egress.request(a), { code: "live_gate_refused" });
+  assert.deepEqual([gate.posts, gate.injections, sent.length], [3, 1, 3]);
+  assert.ok(sent[0] === a && sent[1] === b && sent[2] === a);
+});
+
 test("cache continuations are counted before their live pause and never rewrite the body", async (t) => {
   const original = Egress.prototype.request;
   const seen: EgressRequest[] = [];
@@ -543,8 +598,8 @@ test("the limit of the run holds over all cases, whatever a case may do", async 
   for (let count = 0; count < 3; count += 1) await post();
   assert.equal(await settled(fixture, 3), 3);
   assert.deepEqual([gate.posts, second.posts, second.refused], [3, 1, ["run_budget", "run_budget"]]);
-  assert.equal(VENDORS.deepseek.maxRunPosts, 24);
-  assert.equal(VENDORS.openrouter.maxRunPosts, 48);
+  assert.equal(VENDORS.deepseek.maxRunPosts, 50);
+  assert.equal(VENDORS.openrouter.maxRunPosts, 77);
 });
 
 test("the gate covers every way out of the server, and is gone afterwards", async (t) => {

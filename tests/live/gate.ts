@@ -5,7 +5,8 @@ import { isDeepStrictEqual } from "node:util";
 import { Egress, EgressError, type EgressRequest } from "../../server/egress.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
 import { TOOL } from "./clients.ts";
-import { CACHE_PAUSE_MS, contractOf, UsageError, type CaseSpec, type Contract, type Json, type Plan } from "./plan.ts";
+import { OpaqueTurnWitness, witnessFailover, type FailoverWitnessResult } from "./combo-witness.ts";
+import { CACHE_PAUSE_MS, needsReplay, outboundContract, upstreamOf, UsageError, type CaseSpec, type Contract, type Json, type Plan } from "./plan.ts";
 import { ReasoningWitness, type ReasoningReplay } from "./reasoning.ts";
 import { OpenRouterCostObserver } from "./reported-cost.ts";
 import { StreamWitness } from "./stream-witness.ts";
@@ -24,7 +25,8 @@ export function fixtureTransport({ vendor }: Plan, origin: string, random: strin
   return Object.freeze({ mode: "fixture", credential: vendor.syntheticKey(random), origin });
 }
 
-export type Refusal = "no_open_case" | "wrong_target" | "wrong_credential" | "unplanned_request" | "case_budget" | "run_budget";
+export type Refusal = "no_open_case" | "wrong_target" | "wrong_credential" | "unplanned_request" | "unexpected_attempt" | "case_budget" | "run_budget";
+export interface Candidate { traceId: string; position: number }
 
 export interface CaseGate {
   /** Requests that were let through, whatever became of them. */
@@ -34,7 +36,9 @@ export interface CaseGate {
   readonly bodies: readonly Json[];
   /** Only OpenRouter: USD charge reported for each admitted request, in admission order. */
   readonly reportedCosts: readonly (number | null)[];
+  readonly injected: Candidate | null;
   reasoningReplay(callId: string | null): ReasoningReplay;
+  failoverReplay(thirdInbound: Json | undefined): FailoverWitnessResult | null;
   close(): void;
 }
 
@@ -43,8 +47,13 @@ interface Open {
   contract: Contract;
   onRefusal: () => void;
   onSent: (sentAt: number) => void;
+  candidate: () => Candidate | undefined;
+  traces: string[];
+  injected: Candidate | null;
   reasoning: ReasoningWitness | null;
   reasoningStream: StreamWitness | null;
+  opaque: ({ turn: OpaqueTurnWitness; stream: StreamWitness } | undefined)[];
+  protocol: Protocol;
   posts: number;
   refused: Refusal[];
   bodies: Json[];
@@ -63,6 +72,7 @@ export class Gate {
   private readonly plan: Plan;
   private current: Open | null = null;
   private total = 0;
+  private localFailures = 0;
 
   constructor(plan: Plan, transport: Transport) {
     this.plan = plan;
@@ -74,9 +84,14 @@ export class Gate {
     return this.total;
   }
 
-  open(spec: CaseSpec, onRefusal: () => void = () => undefined, onSent: (sentAt: number) => void = () => undefined): CaseGate {
-    const reasoning = spec.task === "read" && spec.reasoning === "low" ? new ReasoningWitness(spec.protocol) : null;
-    const own: Open = { spec, contract: contractOf(this.plan.vendor, spec), onRefusal, onSent, reasoning, reasoningStream: null, posts: 0, refused: [], bodies: [], reportedCosts: [] };
+  get injections(): number {
+    return this.localFailures;
+  }
+
+  open(spec: CaseSpec, onRefusal: () => void = () => undefined, onSent: (sentAt: number) => void = () => undefined, candidate: () => Candidate | undefined = () => undefined): CaseGate {
+    const protocol = upstreamOf(spec);
+    const reasoning = needsReplay(spec) ? new ReasoningWitness(protocol, this.plan.vendor.id) : null;
+    const own: Open = { spec, protocol, contract: outboundContract(this.plan.vendor, spec), onRefusal, onSent, candidate, traces: [], injected: null, reasoning, reasoningStream: null, opaque: [], posts: 0, refused: [], bodies: [], reportedCosts: [] };
     this.current = own;
     return {
       get posts() {
@@ -85,6 +100,12 @@ export class Gate {
       refused: own.refused,
       bodies: own.bodies,
       reportedCosts: own.reportedCosts,
+      get injected() { return own.injected; },
+      failoverReplay: (thirdInbound) => spec.task === "failover" && protocol !== "openai-chat"
+        ? witnessFailover(protocol, [0, 1].map((index) => {
+          const observed = own.opaque[index];
+          return observed?.stream.failed === false ? observed.turn : undefined;
+        }), own.bodies, thirdInbound) : null,
       reasoningReplay: (id) => {
         if (!reasoning) return "not_applicable";
         if (own.reasoningStream?.failed) return "observation_failed";
@@ -111,10 +132,26 @@ export class Gate {
     if (!own) throw refuse("no_open_case");
     if (!this.isTarget(request, own)) throw refuse("wrong_target");
     if (!this.isCredential(request, own)) throw refuse("wrong_credential");
-    const body = this.planned(request, own);
-    if (!body) throw refuse("unplanned_request");
     if (own.posts >= own.spec.maxPosts) throw refuse("case_budget");
     if (this.total >= Math.min(this.plan.maxPosts, this.plan.vendor.maxRunPosts)) throw refuse("run_budget");
+    const candidate = own.candidate();
+    const failover = own.spec.task === "failover";
+    const inject = failover && own.posts === 1 && own.injected === null;
+    const position = failover && own.posts === 1 && !inject ? 1 : 0;
+    if (failover && (!candidate || candidate.position !== position || (position === 1 ? candidate.traceId !== own.injected?.traceId : own.traces.includes(candidate.traceId) || candidate.traceId === own.injected?.traceId))) {
+      throw refuse("unexpected_attempt");
+    }
+    const model = position === 1 ? own.spec.backupModel : own.spec.model;
+    const body = model === undefined ? null : this.planned(request, own, model);
+    if (!body) throw refuse("unplanned_request");
+    if (inject) {
+      if (this.localFailures >= Math.min(this.plan.maxInjections, this.plan.vendor.maxRunInjections)) throw refuse("run_budget");
+      own.injected = candidate!;
+      this.localFailures += 1;
+      // The server sees a temporary connection failure, but no socket opens and no cost or usage slot is created.
+      throw new EgressError("connect_failed", "Injected smoke failure.");
+    }
+    if (candidate) own.traces.push(candidate.traceId);
     own.posts += 1;
     this.total += 1;
     own.bodies.push(body);
@@ -133,14 +170,19 @@ export class Gate {
     const live = this.transport.mode === "live";
     const observe = (own: Open, index: number) => {
       const reasoning = index === 0 ? own.reasoning : null;
-      const cost = this.plan.vendor.id === "openrouter" ? new OpenRouterCostObserver(own.spec.protocol) : null;
-      if (!reasoning && !cost) return null;
+      const cost = this.plan.vendor.id === "openrouter" ? new OpenRouterCostObserver(own.protocol) : null;
+      const opaque = own.spec.task === "failover" && index < 2 && own.protocol !== "openai-chat" ? new OpaqueTurnWitness(own.protocol) : undefined;
+      if (!reasoning && !cost && !opaque) return null;
       const stream = new StreamWitness((frame) => {
         reasoning?.observe(frame);
         cost?.observe(frame);
+        opaque?.observe(frame);
       });
       if (reasoning) own.reasoningStream = stream;
       const recordCost = () => { if (cost) own.reportedCosts[index] = stream.failed ? null : cost.amount; };
+      // A valid terminal event is sufficient: the production relay may close
+      // the iterator after that event rather than read to the underlying EOF.
+      if (opaque) own.opaque[index] = { turn: opaque, stream };
       return { stream, recordCost };
     };
     Egress.prototype.request = async function (this: Egress, request) {
@@ -171,25 +213,25 @@ export class Gate {
     return () => void (Egress.prototype.request = original);
   }
 
-  private isTarget({ method, url }: EgressRequest, { spec, contract }: Open): boolean {
+  private isTarget({ method, url }: EgressRequest, { protocol, contract }: Open): boolean {
     const { origin, hostname } = new URL(contract.url);
     const search = url.search ?? "";
     // Claude Code asks for the beta variant of the Messages protocol, and ting-router passes that on.
-    const isSearch = search === "" || (spec.protocol === "anthropic-messages" && search === "?beta=true");
+    const isSearch = search === "" || (protocol === "anthropic-messages" && search === "?beta=true");
     return method === "POST" && url.href === contract.url && url.origin === origin && url.hostname === hostname && isSearch;
   }
 
   /** The key is in its one header, and nowhere else. */
-  private isCredential({ headers, body = "" }: EgressRequest, { spec }: Open): boolean {
+  private isCredential({ headers, body = "" }: EgressRequest, { protocol }: Open): boolean {
     const { credential } = this.transport;
-    const [name, value] = spec.protocol === "anthropic-messages" ? ["x-api-key", credential] : ["authorization", `Bearer ${credential}`];
+    const [name, value] = protocol === "anthropic-messages" ? ["x-api-key", credential] : ["authorization", `Bearer ${credential}`];
     const others = Object.entries(headers).filter(([other]) => other.toLowerCase() !== name);
     const isAlone = others.every(([other, text]) => !["x-api-key", "authorization", "api-key", "cookie", "proxy-authorization"].includes(other.toLowerCase()) && !text.includes(credential));
     return headers[name!] === value && isAlone && !body.includes(credential);
   }
 
   /** The body, if it is a request that this case is meant to make. */
-  private planned({ body: text }: EgressRequest, { spec, contract: { cap, settings } }: Open): Json | null {
+  private planned({ body: text }: EgressRequest, { spec, protocol, contract: { cap, settings } }: Open, model: string): Json | null {
     let body: Json;
     try {
       body = JSON.parse(text ?? "") as Json;
@@ -197,17 +239,17 @@ export class Gate {
       return null;
     }
     if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
-    const known = [...FIELDS[spec.protocol], cap, ...Object.keys(settings)];
+    const known = [...FIELDS[protocol], cap, ...Object.keys(settings)];
     const limit: unknown = body[cap];
     const tools = (body.tools ?? []) as Json[];
     const isTool = (tool: Json): boolean => {
       const type: unknown = tool.type;
-      const name: unknown = spec.protocol === "openai-chat" ? tool.function?.name : tool.name;
-      return type === (spec.protocol === "anthropic-messages" ? undefined : "function") && name === TOOL[spec.client];
+      const name: unknown = protocol === "openai-chat" ? tool.function?.name : tool.name;
+      return type === (protocol === "anthropic-messages" ? undefined : "function") && name === TOOL[spec.client];
     };
     const isPlanned =
       Object.keys(body).every((name) => known.includes(name)) &&
-      body.model === spec.model &&
+      body.model === model &&
       body.stream === true &&
       (body.store ?? false) === false &&
       limit === spec.outputCap &&

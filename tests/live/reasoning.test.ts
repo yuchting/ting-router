@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Protocol } from "../../shared/provider-types.ts";
 import { ReasoningWitness } from "./reasoning.ts";
 import { StreamWitness } from "./stream-witness.ts";
 
 const event = (json: unknown) => `data: ${JSON.stringify(json)}\n\n`;
 
-const observe = (protocol: Protocol) => {
-  const reasoning = new ReasoningWitness(protocol);
+const observe = (...args: ConstructorParameters<typeof ReasoningWitness>) => {
+  const reasoning = new ReasoningWitness(...args);
   const stream = new StreamWitness((frame) => reasoning.observe(frame));
   return { feed: (text: string) => stream.feed(Buffer.from(text)), stream, result: (...args: Parameters<ReasoningWitness["replayed"]>) => stream.failed ? "observation_failed" : reasoning.replayed(...args) };
 };
@@ -138,6 +137,78 @@ test("Responses reasoning that only the final answer has still has to be replaye
   proof.feed(event({ type: "response.completed", response: { output: [reasoning, call] } }));
   assert.equal(proof.result({ input: [call] }, "call_a"), "not_replayed");
   assert.equal(proof.result({ input: [reasoning, call] }, "call_a"), "verified");
+});
+
+test("DeepSeek Chat requires all native reasoning_content in the same assistant turn, not the OpenRouter alias", () => {
+  const proof = observe("openai-chat", "deepseek");
+  const tool_calls = [{ id: "call_a" }];
+  const feed = (delta: unknown, index = 0) => proof.feed(event({ choices: [{ index, delta }] }));
+  feed({ reasoning_content: "  first\n" });
+  feed({ reasoning_content: "second  " });
+  feed({ reasoning_content: "another choice" }, 1);
+  feed({ tool_calls });
+  const check = (fields: object) => proof.result({ messages: [{ role: "assistant", tool_calls, ...fields }] }, "call_a");
+  assert.equal(check({ reasoning_content: "  first\nsecond  " }), "verified");
+  assert.equal(check({ reasoning_content: "first\nsecond" }), "not_replayed");
+  assert.equal(check({ reasoning: "  first\nsecond  " }), "not_replayed");
+  assert.equal(check({ reasoning_content: "second  ", reasoning: "  first\nsecond  " }), "not_replayed");
+  assert.equal(proof.result({ messages: [{ role: "assistant", reasoning_content: "  first\nsecond  " }, { role: "assistant", tool_calls }] }, "call_a"), "not_replayed");
+});
+
+test("DeepSeek Messages compares ordered plaintext even without a signature and preserves any signature received", () => {
+  const call = { type: "tool_use", id: "call_a" };
+  const block = { type: "thinking", thinking: "plain thought" };
+  for (const signature of [undefined, "", "received"]) {
+    const proof = observe("anthropic-messages", "deepseek");
+    proof.feed(event({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } }));
+    proof.feed(event({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: block.thinking } }));
+    if (signature) proof.feed(event({ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature } }));
+    proof.feed(event({ type: "content_block_stop", index: 0 }));
+    proof.feed(event({ type: "content_block_start", index: 1, content_block: call }));
+    const check = (...content: unknown[]) => proof.result({ messages: [{ role: "assistant", content }] }, call.id);
+    assert.equal(check({ ...block, signature }, call), "verified");
+    assert.equal(check(block, call), signature ? "not_replayed" : "verified");
+    assert.equal(check({ ...block, signature: "different" }, call), "not_replayed");
+    assert.equal(check({ ...block, thinking: "edited", signature }, call), "not_replayed");
+    assert.equal(check(call, { ...block, signature }), "not_replayed");
+  }
+});
+
+test("DeepSeek Responses requires native reasoning text as content, not an item ID, summary, or encrypted substitute", () => {
+  const proof = observe("openai-responses", "deepseek");
+  const reasoning = { type: "reasoning", id: "rs_a", content: [{ type: "reasoning_text", text: "native text" }], summary: [] };
+  const call = { type: "function_call", call_id: "call_a" };
+  proof.feed(event({ type: "response.output_item.added", item: { type: "reasoning", id: reasoning.id } }));
+  proof.feed(event({ type: "response.reasoning_text.delta", item_id: reasoning.id, delta: "native " }));
+  proof.feed(event({ type: "response.reasoning_text.done", item_id: reasoning.id, text: "native text" }));
+  for (const item of [reasoning, call]) proof.feed(event({ type: "response.output_item.done", item }));
+  const check = (item: object) => proof.result({ input: [item, call] }, call.call_id);
+  assert.equal(check(reasoning), "verified");
+  assert.equal(check({ type: "reasoning", id: "rs_a" }), "not_replayed");
+  assert.equal(check({ type: "reasoning", id: "rs_a", summary: [{ type: "summary_text", text: "native text" }] }), "not_replayed");
+  assert.equal(check({ ...reasoning, content: [{ type: "reasoning_text", text: "edited" }] }), "not_replayed");
+  assert.equal(check({ ...reasoning, encrypted_content: "synthetic" }), "not_replayed");
+});
+
+test("an item ID or unsupported encrypted-only item is not evidence of native Responses replay", () => {
+  const call = { type: "function_call", call_id: "call_a" };
+  for (const proof of [observe("openai-responses", "deepseek"), observe("openai-responses")]) {
+    const item = { type: "reasoning", id: "rs_a", content: [], summary: [] };
+    for (const body of [item, call]) proof.feed(event({ type: "response.output_item.done", item: body }));
+    assert.equal(proof.result({ input: [item, call] }, call.call_id), "observation_failed");
+  }
+  const proof = observe("openai-responses", "deepseek");
+  const item = { type: "reasoning", id: "rs_a", encrypted_content: "synthetic" };
+  for (const body of [item, call]) proof.feed(event({ type: "response.output_item.done", item: body }));
+  assert.equal(proof.result({ input: [item, call] }, call.call_id), "observation_failed");
+});
+
+test("a native Responses text delta without a completed reasoning item is not silently counted absent", () => {
+  const proof = observe("openai-responses", "deepseek");
+  const call = { type: "function_call", call_id: "call_a" };
+  proof.feed(event({ type: "response.reasoning_text.delta", item_id: "rs_a", delta: "partial" }));
+  proof.feed(event({ type: "response.output_item.done", item: call }));
+  assert.equal(proof.result({ input: [call] }, call.call_id), "observation_failed");
 });
 
 test("malformed JSON, invalid UTF-8 and the witness size limit never count as no reasoning", () => {

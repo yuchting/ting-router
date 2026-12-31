@@ -108,15 +108,20 @@ export function estimateCost(vendor: Vendor["id"], model: string, protocol: Prot
 }
 
 /** A planning scenario, not a bound on the inputs, backend charges, or applicable rates. */
-export function planCost(vendor: Vendor["id"], cases: readonly CaseSpec[], prefix: number): string {
+export function planCost(vendor: Vendor["id"], cases: readonly CaseSpec[], prefix: number, typical = false): string {
   const catalog: Readonly<Record<string, PriceRow>> = PRICE_LIST[vendor];
-  const cost = (peak: boolean, hits: boolean) => formatCost(cases.reduce((sum, { model, task, maxPosts, outputCap }) => {
-    const row = catalog[model]!;
-    const [inputRate, outputRate, readRate, writeRate = inputRate] = peak && row.peak ? row.peak : row.base;
-    const [input, output, read, write] = [inputRate, outputRate, readRate, writeRate].map((rate) => parseRate(rate)!) as [bigint, bigint, bigint, bigint];
-    const baseline = BigInt(maxPosts) * (2_500n * input + BigInt(outputCap) * output);
-    return sum + baseline + (task === "cache" ? BigInt(prefix) * (hits ? write + 2n * read : 3n * write) : 0n);
+  const cost = (peak: boolean, hits: boolean) => formatCost(cases.reduce((sum, { model, task, maxPosts, outputCap, backupModel, reasoning }) => {
+    const rates = (name: string) => {
+      const row = catalog[name]!;
+      const [inputRate, outputRate, readRate, writeRate = inputRate] = peak && row.peak ? row.peak : row.base;
+      return [inputRate, outputRate, readRate, writeRate].map((rate) => parseRate(rate)!) as [bigint, bigint, bigint, bigint];
+    };
+    const [input, output, read, write] = rates(model);
+    const tokens = BigInt(typical ? Math.min(outputCap, reasoning === "off" ? 256 : 1024) : outputCap);
+    const baseline = BigInt(maxPosts - Number(!!backupModel)) * (2_500n * input + tokens * output);
+    const [backupInput, backupOutput] = backupModel ? rates(backupModel) : [0n, 0n];
+    return sum + baseline + 2_500n * backupInput + tokens * backupOutput + (task === "cache" ? BigInt(prefix) * (hits ? write + 2n * read : 3n * write) : 0n);
   }, 0n));
   const show = (hits: boolean) => vendor === "deepseek" ? `CNY ${cost(false, hits)} off-peak / ${cost(true, hits)} peak` : `USD ${cost(false, hits)}`;
-  return `${show(true)} with hits; ${show(false)} without hits`;
+  return prefix === 0 ? show(false) : `${show(true)} with hits; ${show(false)} without hits`;
 }

@@ -52,7 +52,7 @@ test("the selected client is found on PATH without requiring any other client", 
   probe("opencode");
   for (const [provider, args] of [
     ["deepseek", ["--case", "opencode-chat-short"]],
-    ["openrouter", ["--model", "openai/gpt-6-luna"]],
+    ["openrouter", ["--model", "openai/gpt-6-luna", "--tier", "basic"]],
   ] as const) {
     const { code, output } = launch(provider, [...args], KEYS);
     assert.equal(code, 2);

@@ -4,21 +4,23 @@ import type { Protocol } from "../../shared/provider-types.ts";
 import { chatChunk, data, json, named, sse, startUpstream, type FakeUpstream, type RecordedRequest } from "../support/fake-upstream.ts";
 import { FixtureCache, type CacheUsage } from "./cache-fixture.ts";
 import type { Json } from "./plan.ts";
+import { solvePuzzle } from "./puzzle.ts";
 
 /**
  * - loop: asks for the tool again and again.
  * - hang: never answers.
  * - cut: breaks the answer off in the middle, after all of its text.
  * - endless: ends for lack of output tokens, after all of its text.
- * - wrong: answers with another text.
+ * - wrong: answers with another text; wrong-final: does so only after the Read result.
  * - no-tool: claims to have read the file, without having called the tool.
  * - echo-error, echo-answer: repeats the credential.
  * - no-reasoning: omits the low-effort reasoning before the tool call.
  * - late-reasoning: Responses only. The reasoning before the tool call is in the final output alone, without events of its own.
  * - cache-miss: a long-prefix continuation reuses only half the cached prefix.
  * - cache-unverified: a long-prefix continuation does not report how much it read from the cache.
+ * - reject-continuation: a provider refuses the second request, after a demonstrated tool call.
  */
-export type Fault = "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | "cache-miss" | "cache-unverified" | { status: number };
+export type Fault = "wrong-final" | "reject-continuation" | "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | "cache-miss" | "cache-unverified" | { status: number };
 
 export interface Fixture extends Pick<FakeUpstream, "origin" | "requests" | "close"> {
   fault: Fault | null;
@@ -46,6 +48,9 @@ function nextStep(protocol: Protocol, body: Json, fault: Fault | null): Step {
     return { call: { name, input: { [field!]: path ?? "note.txt" } } };
   }
   if (result !== undefined) {
+    if (fault === "wrong-final") return { text: "Something else." };
+    const puzzle = solvePuzzle(text);
+    if (puzzle !== null) return { text: puzzle };
     const left = /LEFT: ([0-9A-F]{10})/.exec(text)?.[1];
     const right = /RIGHT: ([0-9A-F]{10})/.exec(text)?.[1];
     if (left && right) return { text: `${left}-${right}` };
@@ -73,9 +78,14 @@ function events(protocol: Protocol, body: Json, step: Step, fault: Fault | null,
   const reportedRead = !cache?.unverified;
   const inputDetails = { ...(reportedRead ? { cached_tokens: read } : {}), ...(isOpenRouter ? { cache_write_tokens: write } : {}) };
   const isShort = fault === "endless";
-  const reasoning = (fault !== "no-reasoning" || !("call" in step)) && (protocol === "anthropic-messages" ? body.thinking?.type === "adaptive" && body.output_config?.effort === "low" : body.reasoning?.effort === "low");
+  const effort = body.reasoning?.effort ?? body.output_config?.effort;
+  const thoughtsOn = protocol === "anthropic-messages" ? ["adaptive", "enabled"].includes(body.thinking?.type)
+    : protocol === "openai-chat" && !isOpenRouter ? body.thinking?.type === "enabled" : ["low", "medium", "high"].includes(effort);
+  const reasoning = (fault !== "no-reasoning" || !("call" in step)) && thoughtsOn;
   const summarized = body.thinking?.display === "summarized";
   const id = `call_${(calls += 1)}`;
+  // Different issued bytes on every new-tier turn, including from the fallback issuer.
+  const tag = (base: string) => effort === "medium" ? Buffer.from(`${base}:${id}`).toString("base64") : base;
   const call = "call" in step ? { id, name: step.call.name, input: step.call.input, text: JSON.stringify(step.call.input) } : null;
   const text = "text" in step ? step.text : "";
   if (protocol === "openai-chat") {
@@ -88,10 +98,10 @@ function events(protocol: Protocol, body: Json, step: Step, fault: Fault | null,
     };
     return [
       // The complete reasoning is all chunks in their order, see OpenRouter's "Streaming Behavior Notes".
-      ...(reasoning ? [
+      ...(reasoning ? (isOpenRouter ? [
         ...THOUGHTS.map((summary) => ({ reasoning: summary, reasoning_details: [{ type: "reasoning.summary", summary, id: `rs_${id}`, index: 0 }] })),
-        { reasoning_details: [{ type: "reasoning.encrypted", data: ENCRYPTED, id: `rs_${id}`, index: 1 }] },
-      ].map((part) => chatChunk({ role: "assistant", ...part }, null, { model })) : []),
+        { reasoning_details: [{ type: "reasoning.encrypted", data: tag(ENCRYPTED), id: `rs_${id}`, index: 1 }] },
+      ] : THOUGHTS.map((reasoning_content) => ({ reasoning_content }))).map((part) => chatChunk({ role: "assistant", ...part }, null, { model })) : []),
       chatChunk(delta, null, { model }),
       chatChunk({}, isShort ? "length" : call ? "tool_calls" : "stop", { model, usage }),
       data("[DONE]"),
@@ -109,8 +119,8 @@ function events(protocol: Protocol, body: Json, step: Step, fault: Fault | null,
       { type: "message_start", message: { id: `msg_${id}`, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: initialUsage } },
       ...(reasoning ? [
         { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } },
-        { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: summarized ? THINKING : "" } },
-        { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: SIGNATURE } },
+        { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: !isOpenRouter || summarized ? THINKING : "" } },
+        ...(isOpenRouter ? [{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: tag(SIGNATURE) } }] : []),
         { type: "content_block_stop", index: 0 },
       ] : []),
       { type: "content_block_start", index: Number(reasoning), content_block: block },
@@ -129,12 +139,16 @@ function events(protocol: Protocol, body: Json, step: Step, fault: Fault | null,
   const response = (state: string, items: Json[]) => ({
     id: `resp_${id}`, object: "response", created_at: 1, status: state, model, output: items, error: null, incomplete_details: state === "incomplete" ? { reason: "max_output_tokens" } : null, usage: state === "in_progress" ? null : usage,
   });
-  const reasoningItem = { type: "reasoning", id: `rs_${id}`, summary: [], status: "completed", encrypted_content: ENCRYPTED };
+  const reasoningItem = { type: "reasoning", id: `rs_${id}`, summary: [], status: "completed", ...(isOpenRouter ? { encrypted_content: tag(ENCRYPTED) } : { content: [{ type: "reasoning_text", text: THINKING }] }) };
   const at = { output_index: Number(reasoning), item_id: item.id };
   return [
     { type: "response.created", response: response("in_progress", []) },
     ...(reasoning && !(fault === "late-reasoning" && call) ? [
       { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: reasoningItem.id, summary: [], status: "in_progress" } },
+      ...(!isOpenRouter ? [
+        ...THOUGHTS.map((delta) => ({ type: "response.reasoning_text.delta", item_id: reasoningItem.id, output_index: 0, content_index: 0, delta })),
+        { type: "response.reasoning_text.done", item_id: reasoningItem.id, output_index: 0, content_index: 0, text: THINKING },
+      ] : []),
       { type: "response.output_item.done", output_index: 0, item: reasoningItem },
     ] : []),
     { type: "response.output_item.added", output_index: at.output_index, item: { ...item, status: "in_progress", ...(call ? { arguments: "" } : { content: [] }) } },
@@ -154,6 +168,12 @@ function answer(res: ServerResponse, request: RecordedRequest, fault: Fault | nu
   if (fault === "echo-error") return json({ error: { type: "invalid_request_error", message: `Your key ${credential} is not welcome.` } }, 400)(res, request);
   if (typeof fault === "object" && fault !== null) return json({ error: { type: "synthetic", message: "Synthetic failure." } }, fault.status)(res, request);
   const body = request.body as Json;
+  if (fault === "reject-continuation") {
+    const history = JSON.stringify(body.messages ?? body.input);
+    if (/"(?:role":"tool|type":"(?:tool_result|function_call_output))"/.test(history)) {
+      return json({ error: { type: "synthetic", message: "Synthetic rejection after a tool result." } }, 400)(res, request);
+    }
+  }
   const step = fault === "echo-answer" ? { text: `Your key is ${credential}, is it not?` } : nextStep(protocol, body, fault);
   // Direct client probes also use /v1; only the gateway uses DeepSeek's unversioned or /anthropic paths.
   const isOpenRouter = /^\/(?:api\/)?v1\//.test(request.url);

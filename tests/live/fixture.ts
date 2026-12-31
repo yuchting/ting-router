@@ -4,14 +4,16 @@ import type { Protocol } from "../../shared/provider-types.ts";
 import { chatChunk, data, json, named, sse, startUpstream, type FakeUpstream, type RecordedRequest } from "../support/fake-upstream.ts";
 import { FixtureCache, type CacheUsage } from "./cache-fixture.ts";
 import type { Json } from "./plan.ts";
-import { solvePuzzle } from "./puzzle.ts";
+import { solveRoute } from "./puzzle.ts";
 
 /**
  * - loop: asks for the tool again and again.
  * - hang: never answers.
  * - cut: breaks the answer off in the middle, after all of its text.
  * - endless: ends for lack of output tokens, after all of its text.
- * - wrong: answers with another text; wrong-final: does so only after the Read result.
+ * - wrong: answers with another text; wrong-final: does so only after the final Read result.
+ * - wrong-file: solves the route but reads the next allow-listed candidate instead.
+ * - empty-thinking, signature-only: Messages emits an empty block or just a signature on the tool turn.
  * - no-tool: claims to have read the file, without having called the tool.
  * - echo-error, echo-answer: repeats the credential.
  * - no-reasoning: omits the low-effort reasoning before the tool call.
@@ -20,7 +22,7 @@ import { solvePuzzle } from "./puzzle.ts";
  * - cache-unverified: a long-prefix continuation does not report how much it read from the cache.
  * - reject-continuation: a provider refuses the second request, after a demonstrated tool call.
  */
-export type Fault = "wrong-final" | "reject-continuation" | "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | "cache-miss" | "cache-unverified" | { status: number };
+export type Fault = "wrong-file" | "empty-thinking" | "signature-only" | "wrong-final" | "reject-continuation" | "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | "cache-miss" | "cache-unverified" | { status: number };
 
 export interface Fixture extends Pick<FakeUpstream, "origin" | "requests" | "close"> {
   fault: Fault | null;
@@ -33,15 +35,16 @@ const protocolOf = (url: string): Protocol | null => (/\/chat\/completions$/.tes
 /** What the request asks for, by its last entry only. */
 function nextStep(protocol: Protocol, body: Json, fault: Fault | null): Step {
   if (fault === "wrong") return { text: "Something else." };
-  const entries: unknown = body.messages ?? body.input;
-  const last = Array.isArray(entries) ? (entries as Json[]).at(-1) : undefined;
+  const entries = (body.messages ?? body.input ?? []) as Json[];
+  const last = Array.isArray(entries) ? entries.at(-1) : undefined;
+  const route = Array.isArray(entries) ? entries.filter(({ role }) => role === "user").map((entry) => solveRoute(JSON.stringify(entry))).find((own) => own !== null) : null;
   const result: unknown = last?.role === "tool" ? last.content : last?.type === "function_call_output" ? last.output
     : last?.role === "user" && Array.isArray(last.content) ? (last.content as Json[]).find(({ type }) => type === "tool_result")?.content : undefined;
   const text = JSON.stringify(result ?? last ?? entries ?? null).replaceAll('\\"', '"');
   const tool = (body.tools as Json[] | undefined)?.[0];
   const path = result !== undefined
     ? /NEXT: (\/[^\s"\\<]+\/next-[A-F0-9]{10}\.txt)(?=[\s"\\<]|$)/.exec(text)?.[1]
-    : /read the file (\/\S+?)\. /.exec(text)?.[1];
+    : route ? route.paths[(route.choice + Number(fault === "wrong-file")) % route.paths.length] : /read the file (\/\S+?)\. /.exec(text)?.[1];
   if (tool && fault !== "no-tool" && (path !== undefined || fault === "loop")) {
     const { name, parameters, input_schema: schema } = (protocol === "openai-chat" ? tool.function : tool) as Json;
     const [field] = (schema ?? parameters).required as string[];
@@ -49,11 +52,9 @@ function nextStep(protocol: Protocol, body: Json, fault: Fault | null): Step {
   }
   if (result !== undefined) {
     if (fault === "wrong-final") return { text: "Something else." };
-    const puzzle = solvePuzzle(text);
-    if (puzzle !== null) return { text: puzzle };
     const left = /LEFT: ([0-9A-F]{10})/.exec(text)?.[1];
     const right = /RIGHT: ([0-9A-F]{10})/.exec(text)?.[1];
-    if (left && right) return { text: `${left}-${right}` };
+    if (left && right) return { text: `${route ? `${route.prefix}-` : ""}${left}-${right}` };
   }
   const parts = /"([0-9A-F]+)" and "([0-9A-F]+)"/.exec(text);
   return { text: parts ? `${parts[1]}-${parts[2]}` : (/[0-9A-F]{6,}-[0-9A-F]{6,}/.exec(text)?.[0] ?? "I have read it.") };
@@ -108,19 +109,21 @@ function events(protocol: Protocol, body: Json, step: Step, fault: Fault | null,
     ];
   }
   if (protocol === "anthropic-messages") {
+    const emptyThinking = !!call && fault === "empty-thinking";
+    const signatureOnly = !!call && fault === "signature-only";
     const block = call ? { type: "tool_use", id, name: call.name, input: {} } : { type: "text", text: "" };
     const delta = call ? { type: "input_json_delta", partial_json: call.text } : { type: "text_delta", text };
     const usage = { input_tokens: uncached, ...(reportedRead ? { cache_read_input_tokens: read } : {}), cache_creation_input_tokens: write };
     // DeepSeek always reports zero writes. OpenRouter reports the TTL split and does not document cost on streamed Messages.
     const initialUsage = { ...usage, output_tokens: 1, service_tier: "standard", ...(isOpenRouter ? { cache_creation: { ephemeral_5m_input_tokens: write - write1h, ephemeral_1h_input_tokens: write1h }, inference_geo: null, output_tokens_details: null, server_tool_use: null } : {}) };
     // OpenRouter's schema requires these fields at the end too, where null means that the first report still holds.
-    const finalUsage = isOpenRouter ? { input_tokens: null, ...(reportedRead ? { cache_read_input_tokens: null } : {}), cache_creation_input_tokens: null, output_tokens: output, output_tokens_details: { thinking_tokens: reasoning ? 3 : 0 }, server_tool_use: null } : { ...usage, output_tokens: output, service_tier: "standard" };
+    const finalUsage = isOpenRouter ? { input_tokens: null, ...(reportedRead ? { cache_read_input_tokens: null } : {}), cache_creation_input_tokens: null, output_tokens: output, output_tokens_details: { thinking_tokens: reasoning && !emptyThinking && !signatureOnly ? 3 : 0 }, server_tool_use: null } : { ...usage, output_tokens: output, service_tier: "standard" };
     return [
       { type: "message_start", message: { id: `msg_${id}`, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: initialUsage } },
       ...(reasoning ? [
         { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } },
-        { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: !isOpenRouter || summarized ? THINKING : "" } },
-        ...(isOpenRouter ? [{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: tag(SIGNATURE) } }] : []),
+        ...(!emptyThinking && !signatureOnly ? [{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: !isOpenRouter || summarized ? THINKING : "" } }] : []),
+        ...(!emptyThinking && (isOpenRouter || signatureOnly) ? [{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: tag(SIGNATURE) } }] : []),
         { type: "content_block_stop", index: 0 },
       ] : []),
       { type: "content_block_start", index: Number(reasoning), content_block: block },

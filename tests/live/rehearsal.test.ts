@@ -60,7 +60,7 @@ async function probeDirectClient(spec: CaseSpec, read: boolean): Promise<Json> {
       try {
         const prompt = read ? `Please read the file ${join(directory.path, "work", "note.txt")}. Reply with the file's marker only.` : "Reply with AABBCC-DDEEFF.";
         const contract = contractOf(VENDORS.openrouter, spec);
-        const run = await runClient({ client: clients.get(spec.client)!, spec, contract, gateway: { origin: fixture.origin, secret: "sk-synthetic-loopback" }, directory: directory.path, prompt, note: read ? "AABBCC-DDEEFF" : null, timeoutMs: 30_000, signal: new AbortController().signal });
+        const run = await runClient({ client: clients.get(spec.client)!, spec, contract, gateway: { origin: fixture.origin, secret: "sk-synthetic-loopback" }, directory: directory.path, prompt, files: read ? [{ name: "note.txt", text: "AABBCC-DDEEFF" }] : [], timeoutMs: 30_000, signal: new AbortController().signal });
         assert.equal(run.status, 0, spec.id);
         assert.equal(fixture.requests.length, read ? 2 : 1);
         return fixture.requests.at(-1)!.body as Json;
@@ -444,6 +444,31 @@ void describe("independent real-client fixture checks", { concurrency: true }, (
     });
   });
 
+  test("route mistakes are model non-passes, distinct from replay or routing", async () => {
+    await together([
+      ["reasoning-claude-messages", "wrong-file", "model_wrong_file", 2],
+      ["reasoning-claude-messages", "wrong-final", "model_wrong_answer", 2],
+      ["failover-opencode-messages", "wrong-file", "model_wrong_file", 3],
+    ] as const, async ([id, fault, category, posts]) => {
+      const { cases, fixture } = await rehearse([id], { vendor: "openrouter", fault });
+      assert.deepEqual(cases.map((row) => [row.outcome, row.category, row.posts]), [["failed", category, posts]]);
+      assert.equal(fixture.requests.length, posts);
+    });
+  });
+
+  test("empty and signature-only Messages tool turns report shape without content", async () => {
+    await together([
+      ["deepseek", "empty-thinking", "reasoning_unverified", "not_produced", 0],
+      ["openrouter", "signature-only", "passed", "verified", 1],
+    ] as const, async ([vendor, fault, outcome, replay, withSignature]) => {
+      const { cases, said, text } = await rehearse(["reasoning-claude-messages"], { vendor, fault });
+      const shape = { blocks: 1, withText: 0, withSignature };
+      assert.deepEqual(cases.map((row) => [row.outcome, row.reasoningReplay, row.posts, row.reasoningObservation]), [[outcome, replay, 2, { issue: null, shape }]]);
+      assert.ok(said.includes(`1 blocks, 0 with text, ${withSignature} with signature/data`));
+      assert.ok(!text.includes("Zml4dHVyZS1zaWduYXR1cmU="));
+    });
+  });
+
   test("every DeepSeek reasoning wire format replays the exact tool-turn history", { concurrency: true }, async (t) => {
     await Promise.all(parseCommand("deepseek", ["--tier", "reasoning"]).plan.cases.map(({ id }) =>
       t.test(id, { todo: id === "reasoning-opencode-responses" && "OpenCode omits DeepSeek Responses plaintext reasoning.content on replay" }, async () => {
@@ -467,6 +492,7 @@ void describe("independent real-client fixture checks", { concurrency: true }, (
     for (const row of run.cases) {
       assert.deepEqual([row.outcome, row.posts, row.injectedFailures], ["passed", 3, 1]);
       assert.deepEqual(row.failover.opaque, { outcome: "verified", a: "produced", b: "produced", replay: "client_retained" });
+      for (const shape of [row.failover.thinking.a, row.failover.thinking.b]) assert.deepEqual([shape.blocks, shape.withSignature], [1, 1]);
       assert.equal(row.failover.session.bindings, 1);
       assert.deepEqual(row.answers.map((answer: Json) => answer.outcome), ["completed", "injected_failure", "completed", "completed"]);
     }
@@ -478,6 +504,8 @@ void describe("independent real-client fixture checks", { concurrency: true }, (
     const row = cases[0]!;
     assert.deepEqual([row.outcome, row.usage.requests, row.injectedFailures, row.failover.sequence], ["opaque_unverified", 3, 1, true]);
     assert.deepEqual(row.failover.opaque, { outcome: "not_produced", a: "none", b: "none", replay: "unverified" });
+    const empty = { blocks: 0, withText: 0, withSignature: 0 };
+    assert.deepEqual(row.failover.thinking, { a: empty, b: empty });
     assert.equal(rows.at(-1)?.backlogUnverified.opaque_unverified, 1);
     assert.deepEqual(rows.filter(({ type }) => type === "model").map(({ usage }) => usage.requests), [2, 1]);
   });
@@ -512,7 +540,8 @@ void describe("independent real-client fixture checks", { concurrency: true }, (
     const spec = LOW.find(({ protocol, task }) => protocol === "openai-responses" && task === "read")!;
     const { cases, fixture, text, said } = await rehearse([spec.id], { vendor: "openrouter", fault: "late-reasoning" });
     const row = cases[0]!;
-    // OpenCode takes reasoning from the events of its item, not from the final output.
+    // The fixture issues encrypted data without text. OpenCode takes reasoning from the item events, not the final output.
+    assert.deepEqual(row.reasoningObservation, { issue: null, shape: { blocks: 1, withText: 0, withSignature: 1 } });
     assert.deepEqual((fixture.requests[1]?.body.input as Json[]).filter(({ type }) => type === "reasoning"), []);
     assert.deepEqual([row.outcome, row.category, row.posts, row.reasoningReplay, row.checks?.reasoningReplayed], ["failed", "reasoning_not_replayed", 2, "not_replayed", false]);
     assert.equal(row.checks?.toolResultSent, true);

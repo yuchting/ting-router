@@ -258,6 +258,10 @@ export function describePlan({ vendor, cases, maxPosts, maxInjections }: Plan, r
       ...own.map((spec) => `  ${spec.id}: ${spec.protocol}${spec.task === "cross" ? ` -> ${upstreamOf(spec)}` : ""} via ${spec.client}, reasoning ${spec.reasoning}, cap ${spec.outputCap} output tokens, at most ${spec.maxPosts} request${spec.maxPosts === 1 ? "" : "s"} to ${rehearse ? "the fixture in place of " : ""}${vendor.contracts[upstreamOf(spec)].url}${spec.backupModel ? `; A -> B (${spec.backupModel}, separate provider entry) -> A, 1 unsent injected_failure on turn 2` : ""}`),
     ]),
     `Limit:    at most ${maxPosts} POST requests to the provider in total${maxInjections ? `, plus ${maxInjections} unsent local failures (${maxPosts + maxInjections} total admissions)` : ""}.`,
+    ...(cases.some(({ task }) => task === "reasoning" || task === "failover") ? [
+      "Route:    Solve a randomized ordering and balance puzzle in the first prompt to select one of four synthetic files before the first Read.",
+      "          Verify the selected file and exact reply separately from reasoning or opaque replay. Missing traces are unverified, not a pass.",
+    ] : []),
     ...(extra.length ? [
       `Extra tiers list-price estimate (${PRICE_DATE}): typical ${planCost(vendor.id, extra, 0, true)}; full cap ${planCost(vendor.id, extra, 0)}.`,
       "          Assumes 2,500 uncached input tokens/send, up to 256 output tokens with thinking off or 1,024 with thinking on for typical; full cap charges every output token allowed. Local failures cost nothing. Neither is a spending limit.",

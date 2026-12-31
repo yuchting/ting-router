@@ -7,7 +7,7 @@ import type { Protocol } from "../../shared/provider-types.ts";
 import { TOOL } from "./clients.ts";
 import { OpaqueTurnWitness, witnessFailover, type FailoverWitnessResult } from "./combo-witness.ts";
 import { CACHE_PAUSE_MS, needsReplay, outboundContract, upstreamOf, UsageError, type CaseSpec, type Contract, type Json, type Plan } from "./plan.ts";
-import { ReasoningWitness, type ReasoningReplay } from "./reasoning.ts";
+import { missingReasoning, ReasoningWitness, type ReasoningInspection, type ReasoningShape } from "./reasoning.ts";
 import { OpenRouterCostObserver } from "./reported-cost.ts";
 import { StreamWitness } from "./stream-witness.ts";
 
@@ -37,7 +37,8 @@ export interface CaseGate {
   /** Only OpenRouter: USD charge reported for each admitted request, in admission order. */
   readonly reportedCosts: readonly (number | null)[];
   readonly injected: Candidate | null;
-  reasoningReplay(callId: string | null): ReasoningReplay;
+  reasoningReplay(callId: string | null): ReasoningInspection;
+  thinkingShape(index: number): ReasoningShape | null;
   failoverReplay(thirdInbound: Json | undefined): FailoverWitnessResult | null;
   close(): void;
 }
@@ -50,8 +51,7 @@ interface Open {
   candidate: () => Candidate | undefined;
   traces: string[];
   injected: Candidate | null;
-  reasoning: ReasoningWitness | null;
-  reasoningStream: StreamWitness | null;
+  reasoning: ({ witness: ReasoningWitness; stream: StreamWitness } | undefined)[];
   opaque: ({ turn: OpaqueTurnWitness; stream: StreamWitness } | undefined)[];
   protocol: Protocol;
   posts: number;
@@ -90,8 +90,7 @@ export class Gate {
 
   open(spec: CaseSpec, onRefusal: () => void = () => undefined, onSent: (sentAt: number) => void = () => undefined, candidate: () => Candidate | undefined = () => undefined): CaseGate {
     const protocol = upstreamOf(spec);
-    const reasoning = needsReplay(spec) ? new ReasoningWitness(protocol, this.plan.vendor.id) : null;
-    const own: Open = { spec, protocol, contract: outboundContract(this.plan.vendor, spec), onRefusal, onSent, candidate, traces: [], injected: null, reasoning, reasoningStream: null, opaque: [], posts: 0, refused: [], bodies: [], reportedCosts: [] };
+    const own: Open = { spec, protocol, contract: outboundContract(this.plan.vendor, spec), onRefusal, onSent, candidate, traces: [], injected: null, reasoning: [], opaque: [], posts: 0, refused: [], bodies: [], reportedCosts: [] };
     this.current = own;
     return {
       get posts() {
@@ -107,10 +106,10 @@ export class Gate {
           return observed?.stream.failed === false ? observed.turn : undefined;
         }), own.bodies, thirdInbound) : null,
       reasoningReplay: (id) => {
-        if (!reasoning) return "not_applicable";
-        if (own.reasoningStream?.failed) return "observation_failed";
-        return id === null ? "not_observed" : reasoning.replayed(own.bodies[1], id);
+        const observed = own.reasoning[0];
+        return needsReplay(spec) && observed ? observed.witness.inspect(own.bodies[1], id, observed.stream.failed) : missingReasoning(needsReplay(spec), id);
       },
+      thinkingShape: (index) => own.reasoning[index]?.witness.shape() ?? null,
       close: () => {
         if (this.current === own) this.current = null;
       },
@@ -169,7 +168,7 @@ export class Gate {
     const active = () => this.current!;
     const live = this.transport.mode === "live";
     const observe = (own: Open, index: number) => {
-      const reasoning = index === 0 ? own.reasoning : null;
+      const reasoning = (index === 0 && needsReplay(own.spec)) || (index < 2 && own.spec.task === "failover") ? new ReasoningWitness(own.protocol, this.plan.vendor.id) : null;
       const cost = this.plan.vendor.id === "openrouter" ? new OpenRouterCostObserver(own.protocol) : null;
       const opaque = own.spec.task === "failover" && index < 2 && own.protocol !== "openai-chat" ? new OpaqueTurnWitness(own.protocol) : undefined;
       if (!reasoning && !cost && !opaque) return null;
@@ -178,12 +177,11 @@ export class Gate {
         cost?.observe(frame);
         opaque?.observe(frame);
       });
-      if (reasoning) own.reasoningStream = stream;
       const recordCost = () => { if (cost) own.reportedCosts[index] = stream.failed ? null : cost.amount; };
       // A valid terminal event is sufficient: the production relay may close
       // the iterator after that event rather than read to the underlying EOF.
       if (opaque) own.opaque[index] = { turn: opaque, stream };
-      return { stream, recordCost };
+      return { stream, recordCost, reasoning };
     };
     Egress.prototype.request = async function (this: Egress, request) {
       const admitted = admit(request);
@@ -196,7 +194,8 @@ export class Gate {
       const response = await original.call(this, admitted);
       if (observation && response.statusCode === 200) {
         // Observe chunks as the server pulls them. Keep its original bytes, backpressure and body lifecycle.
-        const { stream, recordCost } = observation;
+        const { stream, recordCost, reasoning } = observation;
+        if (reasoning) own.reasoning[index] = { witness: reasoning, stream };
         const iterator = response.body.iterator.bind(response.body);
         response.body.iterator = async function* (options) {
           for await (const chunk of iterator(options)) {

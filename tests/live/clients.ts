@@ -186,8 +186,7 @@ export interface RunOptions {
   /** An empty directory for the profile and the workspace of the client. */
   directory: string;
   prompt: string;
-  note: string | null;
-  next?: { name: string; text: string };
+  files: readonly { name: string; text: string }[];
   timeoutMs: number;
   signal: AbortSignal;
 }
@@ -195,12 +194,11 @@ export interface RunOptions {
 /** The directory in which the client works. */
 export const workspaceOf = (directory: string) => join(directory, "work");
 
-export async function runClient({ client, spec, contract, gateway, directory, prompt, note, next, timeoutMs, signal }: RunOptions): Promise<Ran> {
+export async function runClient({ client, spec, contract, gateway, directory, prompt, files, timeoutMs, signal }: RunOptions): Promise<Ran> {
   const work = workspaceOf(directory);
   mkdirSync(work, { recursive: true });
-  if (note !== null) writeFileSync(join(work, NOTE), note);
-  if (next) writeFileSync(join(work, next.name), next.text);
-  const readable = [...(note === null ? [] : [NOTE]), ...(next ? [next.name] : [])];
+  for (const { name, text } of files) writeFileSync(join(work, name), text);
+  const readable = files.map(({ name }) => name);
   let outside = 0;
   // For everything that a client wants from elsewhere, such as updates and catalogs: the answer is no.
   const wall = http.createServer((_req, res) => {
@@ -238,7 +236,7 @@ type Setup = (options: Pick<RunOptions, "client" | "spec" | "contract" | "gatewa
 const claude: Setup = ({ spec, contract, gateway, directory, prompt, readable }) => ({
   command: [
     "--bare", "--restricted", "-p", "--model", ALIAS, "--tools", spec.task !== "short" ? TOOL.claude : "",
-    ...(chained(spec) ? ["--allowedTools", ...readable.map((name) => `Read(./${name})`)] : []),
+    ...(chained(spec) || spec.task === "reasoning" ? ["--allowedTools", ...readable.map((name) => `Read(./${name})`)] : []),
     "--permission-mode", "dontAsk", "--strict-mcp-config", "--disable-slash-commands",
     "--no-session-persistence", "--max-turns", String(spec.maxPosts), "--output-format", "stream-json", "--verbose", prompt,
   ],

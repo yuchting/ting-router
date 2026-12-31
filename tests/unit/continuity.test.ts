@@ -9,6 +9,7 @@ import { WorkBudget } from "../../server/inference/budget.ts";
 import { Continuity, type ContinuityLimits, type Conversation, type Steps } from "../../server/inference/continuity.ts";
 import { GatewayError } from "../../server/inference/errors.ts";
 import type { JsonObject } from "../../server/inference/json.ts";
+import { lineOf } from "../../server/inference/opaque-parts.ts";
 import { prepareCall } from "../../server/provider-client.ts";
 import type { ProviderTarget } from "../../server/providers.ts";
 import { SecretStore } from "../../server/secret-store.ts";
@@ -52,10 +53,10 @@ const item = (name: string) => ({ type: "reasoning", id: name, summary: [], encr
 const text = (value: string) => ({ type: "message", role: "assistant", content: [{ type: "output_text", text: value }] });
 const answerTo = (name: string) => [item(name), text(name)];
 /** Asks, and gets this answer. */
-const issue = async (name: string, extra: Partial<Conversation> = {}) => {
+const issue = async (name: string, extra: Partial<Conversation> = {}, output: JsonObject[] = answerTo(name)) => {
   const { passage } = await continuity.admit(conversation(extra), { input: [user(name)] }, steps());
   passage!.sent();
-  passage!.see("body", { output: answerTo(name) });
+  passage!.see("body", { output });
   passage!.complete("completed");
   passage!.release();
 };
@@ -69,6 +70,57 @@ const isKept = async (...args: Parameters<typeof replay>) => {
   passage?.release();
   return kept;
 };
+
+for (const store of [false, undefined]) {
+  for (const issuedWithStatus of [true, false]) {
+    const action = issuedWithStatus ? "omits" : "supplies";
+    test(`Responses replay when the client ${action} completed item status (store: ${store})`, async () => {
+      const name = "same";
+      const plain = [item(name), text(name), item(`${name}-later`)];
+      const completed = plain.map((part) => ({ ...part, status: "completed" }));
+      await issue(name, { store }, issuedWithStatus ? completed : plain);
+      const body = { input: [user(name), ...(issuedWithStatus ? plain : completed), user("more")] };
+      const { call, passage } = await continuity.admit(conversation({ store }), body, steps());
+      passage?.release();
+      assert.equal(call.request.body, JSON.stringify(body), "both opaque items stay on the wire as supplied");
+    });
+  }
+}
+
+test("Responses replay still checks the opaque item and its issuer, API key, Combo, and session", async () => {
+  const name = "scoped";
+  const encrypted = { ...item(name), content: [{ type: "reasoning_text", text: "synthetic reasoning" }] };
+  const visible = text(name);
+  await issue(name, {}, [encrypted, visible]);
+  const completed = { ...encrypted, status: "completed" };
+  const otherIssuer = steps({ prepare: (body) => ({ final: body, call: prepareCall({ ...target, id: "other" }, { endpoint: "/responses", body: JSON.stringify(body), signal: new AbortController().signal }) }) });
+  const cases = {
+    ciphertext: { items: [{ ...completed, encrypted_content: "synthetic-changed" }, visible] },
+    id: { items: [{ ...completed, id: "changed" }, visible] },
+    summary: { items: [{ ...completed, summary: [{ type: "summary_text", text: "synthetic summary" }] }, visible] },
+    content: { items: [{ ...completed, content: [] }, visible] },
+    incomplete: { items: [{ ...completed, status: "incomplete" }, visible] },
+    inProgress: { items: [{ ...completed, status: "in_progress" }, visible] },
+    nullStatus: { items: [{ ...completed, status: null }, visible] },
+    issuer: { using: otherIssuer },
+    apiKey: { extra: { keyId: "other" } },
+    combo: { extra: { comboId: "other" } },
+    session: { extra: { session: Buffer.from("other") } },
+  };
+  for (const [field, replay] of Object.entries(cases)) {
+    assert.equal(await isKept(name, { items: [completed, visible], ...replay }), false, field);
+  }
+  assert.equal(await isKept(name, { items: [encrypted, visible] }), true, "the original still matches");
+});
+
+test("completed status still counts outside the top level of Responses answer items", () => {
+  const line = (part: JsonObject) => lineOf("openai-responses", part);
+  for (const part of [{ type: "message", ...user("hi") }, { type: "function_call_output", call_id: "c1", output: "hi" }]) {
+    assert.notEqual(line(part), line({ ...part, status: "completed" }));
+  }
+  const part = item("same");
+  assert.notEqual(line({ ...part, content: [{}] }), line({ ...part, content: [{ status: "completed" }] }));
+});
 
 test("digests of turns with store: false are few, short-lived and part of the allowance", async () => {
   open({ maxVolatile: 2, volatileMs: 1_000 });

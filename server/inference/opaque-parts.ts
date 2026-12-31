@@ -6,18 +6,20 @@ import { canonicalJson, isEmpty, isObject, type JsonObject } from "./json.ts";
 // read, and one way to say what came before such a part. Signatures and
 // encrypted contents are strings here, which are compared and never understood.
 //
-// Two prompts are the same if they are the same JSON values. The order of keys
-// and the cache markers of the Messages protocol do not count. Neither does
-// whether the content of a message is a text or a list with this one text: the
-// protocol defines the first as short for the second, and clients change
-// between them (https://platform.claude.com/docs/en/api/messages/create).
-// Everything else counts: null is not a missing field, and nothing of this
-// holds for instructions, for results of tools, or for the Responses protocol.
-// A client that writes its history in another way than before therefore loses
-// parts, but never gets one through that does not belong there.
+// Two prompts are the same if they are the same JSON values, regardless of key
+// order. In Messages, cache markers do not count. Neither does the difference
+// between text and a list with that one text as message content: the protocol
+// defines the first as short for the second, and clients change between them
+// (https://platform.claude.com/docs/en/api/messages/create).
+// In Responses, an assistant answer item with status "completed" compares like
+// the same item without status. This is output metadata (optional on reasoning
+// items: https://platform.openai.com/docs/api-reference/responses/object).
+// Neither protocol rewrites its wire payload for a comparison. All other
+// Responses fields count, including status outside assistant answer items.
+// Null is not a missing field.
 
 /** Changes whenever the rules below do, so that older entries match nothing. */
-const RULES = "ting-prefix-v2";
+const RULES = "ting-prefix-v3";
 
 export type OpaqueProtocol = Exclude<Protocol, "openai-chat">;
 
@@ -115,9 +117,15 @@ export function withoutOpaque(protocol: OpaqueProtocol, body: JsonObject): JsonO
   return withParts(protocol, body, new Map(changes));
 }
 
-/** One line for one part. */
+/** One comparison line for one part, both at issuance and on replay. */
 export function lineOf(protocol: OpaqueProtocol, part: unknown): string {
-  return canonicalJson(protocol === "anthropic-messages" ? unmarked(part) : part);
+  if (protocol === "anthropic-messages") return canonicalJson(unmarked(part));
+  if (isObject(part) && part.status === "completed" && isAnswerItem(part)) {
+    const rest = { ...part };
+    delete rest.status;
+    return canonicalJson(rest);
+  }
+  return canonicalJson(part);
 }
 
 /** Without the cache markers, where the protocol has a place for them. The input of a tool can have a field of that name. */

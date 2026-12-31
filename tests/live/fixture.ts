@@ -13,6 +13,7 @@ import { solveRoute } from "./puzzle.ts";
  * - endless: ends for lack of output tokens, after all of its text.
  * - wrong: answers with another text; wrong-final: does so only after the final Read result.
  * - wrong-file: solves the route but reads the next allow-listed candidate instead.
+ * - wrapped-final, extra-final: surrounds the correct routed answer with permitted wrapping or explanatory text.
  * - empty-thinking, signature-only: Messages emits an empty block or just a signature on the tool turn.
  * - no-tool: claims to have read the file, without having called the tool.
  * - echo-error, echo-answer: repeats the credential.
@@ -22,7 +23,7 @@ import { solveRoute } from "./puzzle.ts";
  * - cache-unverified: a long-prefix continuation does not report how much it read from the cache.
  * - reject-continuation: a provider refuses the second request, after a demonstrated tool call.
  */
-export type Fault = "wrong-file" | "empty-thinking" | "signature-only" | "wrong-final" | "reject-continuation" | "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | "cache-miss" | "cache-unverified" | { status: number };
+export type Fault = "wrong-file" | "wrapped-final" | "extra-final" | "empty-thinking" | "signature-only" | "wrong-final" | "reject-continuation" | "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | "cache-miss" | "cache-unverified" | { status: number };
 
 export interface Fixture extends Pick<FakeUpstream, "origin" | "requests" | "close"> {
   fault: Fault | null;
@@ -54,7 +55,10 @@ function nextStep(protocol: Protocol, body: Json, fault: Fault | null): Step {
     if (fault === "wrong-final") return { text: "Something else." };
     const left = /LEFT: ([0-9A-F]{10})/.exec(text)?.[1];
     const right = /RIGHT: ([0-9A-F]{10})/.exec(text)?.[1];
-    if (left && right) return { text: `${route ? `${route.prefix}-` : ""}${left}-${right}` };
+    if (left && right) {
+      const answer = `${route ? `${route.prefix}-` : ""}${left}-${right}`;
+      return { text: fault === "wrapped-final" ? `**\`${answer}\`**` : fault === "extra-final" && protocol !== "anthropic-messages" ? `The result is ${answer}.` : answer };
+    }
   }
   const parts = /"([0-9A-F]+)" and "([0-9A-F]+)"/.exec(text);
   return { text: parts ? `${parts[1]}-${parts[2]}` : (/[0-9A-F]{6,}-[0-9A-F]{6,}/.exec(text)?.[0] ?? "I have read it.") };
@@ -111,6 +115,8 @@ function events(protocol: Protocol, body: Json, step: Step, fault: Fault | null,
   if (protocol === "anthropic-messages") {
     const emptyThinking = !!call && fault === "empty-thinking";
     const signatureOnly = !!call && fault === "signature-only";
+    const lead = !call && fault === "extra-final";
+    const index = Number(reasoning) + Number(lead);
     const block = call ? { type: "tool_use", id, name: call.name, input: {} } : { type: "text", text: "" };
     const delta = call ? { type: "input_json_delta", partial_json: call.text } : { type: "text_delta", text };
     const usage = { input_tokens: uncached, ...(reportedRead ? { cache_read_input_tokens: read } : {}), cache_creation_input_tokens: write };
@@ -126,9 +132,14 @@ function events(protocol: Protocol, body: Json, step: Step, fault: Fault | null,
         ...(!emptyThinking && (isOpenRouter || signatureOnly) ? [{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: tag(SIGNATURE) } }] : []),
         { type: "content_block_stop", index: 0 },
       ] : []),
-      { type: "content_block_start", index: Number(reasoning), content_block: block },
-      { type: "content_block_delta", index: Number(reasoning), delta },
-      { type: "content_block_stop", index: Number(reasoning) },
+      ...(lead ? [
+        { type: "content_block_start", index: Number(reasoning), content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: Number(reasoning), delta: { type: "text_delta", text: "The result is " } },
+        { type: "content_block_stop", index: Number(reasoning) },
+      ] : []),
+      { type: "content_block_start", index, content_block: block },
+      { type: "content_block_delta", index, delta },
+      { type: "content_block_stop", index },
       { type: "message_delta", delta: { stop_reason: isShort ? "max_tokens" : call ? "tool_use" : "end_turn", stop_sequence: null }, usage: finalUsage },
       { type: "message_stop" },
     ].map((event) => named(event as never));

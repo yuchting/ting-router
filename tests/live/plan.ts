@@ -228,7 +228,9 @@ const modelNames = (cases: readonly CaseSpec[]) => [...new Set(cases.map(({ mode
 export const usage = ({ plan: { vendor, cases } }: Command) => `Usage: tests/live/${vendor.id}-live-smoke.sh [options]
 
 Runs the installed Claude Code and OpenCode through a temporary ting-router against ${vendor.label}.
-This costs money. Nothing is sent before you agree to the plan.
+This costs money. Use --plan to preview without sending.
+Live runs start after the plan and key entry, or right after the plan if the key is already set.
+At the key prompt, an empty line or Ctrl+C cancels without sending. Live runs are refused in CI.
 
   --tier basic|cache|reasoning|cross|failover|full
                       Select one tier. Full (default): all cases, at most ${vendor.maxRunPosts} provider requests and ${vendor.maxRunInjections} unsent local failures.
@@ -237,7 +239,7 @@ This costs money. Nothing is sent before you agree to the plan.
   --log FILE          a new results file outside the repository, or live-smoke-* directly in data/log/ (default: a private file there)
   --plan              shows the plan and ends
   --rehearse          uses a local fixture with a synthetic key instead of ${vendor.label}. Proves nothing about ${vendor.label}.
-  --execute           agrees to the plan without a question
+  --execute           permits a non-terminal live run with an environment key
   --help              shows this text
 
 Environment: ${vendor.keyVariable} (otherwise prompt with terminal echo), and TING_CLAUDE and TING_OPENCODE for the exact paths of the clients if they are not in PATH.

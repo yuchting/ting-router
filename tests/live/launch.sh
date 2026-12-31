@@ -25,25 +25,21 @@ if [[ ! -d $here/../../node_modules/undici ]]; then
   echo "The dependencies are missing. Run npm ci in the repository first." >&2
   exit 2
 fi
-# The runner parses the options and checks which executables the selected cases need, without a key.
-mode=$(node "$here/run.ts" --launch-check "$@")
+# Preflight checks live eligibility without a key in the runner.
+terminal=nonterminal
+if [[ -t 0 && -t 1 ]]; then terminal=terminal; fi
+mode=$(node "$here/run.ts" --launch-check "$terminal" "$@")
 case "$mode" in
   keyless) smoke_key= ;;
   live)
     if [[ $key_is_set == true ]]; then
-      builtin printf 'Using %s from the environment.\n' "$key_variable"
-    elif [[ -t 0 && -t 2 ]]; then
-      # Leave terminal echo on so pasted input is visible.
-      trap 'builtin printf "\nRefused: Interrupted.\nNothing was sent.\n" >&2; exit 130' INT
-      if ! IFS= builtin read -r -p "input $provider key: " smoke_key || [[ -z $smoke_key ]]; then
-        builtin printf '\nRefused: No key entered.\nNothing was sent.\n' >&2
-        exit 2
-      fi
-      trap - INT
+      set -- --launch-key environment "$@"
+    else
+      set -- --launch-key terminal "$@"
     fi
     ;;
   *) exit 2 ;;
 esac
 # Process substitution uses a pipe on Linux. The writer is a Bash builtin, not an argv entry.
-# Keep stdin free for the confirmation prompt.
+# Keep the runner's terminal descriptors unchanged for key entry.
 exec node "$here/run.ts" "$@" 3< <(builtin printf '%s' "$smoke_key")

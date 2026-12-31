@@ -141,7 +141,7 @@ test("wrong arguments are refused without repeating them", () => {
 });
 
 /** Runs main() with programs that only know their version, and records whether it came as far as the first case. */
-async function attempt(t: TestContext, argv: string[], { env = {}, answer = null as string | null, clients = true, explicitLog = true } = {}) {
+async function attempt(t: TestContext, argv: string[], { env = {}, terminal = false, clients = true, explicitLog = true } = {}) {
   const home = tempDir();
   t.after(home.remove);
   const programs = { claude: "2.1.358 (Claude Code)", opencode: "opencode v2.6.7" };
@@ -159,7 +159,7 @@ async function attempt(t: TestContext, argv: string[], { env = {}, answer = null
     key: argv[0] === "openrouter" ? OPENROUTER_API_KEY : DEEPSEEK_API_KEY,
     repository,
     say: (text) => void (said += `${text}\n`),
-    ask: answer === null ? null : async () => answer,
+    terminal,
     signal: new AbortController().signal,
     run: async (plan, { transport }) => {
       reached.push(transport.mode);
@@ -174,20 +174,23 @@ async function attempt(t: TestContext, argv: string[], { env = {}, answer = null
 
 const KEYS = { DEEPSEEK_API_KEY: VENDORS.deepseek.syntheticKey(RANDOM), OPENROUTER_API_KEY: VENDORS.openrouter.syntheticKey(RANDOM) };
 
-test("no arguments defaults to the confirmed full DeepSeek run and a new private log", async (t) => {
-  const refused = await attempt(t, ["deepseek"], { env: KEYS, answer: "no", explicitLog: false });
+test("no arguments defaults to the full DeepSeek run in a terminal, with a new private log", async (t) => {
+  const refused = await attempt(t, ["deepseek"], { env: KEYS, explicitLog: false });
   assert.deepEqual([refused.code, refused.reached, refused.hasData], [2, [], false]);
   assert.match(refused.said, /at most 50 POST requests/);
   assert.match(refused.said, /2 unsent local failures/);
   assert.match(refused.said, /Extra tiers list-price estimate.*typical.*full cap/);
-  assert.match(refused.said, /Refused: Not confirmed/);
+  assert.match(refused.said, /Refused: A live run requires a terminal unless --execute is given/);
   assert.doesNotMatch(refused.said, /^Results:/m);
   const paths = new Set<string>();
   for (let i = 0; i < 2; i += 1) {
-    const { code, reached, casesRun, repository, said } = await attempt(t, ["deepseek"], { env: KEYS, answer: "yes", explicitLog: false });
+    const { code, reached, casesRun, repository, said } = await attempt(t, ["deepseek"], { env: KEYS, terminal: true, explicitLog: false });
     assert.deepEqual([code, reached, casesRun], [0, ["live"], parseCommand("deepseek", []).plan.cases]);
     const path = /^Results: (.+)$/m.exec(said)?.[1];
     assert.ok(path);
+    assert.equal(said.match(/^Target:/gm)?.length, 1);
+    assert.match(said, /Extra tiers list-price estimate[\s\S]+Client:[\s\S]+Results:/);
+    assert.doesNotMatch(said, /Type "yes"/);
     assert.match(relative(repository, path), /^data\/log\/live-smoke-deepseek-[^/]+\.jsonl$/);
     assert.equal(statSync(path).mode & 0o777, 0o600);
     assert.equal(said.trimEnd().split("\n").at(-1), `Results: ${path}`);
@@ -196,8 +199,8 @@ test("no arguments defaults to the confirmed full DeepSeek run and a new private
   }
 });
 
-test("OpenRouter with no arguments runs the confirmed native matrix", async (t) => {
-  const { code, reached, hasData, casesRun } = await attempt(t, ["openrouter"], { env: KEYS, answer: "yes", explicitLog: false });
+test("OpenRouter with no arguments runs the full matrix in a terminal", async (t) => {
+  const { code, reached, hasData, casesRun } = await attempt(t, ["openrouter"], { env: KEYS, terminal: true, explicitLog: false });
   assert.deepEqual([code, reached, hasData], [0, ["live"], true]);
   assert.deepEqual(casesRun, parseCommand("openrouter", []).plan.cases);
 });
@@ -211,18 +214,16 @@ test("OpenRouter admits the documented API-key format only", () => {
   }
 });
 
-test("without key, confirmation, client or outside of a safe place, a run ends before the first case", async (t) => {
+test("without a key, terminal or client, or outside of a safe place, a run ends before the first case", async (t) => {
   const run = ["deepseek", "--execute"];
   const refused: Record<string, Promise<Awaited<ReturnType<typeof attempt>>>> = {
     "no key": attempt(t, run),
     "the key of the other provider only": attempt(t, run, { env: { OPENROUTER_API_KEY: KEYS.OPENROUTER_API_KEY } }),
     "a key of the other provider in the variable": attempt(t, run, { env: { DEEPSEEK_API_KEY: KEYS.OPENROUTER_API_KEY } }),
     "a key with a line break": attempt(t, run, { env: { DEEPSEEK_API_KEY: `${KEYS.DEEPSEEK_API_KEY}\n` } }),
-    "nobody to ask": attempt(t, ["deepseek"], { env: KEYS }),
-    "another answer": attempt(t, ["deepseek"], { env: KEYS, answer: "y" }),
-    "an empty answer": attempt(t, ["deepseek"], { env: KEYS, answer: "" }),
-    "CI, although confirmed": attempt(t, run, { env: { ...KEYS, CI: "true" } }),
-    "GitHub Actions, although confirmed": attempt(t, run, { env: { ...KEYS, GITHUB_ACTIONS: "true" } }),
+    "non-terminal without --execute": attempt(t, ["deepseek"], { env: KEYS }),
+    "CI even with --execute": attempt(t, run, { env: { ...KEYS, CI: "true" } }),
+    "GitHub Actions even in a terminal": attempt(t, ["deepseek"], { env: { ...KEYS, GITHUB_ACTIONS: "true" }, terminal: true }),
     "TLS checks turned off": attempt(t, run, { env: { ...KEYS, NODE_TLS_REJECT_UNAUTHORIZED: "0" } }),
     "no clients": attempt(t, run, { env: KEYS, clients: false }),
     "another program as client": attempt(t, run, { env: { ...KEYS, TING_CLAUDE: "/bin/true" } }),
@@ -241,11 +242,14 @@ test("the plan is shown first, says what it does not limit, and needs neither ke
   assert.deepEqual([code, reached, hasLog, hasData], [0, [], false, false]);
   const help = await attempt(t, ["openrouter", "--help"], { clients: false, explicitLog: false });
   assert.deepEqual([help.code, help.hasLog, help.hasData], [0, false, false]);
+  assert.match(help.said, /--execute +permits a non-terminal live run with an environment key/);
+  assert.match(help.said, /an empty line or Ctrl\+C cancels without sending/);
+  assert.doesNotMatch(help.said, /Type "yes"|agrees to the plan/);
   for (const text of ["OpenRouter, for real and at your cost", "at most 77 POST requests", "3 unsent local failures", "8,000", "extra list-price estimate", "NOT a limit in USD", ...parseCommand("openrouter", []).plan.cases.map(({ id }) => id)]) assert.ok(said.includes(text), text);
 });
 
-test("a confirmed run starts once with the right provider", async (t) => {
-  for (const result of [await attempt(t, ["deepseek", "--execute"], { env: KEYS }), await attempt(t, ["deepseek"], { env: KEYS, answer: "yes" })]) {
+test("a terminal or explicitly non-terminal run starts once with the right provider", async (t) => {
+  for (const result of [await attempt(t, ["deepseek", "--execute"], { env: KEYS }), await attempt(t, ["deepseek"], { env: KEYS, terminal: true })]) {
     assert.deepEqual([result.code, result.reached, result.hasLog, result.selectedKey], [0, ["live"], true, true]);
     assert.ok(!result.said.includes(KEYS.DEEPSEEK_API_KEY));
   }
@@ -277,7 +281,7 @@ test("the launchers refuse in the same way, and drop variables that weaken TLS",
     for (const [label, given, env, pattern] of [
       ["no key", ["--execute"], {}, /Refused:/],
       ["CI", ["--execute"], { ...KEYS, CI: "1" }, /Refused: A live run is not possible in CI/],
-      ["no confirmation", [], { ...KEYS, NODE_TLS_REJECT_UNAUTHORIZED: "0", NODE_DEBUG: "http,tls", TING_CLAUDE: "/nonexistent" }, /Refused: Claude Code was not found/],
+      ["missing client", [], { ...KEYS, NODE_TLS_REJECT_UNAUTHORIZED: "0", NODE_DEBUG: "http,tls", TING_CLAUDE: "/nonexistent" }, /Refused: Claude Code was not found/],
     ] as [string, string[], Record<string, string>, RegExp][]) {
       const { code, output } = await launch(name, [...args, ...given], env);
       assert.deepEqual([label, code], [label, 2]);

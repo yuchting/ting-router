@@ -18,6 +18,8 @@ import { startSocksProxy } from "../support/egress-fixtures.ts";
 import { listenLoopback, type Listening } from "../support/proxy.ts";
 import { Client, freePort, startTing, type StartOptions, type TestInstance } from "../support/ting.ts";
 
+const futureReset = () => new Date(Date.now() + 86_400_000).toISOString();
+
 interface RecordedReq {
   method: string;
   path: string;
@@ -331,7 +333,7 @@ test("GitHub Copilot device flow handles HTTP 200 errors, exchanges v2 token, re
     }
     if (req.path === "/copilot_internal/user") {
       assert.equal(req.headers.authorization, "token gho_secret_token");
-      return sendJson(res, { quota_reset_date: "2027-01-01T00:00:00Z", quota_snapshots: { chat: { entitlement: 100, remaining: 80 } } });
+      return sendJson(res, { quota_reset_date: futureReset(), quota_snapshots: { chat: { entitlement: 100, remaining: 80 } } });
     }
     res.writeHead(404).end();
   });
@@ -387,7 +389,7 @@ test("Claude paste URL & code#state, exact JSON key order, Axios UA, profile/rol
       assert.ok(typeof req.headers["x-claude-code-session-id"] === "string");
       return sendJson(res, { id: "msg_1", type: "message", role: "assistant", model: req.json.model, content: [{ type: "text", text: "Claude ok." }], stop_reason: "end_turn", usage: { input_tokens: 4, output_tokens: 2 } });
     }
-    if (req.path === "/api/oauth/usage") return sendJson(res, { five_hour: { utilization: 12.5, resets_at: "2027-01-01T00:00:00Z" } });
+    if (req.path === "/api/oauth/usage") return sendJson(res, { five_hour: { utilization: 12.5, resets_at: futureReset() } });
     res.writeHead(404).end();
   });
 
@@ -529,7 +531,7 @@ test("Google AI Ultra enforces DPoP proof, nonce/clock-skew retry, non-DPoP revo
       ]);
     }
     if (req.path === "/v1alpha:getUsagePerUserQuota") {
-      return sendJson(res, { remainingPercentage: 62.5, resetTime: "2027-01-01T00:00:00Z" });
+      return sendJson(res, { remainingPercentage: 62.5, resetTime: futureReset() });
     }
     res.writeHead(404).end();
   });

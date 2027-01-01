@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { inPrivateDirectory, publish } from "../backup.ts";
-import { assertCurrent, assertIntegrity, transaction } from "../database.ts";
+import { assertIntegrity, assertSupported, transaction } from "../database.ts";
 import { MAX_TOKENS } from "../inference/usage.ts";
 import { HISTORY_LIMITS, TOKEN_CLASSES } from "../../shared/usage-types.ts";
 import { HISTORY, isFull, limitFile, openHistory } from "./format.ts";
@@ -61,8 +61,8 @@ export function copyUsage(source: string, path: string): void {
     db.exec("PRAGMA journal_mode = DELETE");
     db.prepare("ATTACH DATABASE ? AS source").run(`${pathToFileURL(source).href}?mode=ro`);
     transaction(db, () => {
-      const requests = columnsOf(db, "requests").filter((name) => name !== "detail").join(", ");
-      const attempts = columnsOf(db, "attempts").join(", ");
+      const requests = commonColumns(db, "requests").filter((name) => name !== "detail").join(", ");
+      const attempts = commonColumns(db, "attempts").join(", ");
       db.exec(`INSERT INTO main.requests (${requests}, detail) SELECT ${requests}, 'none' FROM source.requests ORDER BY id`);
       db.exec(`INSERT INTO main.attempts (${attempts}) SELECT ${attempts} FROM source.attempts ORDER BY request_id, position`);
     });
@@ -82,7 +82,7 @@ export function copyUsage(source: string, path: string): void {
 function assertSource(source: string): void {
   const db = new DatabaseSync(source, { readOnly: true, timeout: 5_000 });
   try {
-    assertCurrent(HISTORY, db);
+    assertSupported(HISTORY, db);
     for (const table of ["requests", "attempts"]) {
       if (db.prepare(`PRAGMA integrity_check(${table})`).get()?.integrity_check !== "ok") throw new Error("The usage records failed their integrity check.");
     }
@@ -93,8 +93,13 @@ function assertSource(source: string): void {
   }
 }
 
-function columnsOf(db: DatabaseSync, table: string): string[] {
-  return db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all().map(({ name }) => String(name));
+function columnsOf(db: DatabaseSync, table: string, schema = "main"): string[] {
+  return db.prepare(`SELECT name FROM pragma_table_info('${table}', '${schema}')`).all().map(({ name }) => String(name));
+}
+
+function commonColumns(db: DatabaseSync, table: string): string[] {
+  const source = new Set(columnsOf(db, table, "source"));
+  return columnsOf(db, table, "main").filter((name) => source.has(name));
 }
 
 function merge(db: DatabaseSync): { added: number; skipped: number } {

@@ -28,8 +28,11 @@ import { HISTORY_FILE } from "./history/format.ts";
 import { History, type HistoryConfig } from "./history/history.ts";
 import { createRecorder } from "./history/recorder.ts";
 import { createBoundary, sendError, type RequestContext } from "./http-boundary.ts";
-import { createInference, type InferenceLimits } from "./inference/gateway.ts";
+import { WorkBudget } from "./inference/budget.ts";
+import { createInference, DEFAULT_LIMITS, type InferenceLimits } from "./inference/gateway.ts";
 import { combineHooks, type InferenceHooks } from "./inference/telemetry.ts";
+import type { RetrieveContextBackend } from "./mcp/context.ts";
+import { createMcpHandler } from "./mcp/server.ts";
 import { AVAILABLE_RULES, type Rule } from "./modifier-rules.ts";
 import { Modifiers } from "./modifiers.ts";
 import { Pricing } from "./pricing.ts";
@@ -39,6 +42,8 @@ import { PublicUrlSetting } from "./public-url.ts";
 import { sendRecoveryPage } from "./recovery-page.ts";
 import { SecretStore } from "./secret-store.ts";
 import { SessionBindings } from "./session-bindings.ts";
+import { TokenVerifier } from "./token-verifier.ts";
+import { TokenizerService } from "./tokenizers/service.ts";
 import { presentedSessions } from "./session-cookie.ts";
 import { allowsAdmin, allowsLoginPage, classifyTransport, type Ingress } from "./transport.ts";
 
@@ -67,6 +72,8 @@ export interface TingServerOptions {
   authorizationOptions?: AuthorizationOptions | undefined;
   draftLimits?: Partial<DraftLimits> | undefined;
   oauthLogSink?: OAuthLogSink | undefined;
+  /** Optional override for the built-in MCP `ting_router_retrieve_context` backend (returns `not_found` until Phase 2). */
+  mcpContextBackend?: RetrieveContextBackend | undefined;
 }
 
 const PAGE_PATHS = new Set(["/", LOGIN_PATH, ...MOVED_PATHS, ...PAGES.map((page) => page.path)]);
@@ -81,7 +88,7 @@ export interface TingServers {
   close(): Promise<void>;
 }
 
-export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig, vendorAdapters = PRODUCTION_VENDORS, authorizationOptions, draftLimits, oauthLogSink }: TingServerOptions): TingServers {
+export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig, vendorAdapters = PRODUCTION_VENDORS, authorizationOptions, draftLimits, oauthLogSink, mcpContextBackend }: TingServerOptions): TingServers {
   const secrets = new SecretStore(db, config.keyFile, () => holdsContext(config));
   const pruner = new ContextPruner(config);
   const context = new ContextAccess(config);
@@ -94,6 +101,9 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
   const oauth = new OAuthClient(egress, oauthLog);
   const accounts = new Accounts(db, secrets, providers, oauth, vendors, { logger: oauthLog });
   const authorizations = new Authorizations(accounts, oauth, () => hostId(config.dataDir), { ...authorizationOptions, logger: oauthLog });
+  const work = new WorkBudget(inferenceLimits?.maxWorkBytes ?? DEFAULT_LIMITS.maxWorkBytes);
+  const tokenizers = new TokenizerService();
+  const tokenVerifier = new TokenVerifier(egress, providers);
   const services: Services = {
     port: config.port,
     auth: new AdminAuth(db),
@@ -106,6 +116,10 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     combos: new Combos(db, providers),
     modifiers: new Modifiers(db, modifierRules),
     packs: new PromptPacks(db),
+    availableRules: modifierRules,
+    work,
+    tokenizers,
+    tokenVerifier,
     contextAdmin: new ContextAdmin(config),
     sessions: new SessionBindings(db, sessionLimits),
     pricing,
@@ -117,7 +131,8 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     oauthLog,
   };
   const api = createAdminApi(services);
-  const inference = createInference({ ...services, context }, { limits: inferenceLimits, rules: modifierRules, hooks: combineHooks(createRecorder(db, pricing, history), inferenceHooks ?? {}) });
+  const mcp = createMcpHandler({ db, keys: services.keys, packs: services.packs, work, contextBackend: mcpContextBackend });
+  const inference = createInference({ ...services, context, mcpUrl: () => `${publicUrlState(services).effective}/mcp` }, { limits: inferenceLimits, rules: modifierRules, hooks: combineHooks(createRecorder(db, pricing, history), inferenceHooks ?? {}), work });
   /** Requests for a model that have not ended here, whether or not their connection is still open. */
   const running = new Set<Promise<void>>();
   const transportOf = (req: IncomingMessage, ingress: Ingress, { publicUrl, initialized }: AccessState) =>
@@ -130,6 +145,11 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     if (extraRoutes && (await extraRoutes(context))) return;
     if (path.startsWith("/api/")) return callApi(context, ingress, state);
     const transport = transportOf(req, ingress, state);
+    if (path === "/mcp") {
+      const request = mcp(context, transport).finally(() => running.delete(request));
+      running.add(request);
+      return request;
+    }
     if (path.startsWith("/v1/")) {
       const request = inference(context, transport).finally(() => running.delete(request));
       running.add(request);
@@ -203,7 +223,7 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
       await services.egress.close();
       // Their connections are closed, but each is recorded only when it has ended.
       await Promise.race([Promise.allSettled(running), delay(5_000, undefined, { ref: false })]);
-      await Promise.all([history.close(), pruner.close(), context.close(), services.contextAdmin.close()]);
+      await Promise.all([history.close(), pruner.close(), context.close(), services.contextAdmin.close(), tokenizers.close()]);
     },
   };
 }

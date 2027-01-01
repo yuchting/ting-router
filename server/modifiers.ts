@@ -45,6 +45,7 @@ export class Modifiers {
 
   create(input: Record<string, unknown>): ModifierProfile {
     const name = parseName(input.name);
+    const strictMcpCheck = parseStrictMcpCheck(input.strictMcpCheck, true);
     const id = randomUUID();
     const now = this.now();
     return transaction(this.db, () => {
@@ -53,7 +54,7 @@ export class Modifiers {
         throw new AppError(409, "too_many_profiles", `At most ${MODIFIER_LIMITS.profiles} profiles can exist. Archived ones count while a Combo or a session uses them.`);
       }
       this.assertNameFree(name, id);
-      this.db.prepare("INSERT INTO modifier_profiles (id, name, status, created_at, updated_at) VALUES (?, ?, 'active', ?, ?)").run(id, name, now, now);
+      this.db.prepare("INSERT INTO modifier_profiles (id, name, status, strict_mcp_check, created_at, updated_at) VALUES (?, ?, 'active', ?, ?, ?)").run(id, name, strictMcpCheck ? 1 : 0, now, now);
       this.addRevision(id, 1, rules);
       return this.get(id);
     });
@@ -67,6 +68,7 @@ export class Modifiers {
       const name = input.name === undefined ? profile.name : parseName(input.name);
       if (input.enabled !== undefined && typeof input.enabled !== "boolean") throw new AppError(400, "invalid_field", '"enabled" must be a boolean.');
       const status = input.enabled === undefined ? profile.status : input.enabled ? "active" : "disabled";
+      const strictMcpCheck = parseStrictMcpCheck(input.strictMcpCheck, profile.strictMcpCheck);
       this.assertNameFree(name, id);
       if (input.rules !== undefined) {
         const rules = parseRules(input.rules, this.rules, this.packs);
@@ -76,7 +78,7 @@ export class Modifiers {
           this.addRevision(id, revision + 1, rules);
         }
       }
-      this.db.prepare("UPDATE modifier_profiles SET name = ?, status = ?, updated_at = ? WHERE id = ?").run(name, status, this.now(), id);
+      this.db.prepare("UPDATE modifier_profiles SET name = ?, status = ?, strict_mcp_check = ?, updated_at = ? WHERE id = ?").run(name, status, strictMcpCheck ? 1 : 0, this.now(), id);
       return this.get(id);
     });
   }
@@ -106,6 +108,7 @@ export class Modifiers {
       id: String(row.id),
       name: String(row.name),
       status: row.status as ModifierProfile["status"],
+      strictMcpCheck: row.strict_mcp_check === 1,
       current: revisionOf(current),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
@@ -141,4 +144,10 @@ function parseName(value: unknown): string {
   const name = typeof value === "string" ? value.trim() : "";
   if (!isProfileName(name)) throw new AppError(422, "invalid_name", "Enter a profile name of 1 to 80 characters.");
   return name;
+}
+
+function parseStrictMcpCheck(value: unknown, fallback: boolean): boolean {
+  if (value === undefined) return fallback;
+  if (typeof value !== "boolean") throw new AppError(400, "invalid_field", '"strictMcpCheck" must be a boolean.');
+  return value;
 }

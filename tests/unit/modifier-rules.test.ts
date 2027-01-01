@@ -205,7 +205,7 @@ function manyPacks() {
   const sha256 = "a".repeat(64);
   const packs: PackSource = {
     size: () => LONG.length,
-    snapshot: (slug, version = 1) => (reads.push(slug), { slug, version, sha256, text: LONG }),
+    snapshot: (slug, version = 1) => (reads.push(slug), { slug, version, sha256, text: LONG, description: "desc", filesManifest: ["SKILL.md"] }),
   };
   const rules = Array.from({ length: 32 }, (_, index) => ({ type: "prompt-pack", version: 1, options: { pack: `p${index}`, version: 1, sha256 } }));
   return { packs, reads, rules };
@@ -295,6 +295,128 @@ test("a sidecar that outlives its request holds what it was bound to, and the ca
     assert.equal(started.work.reserved, 0, `early: ${early}`);
     assert.throws(() => input!.request, "nobody would give its memory back any more");
     assert.equal(started.work.reserved, 0);
+  }
+});
+
+test("parseRules refuses duplicate prompt-pack slugs while runRules aggregates stored duplicates deterministically", async () => {
+  const { parseRules } = await import("../../server/modifier-rules.ts");
+  const sha256 = "a".repeat(64);
+  const source: PackSource = {
+    size: () => 10,
+    snapshot: (slug, version = 1) => ({ slug, version, sha256, text: `${slug} v${version}`, description: `${slug} desc`, filesManifest: ["SKILL.md"] }),
+  };
+  assert.throws(
+    () => parseRules([
+      { type: "prompt-pack", version: 1, options: { pack: "dup" } },
+      { type: "prompt-pack", version: 1, options: { pack: "dup", mode: "recallable" } },
+    ], [promptPack], source),
+    { code: "invalid_rules" },
+  );
+
+  // Already-stored duplicate slugs render deterministically (first wins) in one container with a single truthful audit.
+  const initialBody = { model: "m", messages: [{ role: "user", content: "private words" }] } as JsonObject;
+  const started = setup([promptPack], { body: initialBody, packs: source });
+  const beforeBytes = Buffer.byteLength(JSON.stringify(initialBody));
+  const { body } = await started.run([
+    { type: "prompt-pack", version: 1, options: { pack: "alpha", version: 1, sha256 } },
+    { type: "prompt-pack", version: 1, options: { pack: "beta", version: 1, sha256, mode: "recallable" } },
+    { type: "prompt-pack", version: 1, options: { pack: "alpha", version: 2, sha256 } },
+  ]);
+  const afterBytes = Buffer.byteLength(JSON.stringify(body));
+  const messages = body.messages as { role: string; content: string }[];
+  assert.equal(messages.length, 3);
+  assert.equal(messages[0]!.content, '<ting-router-system>\n<skill name="alpha">\nalpha v1\n</skill>\n</ting-router-system>');
+  assert.match(messages[1]!.content, /^<ting-router-mcp>\n/);
+  assert.match(messages[1]!.content, /- beta \(version 1\): beta desc/);
+  assert.deepEqual(started.audit, [
+    { type: "prompt-pack", version: 1, changed: true, bytesBefore: beforeBytes, bytesAfter: afterBytes, packCount: 2 },
+  ]);
+  started.release();
+  assert.equal(started.work.reserved, 0);
+});
+
+test("mixed prompt-pack and custom rules apply unified containers once at the last pack rule with truthful audits", async (t) => {
+  silence(t);
+  const sha256 = "a".repeat(64);
+  const source: PackSource = {
+    size: () => 5,
+    snapshot: (slug, version = 1) => ({ slug, version, sha256, text: slug, description: `${slug} d`, filesManifest: ["SKILL.md"] }),
+  };
+  const tag: ModifierRule = {
+    ...base,
+    type: "tag",
+    transform: ({ body }) => ({ ...body, messages: [{ role: "system", content: "from-tag" }, ...(body.messages as object[])] }),
+  };
+  const initialBody = { model: "m", messages: [{ role: "user", content: "private words" }] } as JsonObject;
+  const started = setup([promptPack, tag], { body: initialBody, packs: source });
+  const beforeAll = Buffer.byteLength(JSON.stringify(initialBody));
+  const { body } = await started.run([
+    { type: "prompt-pack", version: 1, options: { pack: "one", version: 1, sha256 } },
+    { type: "tag", version: 1, options: {} },
+    { type: "prompt-pack", version: 1, options: { pack: "two", version: 1, sha256 } },
+  ]);
+  const messages = body.messages as { role: string; content: string }[];
+  assert.deepEqual(messages.map((m) => m.content), [
+    "from-tag",
+    '<ting-router-system>\n<skill name="one">\none\n</skill>\n\n<skill name="two">\ntwo\n</skill>\n</ting-router-system>',
+    "private words",
+  ]);
+  const afterTag = Buffer.byteLength(JSON.stringify({ model: "m", messages: [{ role: "system", content: "from-tag" }, { role: "user", content: "private words" }] }));
+  const afterAll = Buffer.byteLength(JSON.stringify(body));
+  assert.deepEqual(started.audit, [
+    { type: "tag", version: 1, changed: true, bytesBefore: beforeAll, bytesAfter: afterTag },
+    { type: "prompt-pack", version: 1, changed: true, bytesBefore: afterTag, bytesAfter: afterAll, packCount: 2 },
+  ]);
+  started.release();
+  assert.equal(started.work.reserved, 0);
+
+  // If the intervening rule fails, no untrue earlier prompt-pack audit entry is emitted.
+  const failingTag: ModifierRule = { ...base, type: "tag", transform: () => { throw new Error("boom"); } };
+  const failing = setup([promptPack, failingTag], { body: initialBody, packs: source });
+  await assert.rejects(() => failing.run([
+    { type: "prompt-pack", version: 1, options: { pack: "one", version: 1, sha256 } },
+    { type: "tag", version: 1, options: {} },
+    { type: "prompt-pack", version: 1, options: { pack: "two", version: 1, sha256 } },
+  ]), { code: "context_modifier_failed" });
+  assert.deepEqual(failing.audit.map((a) => [a.type, a.failure]), [["tag", "failed"]]);
+  failing.release();
+  assert.equal(failing.work.reserved, 0);
+});
+
+test("recallable prompt packs reserve full snapshot bytes before reading, and WorkBudget refuses before rendering for single and multiple packs", async () => {
+  const { packs, reads, rules } = manyPacks();
+  const recallRules = rules.map((rule) => ({ ...rule, options: { ...rule.options, mode: "recallable" } }));
+  const recallStarted = setup([promptPack], { packs, limit: 4_000_000 });
+  await assert.rejects(() => recallStarted.run(recallRules), { status: 503, code: "server_busy" });
+  assert.deepEqual([reads, recallStarted.audit], [[], []], "nothing was read when budget cannot hold full recallable snapshots");
+  recallStarted.release();
+  assert.equal(recallStarted.work.reserved, 0);
+
+  // Pre-render refusal for both 1 pack and 2 packs: budget fits bound data, but not the estimated output copy.
+  const sha256 = "a".repeat(64);
+  const big = "x".repeat(20_000);
+  const bigSource: PackSource = {
+    size: () => big.length,
+    snapshot: (slug, version = 1) => ({ slug, version, sha256, text: big, description: "desc", filesManifest: ["SKILL.md"] }),
+  };
+  for (const ruleList of [
+    [{ type: "prompt-pack", version: 1, options: { pack: "one", version: 1, sha256 } }],
+    [
+      { type: "prompt-pack", version: 1, options: { pack: "one", version: 1, sha256 } },
+      { type: "prompt-pack", version: 1, options: { pack: "two", version: 1, sha256 } },
+    ],
+  ]) {
+    // Bound cost is ~2 * N * 20_000; estimated output copy adds ~2 * N * 20_000 (bodyCost scales bytes by 8).
+    const probe = setup([promptPack], { packs: bigSource, limit: 50_000_000 });
+    await probe.run(ruleList);
+    const needed = probe.work.reserved;
+    probe.release();
+    // Limit large enough for bound data, smaller than bound + estimated output.
+    const tightLimit = Math.max(1, needed + ruleList.length * 20_000 * 4);
+    const tight = setup([promptPack], { packs: bigSource, limit: tightLimit });
+    await assert.rejects(() => tight.run(ruleList), { status: 503, code: "server_busy" });
+    tight.release();
+    assert.equal(tight.work.reserved, 0);
   }
 });
 

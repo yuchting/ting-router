@@ -7,7 +7,7 @@ import { packReference } from "./prompt-pack-rule.ts";
 import { ACCOUNT_LIMITS } from "../shared/account-types.ts";
 import { COMBO_LIMITS, isProfileName, MODIFIER_LIMITS, SESSION_LIMITS, type RuleDescriptor } from "../shared/combo-types.ts";
 import { PRICE_LIMITS } from "../shared/pricing-types.ts";
-import { isPackSlug, isPackText, PACK_LIMITS } from "../shared/prompt-pack-types.ts";
+import { isPackDescription, isPackSlug, isPackText, PACK_LIMITS, parseFilesManifestJson } from "../shared/prompt-pack-types.ts";
 import { isModelAlias, isUpstreamModel, PROVIDER_LIMITS } from "../shared/provider-types.ts";
 import { parseStoredVendorHeaders } from "./outbound-headers.ts";
 
@@ -60,9 +60,10 @@ export function assertRoutingContent(db: DatabaseSync): void {
   for (const { model_id: id } of db.prepare("SELECT model_id FROM combo_candidates").iterate()) check("Combo candidate ID", () => UUID.test(String(id)));
 
   check("number of context modifier profiles", () => count("modifier_profiles") <= MODIFIER_LIMITS.profiles);
-  for (const { id, name } of db.prepare("SELECT id, name FROM modifier_profiles").iterate()) {
+  for (const { id, name, strict_mcp_check: strictMcpCheck } of db.prepare("SELECT id, name, strict_mcp_check FROM modifier_profiles").iterate()) {
     check("context modifier profile ID", () => UUID.test(String(id)));
     check("context modifier profile name", () => isProfileName(String(name)));
+    check("context modifier MCP check flag", () => strictMcpCheck === 0 || strictMcpCheck === 1);
   }
   // The schema makes them unique and at least 1, so the highest one shows whether any is missing.
   const revisions = db.prepare("SELECT count(r.revision) AS total, max(r.revision) AS last FROM modifier_profiles p LEFT JOIN modifier_revisions r ON r.profile_id = p.id GROUP BY p.id");
@@ -99,9 +100,11 @@ export function assertPackContent(db: DatabaseSync): void {
   }
   const versions = db.prepare("SELECT p.active_version, count(v.version) AS total, max(v.version) AS last FROM prompt_packs p LEFT JOIN prompt_pack_versions v ON v.pack_id = p.id GROUP BY p.id");
   for (const { active_version: active, total, last } of versions.iterate()) check("prompt pack versions", () => Number(total) >= 1 && Number(total) <= PACK_LIMITS.versions && last === total && Number(active) <= Number(total));
-  for (const { slug, upstream_ref: ref, sha256, content } of db.prepare("SELECT p.slug, v.upstream_ref, v.sha256, v.content FROM prompt_pack_versions v JOIN prompt_packs p ON p.id = v.pack_id").iterate()) {
+  for (const { slug, upstream_ref: ref, sha256, content, description, files_manifest: filesManifest } of db.prepare("SELECT p.slug, v.upstream_ref, v.sha256, v.content, v.description, v.files_manifest FROM prompt_pack_versions v JOIN prompt_packs p ON p.id = v.pack_id").iterate()) {
     const seed = PACK_PRESETS.find((preset) => preset.slug === slug)?.seed;
     check("prompt pack version", () => isPackText(content) && digestOfText(content) === sha256 && (seed ? isPackRef(ref) && (ref !== seed.ref || sha256 === seed.sha256) : ref === null));
+    check("prompt pack description", () => description === null || isPackDescription(description));
+    check("prompt pack files manifest", () => filesManifest === null || parseFilesManifestJson(filesManifest).length > 0);
   }
 }
 

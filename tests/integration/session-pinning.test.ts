@@ -158,7 +158,7 @@ test("a rule that fails, cheats or is gone ends the request instead of being lef
     assert.deepEqual([response.status, ((await response.json()) as any).error.code], expected[type] ?? [503, "context_modifier_failed"], type);
   }
   // A session that was pinned by a release with another rule.
-  setup.ting.db.exec("INSERT INTO modifier_profiles VALUES ('gone', 'gone', 'active', 1, 1)");
+  setup.ting.db.exec("INSERT INTO modifier_profiles (id, name, status, created_at, updated_at) VALUES ('gone', 'gone', 'active', 1, 1)");
   setup.ting.db.exec(`INSERT INTO modifier_revisions VALUES ('gone', 1, '[{"type":"gone","version":1,"options":{}}]', 1)`);
   setup.combos.update(setup.combo.id, { profileId: "gone" });
   assert.equal((await setup.ask(CHAT)).status, 503);

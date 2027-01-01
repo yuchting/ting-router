@@ -1,0 +1,145 @@
+{
+  "client": "opencode",
+  "version": "2.7.0",
+  "mode": "code-mode",
+  "mcpHandshakeOk": true,
+  "mcpReadSkillViaExecuteOk": true,
+  "toollessRequestsWithoutTitle": 1,
+  "requestsWithoutTitle": [
+    {
+      "url": "/chat/v1/chat/completions",
+      "toolCount": 11
+    },
+    {
+      "url": "/chat/v1/chat/completions",
+      "toolCount": 0
+    }
+  ],
+  "mcpCalls": [
+    {
+      "status": 200,
+      "proto": "2026-07-28",
+      "rpcMethod": "server/discover"
+    },
+    {
+      "status": 200,
+      "proto": "2026-07-28",
+      "rpcMethod": "tools/list"
+    },
+    {
+      "status": 200,
+      "proto": "2026-07-28",
+      "rpcMethod": "server/discover"
+    },
+    {
+      "status": 200,
+      "proto": "2026-07-28",
+      "rpcMethod": "tools/list"
+    },
+    {
+      "status": 200,
+      "proto": "2026-07-28",
+      "rpcMethod": "server/discover"
+    },
+    {
+      "status": 200,
+      "proto": "2026-07-28",
+      "rpcMethod": "tools/list"
+    }
+  ],
+  "request": {
+    "url": "/v1/chat/completions",
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "edit"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "glob"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "grep"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "question"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "read"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "shell"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "skill"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "subagent"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "websearch"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "write"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "description": "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.\nSend plain JavaScript exactly as written: no code fence, JSON or other wrapper.\nThe `sessionID` global is the calling session's ID.\nEach call is a fresh program; nothing carries over from earlier calls.\nUse `fetch` for HTTP requests. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.\nInside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.\nPrefer an explicit `return`; if omitted, the final top-level expression becomes the result.\nAwait every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order.",
+          "name": "execute",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "additionalProperties": false
+          },
+          "strict": false
+        }
+      }
+    ],
+    "messages": [
+      {
+        "role": "system",
+        "content": "# Namespaces\n\nA namespace is not a tool. Call `search({ namespace })` to find its tools.\n- opencode // Tools for managing OpenCode itself.\n- ting-router\n\nSkills provide specialized instructions and workflows for specific tasks."
+      },
+      {
+        "role": "user",
+        "content": "hi"
+      }
+    ]
+  }
+}

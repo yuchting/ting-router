@@ -10,6 +10,7 @@ import { toEgressError, EgressError, type Egress } from "../egress.ts";
 import { AppError } from "../errors.ts";
 import type { RequestContext } from "../http-boundary.ts";
 import { AVAILABLE_RULES, runRules, Sidecars, type Rule, type RuleAudit } from "../modifier-rules.ts";
+import { detectMcpTools, requiredMcpTools } from "../mcp/presence.ts";
 import { answerHeaders, assertPlainEncoding, callProvider, failureOf, mediaType, prepareCall, providerFailure, readBounded, sendCall, visibleError, type PreparedCall, type ProviderResponse } from "../provider-client.ts";
 import type { Providers, ResolvedModel } from "../providers.ts";
 import type { PackSource } from "../rule-contract.ts";
@@ -28,7 +29,7 @@ import { tryInOrder, type ComboLimits } from "./combo.ts";
 import { Continuity, type Passage, type Prepared } from "./continuity.ts";
 import { errorIn, sseMessage, type CoreEvent, type CoreRequest, type CoreResult, type Dialect, type EncodeOptions, type Ending, type StreamMessage, type StreamPhase } from "./core.ts";
 import { findSession, type DownstreamSession } from "./downstream-session.ts";
-import { accountBound, asCandidateProblem, busy, canceledByProvider, GatewayError, invalidForProvider, invalidParameter, invalidResponse, NO_RETRY, providerUnavailable, requestTooLarge, unknownKey, unknownModel, unsupportedParameter } from "./errors.ts";
+import { accountBound, asCandidateProblem, busy, canceledByProvider, GatewayError, invalidForProvider, invalidParameter, invalidResponse, mcpRequired, NO_RETRY, providerUnavailable, requestTooLarge, unknownKey, unknownModel, unsupportedParameter } from "./errors.ts";
 import { CLOUDCODE_GENERATE_ENDPOINT, CLOUDCODE_STREAM_ENDPOINT, CloudCodeEventDecoder, decodeCloudCodeResult, encodeCloudCodeBody } from "./google-cloudcode.ts";
 import { collectInteractionsResult, encodeInteractionsBody, INTERACTIONS_ENDPOINT, InteractionsEventDecoder } from "./google-interactions.ts";
 import { isObject, JSON_LIMITS, type JsonObject } from "./json.ts";
@@ -95,6 +96,8 @@ export interface InferenceServices {
   packs: PackSource;
   /** Whoever creates it also closes it, after the last request. */
   context: ContextAccess;
+  /** Current runtime `<PublicUrl>/mcp` endpoint for actionable strict-mode error messages. */
+  mcpUrl?: (() => string) | undefined;
 }
 
 export interface InferenceOptions {
@@ -102,6 +105,8 @@ export interface InferenceOptions {
   /** Rules that context modifier profiles can contain. */
   rules?: readonly Rule[] | undefined;
   hooks?: InferenceHooks | undefined;
+  /** Shared server-wide memory budget; created internally when omitted. */
+  work?: WorkBudget | undefined;
 }
 
 /** The client's request after authentication and parsing. It does not change between attempts. */
@@ -256,9 +261,9 @@ interface Running {
  * Serves /v1. Clients choose a public model name; the provider, its URL and
  * its credentials come only from the stored configuration.
  */
-export function createInference({ keys, providers, egress, combos, sessions, accounts, secrets, packs, context }: InferenceServices, { limits: overrides = {}, rules = AVAILABLE_RULES, hooks = {} }: InferenceOptions = {}) {
+export function createInference({ keys, providers, egress, combos, sessions, accounts, secrets, packs, context, mcpUrl = () => "/mcp" }: InferenceServices, { limits: overrides = {}, rules = AVAILABLE_RULES, hooks = {}, work: sharedWork }: InferenceOptions = {}) {
   const limits = { ...DEFAULT_LIMITS, ...overrides };
-  const work = new WorkBudget(limits.maxWorkBytes);
+  const work = sharedWork ?? new WorkBudget(limits.maxWorkBytes);
   const continuity = new Continuity({ context, secrets, work });
   const sidecars = new Sidecars(work);
   let active = 0;
@@ -282,6 +287,7 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
         hooks.attempt?.({
           ...attempted, startedAt, outcome: ending, contacted: observed.contacted, format: resolved?.target.format ?? null, upstreamModel: resolved?.upstreamModel ?? null, reportedModel: observed.reportedModel,
           usage: observed.usage?.result() ?? null, readyMs, failure, durationMs: performance.now() - started,
+          ...(record.mcpCheck ? { mcpCheck: record.mcpCheck } : {}),
         }),
       );
     };
@@ -312,13 +318,27 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
     const { dialect, model, signal } = original;
     assertPortable(dialect, original.body);
     const session = findSession(req.rawHeaders, dialect.protocol, original.body);
-    const { rules: pinned, ...binding } = sessions.resolve(key.id, route.id, model, session);
+    const { rules: pinned, strictMcpCheck, ...binding } = sessions.resolve(key.id, route.id, model, session);
     record.session = session?.source ?? null;
     const audit: RuleAudit[] = [];
     record.modifier = { ...binding, rules: audit };
+    const required = requiredMcpTools(pinned);
+    let mcpCheck: "passed" | "warned" | undefined;
+    if (required.length > 0) {
+      const { missing } = detectMcpTools(dialect.protocol, original.body, required);
+      if (missing.length > 0) {
+        if (strictMcpCheck) throw mcpRequired(mcpUrl(), missing);
+        mcpCheck = "warned";
+        record.mcpCheck = "warned";
+        record.mcpMissing = missing.length;
+      } else {
+        mcpCheck = "passed";
+        record.mcpCheck = "passed";
+      }
+    }
     // The memory for a canonical form goes from the one that a rule has read to the next one.
     const form = (current: JsonObject, own = decoded) => memoize(() => (own.release(), dialect.decodeRequest(current, own)));
-    const { body, core } = await runRules(pinned, rules, { protocol: dialect.protocol, body: original.body }, { memory, limits, signal, packs, sidecars, form, audit });
+    const { body, core } = await runRules(pinned, rules, { protocol: dialect.protocol, body: original.body }, { memory, limits, signal, packs, sidecars, form, audit, mcpCheck });
     // A rule must not add what a client may not send either.
     if (body !== original.body) {
       notify(() => capture?.modified(body));
@@ -336,6 +356,7 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
         notify(() =>
           hooks.attempt?.({
             traceId: record.traceId, position, modelId, providerId, startedAt: Date.now(), outcome: "skipped", contacted: false, format: null, upstreamModel: null, reportedModel: null, usage: null, readyMs: null, failure: describe(error), durationMs: 0,
+            ...(record.mcpCheck ? { mcpCheck: record.mcpCheck } : {}),
           }),
         ),
       withdrawn: ({ modelId }) => combos.withdrawn(key.id, route.id, modelId),

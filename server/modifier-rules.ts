@@ -3,9 +3,11 @@ import { bodyCost, type Reservation, type WorkBudget } from "./inference/budget.
 import type { CoreRequest } from "./inference/core.ts";
 import { busy, GatewayError, NO_RETRY, requestTooComplex, requestTooLarge } from "./inference/errors.ts";
 import { countValues, deepFreeze, isObject, type JsonLimits, type JsonObject } from "./inference/json.ts";
-import { promptPack } from "./prompt-pack-rule.ts";
+import { applySystemInjection, estimateInjectionLimit, renderSystemInjection } from "./modifier-injection.ts";
+import { boundSkillEntry, packReference, promptPack } from "./prompt-pack-rule.ts";
 import { RuleFailure, type BodySize, type ModifierInput, type PackSource, type Rule, type RuleFailureReason } from "./rule-contract.ts";
 import { MODIFIER_LIMITS, type RuleDescriptor } from "../shared/combo-types.ts";
+import type { McpCheckStatus } from "../shared/usage-types.ts";
 
 export type { BodySize, ModifierInput, ModifierRule, Rule } from "./rule-contract.ts";
 
@@ -19,6 +21,10 @@ export interface RuleAudit {
   changed: boolean;
   bytesBefore: number;
   bytesAfter: number;
+  /** Number of unique prompt packs included in an aggregated prompt-pack injection. */
+  packCount?: number;
+  /** Set when the resolved revision requires built-in MCP tools. */
+  mcpCheck?: McpCheckStatus;
   /** Only for the rule that ended the request. */
   failure?: RuleFailureReason;
 }
@@ -44,10 +50,20 @@ export function readDescriptors(input: unknown): RuleDescriptor[] {
 
 /** Checks rules that an admin wants to store. */
 export function parseRules(input: unknown, available: readonly Rule[], packs: PackSource): RuleDescriptor[] {
+  const seenPacks = new Set<string>();
   const rules = readDescriptors(input).map(({ type, version, options }) => {
     const rule = find(available, type, version);
     if (!rule) throw invalid(`This release has no rule "${type}" in version ${version}.`);
-    return { type, version, options: rule.validate(options, packs) };
+    const validated = rule.validate(options, packs);
+    const descriptor = { type, version, options: validated };
+    const reference = packReference(descriptor);
+    if (reference !== null) {
+      if (seenPacks.has(reference.pack)) {
+        throw invalid(`The prompt pack "${reference.pack}" can appear only once in a profile.`);
+      }
+      seenPacks.add(reference.pack);
+    }
+    return descriptor;
   });
   // Options can grow while they are validated.
   return readDescriptors(rules);
@@ -113,6 +129,8 @@ export interface RuleEnvironment {
   form(body: JsonObject, own?: Reservation): () => CoreRequest;
   /** Gets an entry for each rule, also when a rule ends the request. */
   audit: RuleAudit[];
+  /** Result of the MCP presence check when required by this revision. */
+  mcpCheck?: McpCheckStatus | undefined;
 }
 
 export interface RuleRun {
@@ -130,7 +148,7 @@ export interface RuleRun {
  * rules are bound to comes on top, from before it is read until the last one
  * has run.
  */
-export async function runRules(rules: readonly RuleDescriptor[], available: readonly Rule[], { protocol, body }: Pick<ModifierInput, "protocol" | "body">, { memory, limits, signal, packs, sidecars, form, audit }: RuleEnvironment): Promise<RuleRun> {
+export async function runRules(rules: readonly RuleDescriptor[], available: readonly Rule[], { protocol, body }: Pick<ModifierInput, "protocol" | "body">, { memory, limits, signal, packs, sidecars, form, audit, mcpCheck }: RuleEnvironment): Promise<RuleRun> {
   if (rules.length === 0) return { body, core: form(body) };
   const measure = (json: string): BodySize => {
     const bytes = Buffer.byteLength(json);
@@ -192,8 +210,16 @@ export async function runRules(rules: readonly RuleDescriptor[], available: read
   });
   memory.hold(bound);
 
-  for (const { rule, options, cost } of steps) {
+  // Aggregate prompt-pack rules into one <ting-router-system> and one trailing <ting-router-mcp> container in rule order,
+  // applied once at the position of the last prompt-pack rule with a single truthful content-free audit.
+  const packIndices = steps.flatMap((step, index) => (step.rule === promptPack ? [index] : []));
+  const lastPackIndex = packIndices.length > 0 ? packIndices.at(-1)! : -1;
+  const allPackEntries = packIndices.length > 0 ? packIndices.map((index) => boundSkillEntry(steps[index]!.options)) : [];
+
+  for (let stepIndex = 0; stepIndex < steps.length; stepIndex++) {
+    const { rule, options, cost } = steps[stepIndex]!;
     signal.throwIfAborted();
+    if (rule === promptPack && stepIndex < lastPackIndex) continue;
     const before = size;
     const input = current;
     /** What is wrong with the server or the request, and not with the rule. */
@@ -215,11 +241,23 @@ export async function runRules(rules: readonly RuleDescriptor[], available: read
         return uninvolved(read);
       },
     });
+    const isAggregatedFinal = rule === promptPack && stepIndex === lastPackIndex;
+    let packCount: number | undefined;
     let next: JsonObject;
     try {
-      const limit = announced(rule.limit({ ...before }, options));
+      const limit = announced(
+        isAggregatedFinal ? estimateInjectionLimit({ ...before }, allPackEntries) : rule.limit({ ...before }, options),
+      );
       if (!memory.hold(bound + held + costOf(limit))) uninvolved(() => { throw busy(); });
-      if (rule.execution === "async-sidecar") {
+      if (isAggregatedFinal) {
+        try {
+          const rendered = renderSystemInjection({ skills: allPackEntries });
+          packCount = rendered.items.length;
+          next = applySystemInjection(protocol, current, rendered);
+        } finally {
+          ended = true;
+        }
+      } else if (rule.execution === "async-sidecar") {
         const timeoutMs = Math.min(rule.timeoutMs(options), SIDECAR_TIMEOUT_MS);
         if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new RuleFailure("failed");
         // It can outlive the request, so nothing that it has is covered by a reservation of the request alone.
@@ -260,7 +298,16 @@ export async function runRules(rules: readonly RuleDescriptor[], available: read
     }
     // The previous copy, or the room that was not needed, is free from here on.
     memory.hold(bound + held);
-    audit.push({ type: rule.type, version: rule.version, changed, bytesBefore: before.bytes, bytesAfter: size.bytes });
+    const hasRecallable = isAggregatedFinal && allPackEntries.some((entry) => entry.mode === "recallable");
+    audit.push({
+      type: rule.type,
+      version: rule.version,
+      changed,
+      bytesBefore: before.bytes,
+      bytesAfter: size.bytes,
+      ...(packCount === undefined ? {} : { packCount }),
+      ...(hasRecallable && mcpCheck !== undefined ? { mcpCheck } : {}),
+    });
   }
   memory.hold(held);
   return { body: current, core };

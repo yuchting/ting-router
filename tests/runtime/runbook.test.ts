@@ -11,7 +11,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { INITIAL_PASSWORD } from "../../server/admin-auth.ts";
 import { LATEST_VERSION } from "../../server/database.ts";
+import { HISTORY } from "../../server/history/format.ts";
 import { json, startUpstream, TOOL_ANSWER, type FakeUpstream } from "../support/fake-upstream.ts";
+
+const LATEST_HISTORY = HISTORY.migrations.length;
 import { tempDir } from "../support/temp.ts";
 import { Client, freePort, PASSWORD } from "../support/ting.ts";
 
@@ -221,7 +224,7 @@ test("the deployment guide works as written", async (t) => {
     assert.deepEqual(readdirSync(first).sort(), ["SHA256SUMS", "manifest", "provider.key", "ting.db", "usage.db"]);
     assert.equal(statSync(first).mode & 0o777, 0o700);
     for (const name of readdirSync(first)) assert.equal(statSync(join(first, name)).mode & 0o777, 0o600, name);
-    assert.match(readFileSync(join(first, "manifest"), "utf8"), new RegExp(`^release=${OPT}/${revisions.first}\ncreated=\\S+Z\nschema=${LATEST_VERSION}\nhistory_schema=1\n$`));
+    assert.match(readFileSync(join(first, "manifest"), "utf8"), new RegExp(`^release=${OPT}/${revisions.first}\ncreated=\\S+Z\nschema=${LATEST_VERSION}\nhistory_schema=${LATEST_HISTORY}\n$`));
     const before = contents(first);
 
     const key = join(DATA, "provider.key");
@@ -296,7 +299,7 @@ test("the deployment guide works as written", async (t) => {
       assert.deepEqual([await ask(added), await ask(removed.secret)], [200, 401]);
 
       const present = save();
-      assert.match(readFileSync(join(present, "manifest"), "utf8"), new RegExp(`^schema=${LATEST_VERSION + 1}\\nhistory_schema=2$`, "m"));
+      assert.match(readFileSync(join(present, "manifest"), "utf8"), new RegExp(`^schema=${LATEST_VERSION + 1}\\nhistory_schema=${LATEST_HISTORY + 1}$`, "m"));
       refuse("Restore the old release", { REVISION: revisions.second, SET: present }, /grep -qxF release=/);
       assert.equal(schema(join(DATA, "ting.db")), LATEST_VERSION + 1, "a refusal leaves the files in place");
       // As if the key had been replaced after the recovery point.
@@ -323,7 +326,7 @@ test("the deployment guide works as written", async (t) => {
       assert.equal((await fetch(`http://127.0.0.1:${port}/ting/login`)).status, 200);
       systemctl("stop");
       const aside = succeed("Set the history aside", { SET });
-      assert.equal(schema(join(/^Quarantine: (.*)$/m.exec(aside)![1]!, "history.db")), 2);
+      assert.equal(schema(join(/^Quarantine: (.*)$/m.exec(aside)![1]!, "history.db")), LATEST_HISTORY + 1);
       check(revisions.second);
       await settle();
       assert.equal((await new Client(`http://127.0.0.1:${port}/ting`).login(next)).status, 401);

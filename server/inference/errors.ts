@@ -93,6 +93,16 @@ export function accountBound(param: string): GatewayError {
   return new GatewayError(400, "account_bound_input", `"${param}" can be used only by the provider account that issued it, and a Combo does not know which one that was. Continue with the direct model that the data came from, or leave it out.`, { param });
 }
 
+export function mcpRequired(mcpUrl: string, missing: readonly string[]): GatewayError {
+  const list = missing.join(", ");
+  return new GatewayError(
+    400,
+    "ting_router_mcp_required",
+    `This Combo requires the built-in ting-router MCP server (${mcpUrl}) exposing ${list}. Register ${mcpUrl} with your client API key (Bearer token), or disable strictMcpCheck on the modifier profile.`,
+    { param: "tools", headers: NO_RETRY, details: { error_code: "ting_router_mcp_required" } },
+  );
+}
+
 export function unsupportedOutput(what: string): GatewayError {
   // Field names and types can be chosen by the provider, so only short, plain ones are repeated.
   const shown = /^[\w .[\]/-]{1,100}$/.test(what) ? `"${what}"` : "content of an unknown kind";

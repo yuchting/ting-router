@@ -5,7 +5,8 @@ import { closeBody } from "./inference/sse.ts";
 import { USER_AGENT } from "./outbound-headers.ts";
 import { digestOfText, rawFileUrl, type PackPreset } from "./prompt-pack-presets.ts";
 import { mediaType } from "./provider-client.ts";
-import { isPackText, PACK_LIMITS } from "../shared/prompt-pack-types.ts";
+import { parseSkillFrontmatter } from "../shared/prompt-pack-frontmatter.ts";
+import { isPackDescription, isWritablePackText, PACK_LIMITS } from "../shared/prompt-pack-types.ts";
 
 const TIMEOUT_MS = 30_000;
 
@@ -28,7 +29,13 @@ export async function fetchPackText(egress: Egress, preset: PackPreset, ref: str
     if (mediaType(response) !== "text/plain" || (headers["content-encoding"] ?? "identity") !== "identity") throw unusable();
     const text = await readText(body);
     // A commit names its content. Anything else under the known one is not that file.
-    if (!isPackText(text) || (ref === preset.seed.ref && digestOfText(text) !== preset.seed.sha256)) throw unusable();
+    if (!isWritablePackText(text) || (ref === preset.seed.ref && digestOfText(text) !== preset.seed.sha256)) throw unusable();
+    try {
+      const parsed = parseSkillFrontmatter(text);
+      if (parsed.body.trim() === "" || (parsed.description !== null && !isPackDescription(parsed.description))) throw unusable();
+    } catch {
+      throw unusable();
+    }
     return text;
   } finally {
     await closeBody(body);

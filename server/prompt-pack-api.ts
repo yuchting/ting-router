@@ -45,7 +45,7 @@ export async function routePromptPacks({ packs, egress }: Services, { req, res, 
     case "GET version": {
       const snapshot = packs.snapshot(packs.get(id).slug, Number(number));
       if (!snapshot) throw new AppError(404, "not_found", "This prompt pack does not have this version.");
-      sendJson(res, 200, { version: snapshot.version, sha256: snapshot.sha256, content: snapshot.text });
+      sendJson(res, 200, { version: snapshot.version, sha256: snapshot.sha256, content: snapshot.text, description: snapshot.description, filesManifest: snapshot.filesManifest });
       return true;
     }
     case "POST upgrade": {

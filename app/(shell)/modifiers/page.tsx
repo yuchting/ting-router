@@ -3,9 +3,11 @@ import { ModifiersPanel } from "../../../components/modifiers-panel.tsx";
 import { PageSections } from "../../../components/page-sections.tsx";
 import { PromptPackDetail, PromptPacksPanel } from "../../../components/prompt-packs-panel.tsx";
 import { PageHeader } from "../../../components/ui.tsx";
+import { pageContext } from "../../page-context.ts";
 
 export default async function ModifiersPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const { id, pack } = await searchParams;
+  const { publicUrl } = await pageContext();
   const selected = typeof id === "string" ? id : null;
   return (
     <PageSections>
@@ -17,7 +19,11 @@ export default async function ModifiersPage({ searchParams }: { searchParams: Pr
         <PromptPackDetail id={pack} />
       ) : (
         <>
-          <ModifiersPanel selected={selected} />
+          <ModifiersPanel
+            selected={selected}
+            effectiveUrl={publicUrl.effective}
+            configured={publicUrl.configured !== null}
+          />
           {selected === null && (
             <>
               <PromptPacksPanel />

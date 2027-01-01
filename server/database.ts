@@ -305,6 +305,13 @@ const MIGRATIONS = [
     )
     BEGIN SELECT RAISE(ABORT, 'a prompt pack version is in use'); END;
   `,
+  // Phase 1.5: profile-level MCP presence guard and nullable version metadata for Agent Skills.
+  `
+  ALTER TABLE modifier_profiles ADD COLUMN strict_mcp_check INTEGER NOT NULL DEFAULT 1
+    CHECK (strict_mcp_check IN (0, 1));
+  ALTER TABLE prompt_pack_versions ADD COLUMN description TEXT;
+  ALTER TABLE prompt_pack_versions ADD COLUMN files_manifest TEXT;
+  `,
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length;
@@ -424,6 +431,14 @@ export function migrateAs(format: DatabaseFormat, db: DatabaseSync): void {
     assertSchema(format, db, migrations.length);
     format.validate(db);
   });
+}
+
+/** Checks ownership and structure for any supported schema version without changing anything. */
+export function assertSupported(format: DatabaseFormat, db: DatabaseSync): number {
+  const version = ownedVersion(format, db);
+  if (version < 1) throw new Error(`Database schema version ${version} is unknown.`);
+  assertSchema(format, db, version);
+  return version;
 }
 
 /** Checks ownership and structure without changing anything. The file must not need an upgrade. */

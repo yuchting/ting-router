@@ -1,0 +1,45 @@
+{
+  "client": "claude",
+  "version": "2.1.358",
+  "mode": "deferred-auto-0",
+  "exitStatus": 0,
+  "toollessRequests": 0,
+  "request": {
+    "url": "/v1/messages?beta=true",
+    "tools": [
+      {
+        "name": "Agent"
+      },
+      {
+        "name": "Bash"
+      },
+      {
+        "name": "Edit"
+      },
+      {
+        "name": "Read"
+      },
+      {
+        "name": "ToolSearch"
+      },
+      {
+        "name": "DeferredToolPlaceholder",
+        "defer_loading": true
+      },
+      {
+        "name": "Write"
+      }
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "knowledge cutoff is June 2026.\n\nThe following deferred tools are now available via ToolSearch. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use ToolSearch with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:\nCronCreate\nCronDelete\nCronList\nEnterWorktree\nExitWorktree\nMonitor\nNotebookEdit\nSendMessage\nTaskStop\nWebFetch\nWebSearch\nmcp__ting-router__ting_router_read_skill\nmcp__ting-router__ting_router_retrieve_context\n\nAvailable agent types for the Agent tool:\n- claude: Catch-all for any task."
+          }
+        ]
+      }
+    ]
+  }
+}

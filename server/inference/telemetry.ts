@@ -7,9 +7,10 @@ import type { ObservedUsage } from "./usage.ts";
 import type { ModifierSnapshot } from "../session-bindings.ts";
 import type { RuleAudit } from "../modifier-rules.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
+import type { McpCheckStatus } from "../../shared/usage-types.ts";
 
 /** What the context modifier did for one request. Bounded by the number of rules, and without content. */
-export type ModifierAudit = Omit<ModifierSnapshot, "rules"> & { rules: RuleAudit[] };
+export type ModifierAudit = Omit<ModifierSnapshot, "rules" | "strictMcpCheck"> & { rules: RuleAudit[] };
 
 /** One HTTP request of a client, whatever number of attempts it took. */
 export interface RequestRecord {
@@ -28,6 +29,10 @@ export interface RequestRecord {
   /** Where the session ID came from, or null without one. Never the ID. */
   session: SessionSource | null;
   modifier: ModifierAudit | null;
+  /** Outcome of the MCP presence check when required by the resolved revision. */
+  mcpCheck?: McpCheckStatus | null;
+  /** Count of missing required MCP tools (content-free; set only when warned). */
+  mcpMissing?: number;
   attempts: number;
   /**
    * How the request ended in substance: "completed" only if the provider said
@@ -81,6 +86,7 @@ export interface AttemptRecord extends Attempted {
   readyMs: number | null;
   failure: Failure | null;
   durationMs: number;
+  mcpCheck?: McpCheckStatus | null;
 }
 
 export interface Failure {

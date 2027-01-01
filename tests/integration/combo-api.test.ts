@@ -186,3 +186,35 @@ test("an archived profile stays for whoever uses it, frees its name, and goes wi
   assert.equal((await admin.send("PATCH", `/api/combos/${combo.id}`, { profileId: null })).json.combo.profileId, null);
   assert.deepEqual(await list(), [["P", "active"]]);
 });
+
+test("strictMcpCheck defaults to true, validates booleans, takes effect without a revision, and rejects archived edits", async () => {
+  const created = (await admin.send("POST", "/api/modifiers", { name: "DefaultStrict" })).json.profile;
+  assert.equal(created.strictMcpCheck, true);
+  assert.equal((await admin.send("GET", `/api/modifiers/${created.id}`)).json.profile.strictMcpCheck, true);
+  assert.equal((await admin.send("GET", "/api/modifiers")).json.profiles[0].strictMcpCheck, true);
+  assert.equal((await admin.send("GET", "/api/combos")).json.profiles[0].strictMcpCheck, true);
+
+  const explicitFalse = (await admin.send("POST", "/api/modifiers", { name: "Permissive", strictMcpCheck: false })).json.profile;
+  assert.equal(explicitFalse.strictMcpCheck, false);
+
+  for (const invalid of [1, 0, "true", "false", null, {}]) {
+    const createRes = await admin.send("POST", "/api/modifiers", { name: "Bad", strictMcpCheck: invalid });
+    assert.deepEqual([createRes.status, createRes.json.error?.code], [400, "invalid_field"], `create ${JSON.stringify(invalid)}`);
+    const patchRes = await admin.send("PATCH", `/api/modifiers/${created.id}`, { strictMcpCheck: invalid });
+    assert.deepEqual([patchRes.status, patchRes.json.error?.code], [400, "invalid_field"], `patch ${JSON.stringify(invalid)}`);
+  }
+
+  const toggledOff = (await admin.send("PATCH", `/api/modifiers/${created.id}`, { strictMcpCheck: false })).json.profile;
+  assert.deepEqual([toggledOff.strictMcpCheck, toggledOff.current.revision], [false, 1]);
+  const renamedOnly = (await admin.send("PATCH", `/api/modifiers/${created.id}`, { name: "StillPermissive" })).json.profile;
+  assert.deepEqual([renamedOnly.strictMcpCheck, renamedOnly.current.revision], [false, 1]);
+  const toggledOn = (await admin.send("PATCH", `/api/modifiers/${created.id}`, { strictMcpCheck: true })).json.profile;
+  assert.deepEqual([toggledOn.strictMcpCheck, toggledOn.current.revision], [true, 1]);
+
+  assert.equal((await admin.send("DELETE", `/api/modifiers/${explicitFalse.id}`)).status, 200);
+  const archivedTarget = (await admin.send("POST", "/api/modifiers", { name: "ArchivedStrict" })).json.profile;
+  const combo = (await create({ alias: "strict-combo", candidates: models("m1"), profileId: archivedTarget.id })).json.combo;
+  assert.equal((await admin.send("DELETE", `/api/modifiers/${archivedTarget.id}`)).status, 200);
+  assert.equal((await admin.send("PATCH", `/api/modifiers/${archivedTarget.id}`, { strictMcpCheck: false })).json.error.code, "profile_archived");
+  assert.equal((await admin.send("DELETE", `/api/combos/${combo.id}`)).status, 200);
+});

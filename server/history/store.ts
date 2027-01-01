@@ -6,7 +6,7 @@ import { formatCost } from "../cost.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
 import {
   CONSOLE_PAGE, COST_STATES, HISTORY_LIMITS, TOKEN_CLASSES, USAGE_GROUPS,
-  type ConsoleEvent, type CostState, type DetailState, type EventLevel, type HistorySettings, type HistoryStatus, type RequestOutcome, type TokenCounts, type UsageAttempt, type StoragePressure, type UsageGroup, type UsageGroupRow,
+  type ConsoleEvent, type CostState, type DetailState, type EventLevel, type HistorySettings, type HistoryStatus, type McpCheckStatus, type RequestOutcome, type TokenCounts, type UsageAttempt, type StoragePressure, type UsageGroup, type UsageGroupRow,
   type UsageBucket, type UsageReport, type UsageRequest, type UsageRequestDetail, type UsageRequestRow, type UsageScope, type UsageTotals,
 } from "../../shared/usage-types.ts";
 import { isFull, limitFile, openHistory, openHistoryReader } from "./format.ts";
@@ -212,6 +212,7 @@ export class HistoryStore {
         trace_id: request.traceId, at: request.at, duration_ms: request.durationMs, protocol: request.protocol, stream: request.stream ? 1 : 0, key_id: request.keyId, key_name: request.keyName,
         route_kind: route?.kind ?? null, route_id: route?.id ?? null, alias: route?.alias ?? null, session: request.session,
         binding: modifier?.binding ?? null, profile_id: modifier?.profileId ?? null, revision: modifier?.revision ?? null,
+        mcp_check: request.mcpCheck ?? null,
         outcome: request.outcome, status: request.status, code: request.code, detail: state,
       });
       if (changes === 0) return false;
@@ -221,6 +222,7 @@ export class HistoryStore {
           upstream_model: attempt.upstreamModel, reported_model: attempt.reportedModel, contacted: attempt.contacted ? 1 : 0, outcome: attempt.outcome, status: attempt.status, code: attempt.code, usage: attempt.usage,
           ...Object.fromEntries(TOKEN_CLASSES.map((name) => [COLUMNS[name], attempt[name]])),
           price: attempt.price && JSON.stringify(attempt.price), cost_state: attempt.costState, cost: attempt.cost,
+          mcp_check: attempt.mcpCheck ?? null,
         });
       }
       if (content) this.db.prepare("INSERT INTO details (request_id, at, bytes, content) VALUES (?, ?, ?, ?)").run(id, request.at, content.bytes, content.json);
@@ -422,6 +424,7 @@ export class HistoryStore {
       route: row.route_kind === null ? null : { kind: row.route_kind as "model" | "combo", id: String(row.route_id), alias: String(row.alias) },
       session: row.session as string | null,
       modifier: row.binding === null ? null : { profileId: row.profile_id as string | null, revision: row.revision as number | null, binding: String(row.binding) },
+      mcpCheck: (row.mcp_check as McpCheckStatus | null) ?? null,
       outcome: row.outcome as RequestOutcome,
       status: row.status as number | null,
       code: row.code as string | null,
@@ -451,6 +454,7 @@ export class HistoryStore {
         ...(Object.fromEntries(TOKEN_CLASSES.map((name) => [name, row[COLUMNS[name]]])) as unknown as TokenCounts),
         price: row.price === null ? null : (JSON.parse(String(row.price)) as UsageAttempt["price"]),
         cost: { usd: row.cost === null ? null : formatCost(BigInt(String(row.cost))), state: row.cost_state as CostState | null },
+        mcpCheck: (row.mcp_check as McpCheckStatus | null) ?? null,
       } }));
   }
 }

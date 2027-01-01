@@ -33,6 +33,7 @@ export const REQUEST_OUTCOMES = ["completed", "incomplete", "failed", "canceled"
 export type RequestOutcome = (typeof REQUEST_OUTCOMES)[number];
 export const ATTEMPT_OUTCOMES = ["completed", "incomplete", "failed", "canceled", "unknown", "skipped"] as const;
 export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
+export type McpCheckStatus = "passed" | "warned" | "not_required";
 
 /** Sums can exceed what a number holds exactly, so they are decimal strings. */
 export interface UsageTotals {
@@ -100,6 +101,7 @@ export interface UsageRequest {
   /** Kind of the client's session ID, never the ID. */
   session: string | null;
   modifier: { profileId: string | null; revision: number | null; binding: string } | null;
+  mcpCheck?: McpCheckStatus | null;
   outcome: RequestOutcome;
   /** Of an error response of this server. */
   status: number | null;
@@ -141,6 +143,7 @@ export interface UsageAttempt extends TokenCounts {
   usage: "final" | "partial" | null;
   price: { versionId: string; version: number; model: string; rates: PriceRates; assumeUncached: boolean } | null;
   cost: { usd: string | null; state: CostState | null };
+  mcpCheck?: McpCheckStatus | null;
 }
 
 export interface UsageRequestDetail {

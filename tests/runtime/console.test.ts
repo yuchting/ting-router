@@ -299,11 +299,16 @@ test("two accounts of one vendor: refresh each, choose both in the editor, and s
 });
 
 /** Holds requests of the page until release() is called. With another status than 200 they then fail with it. */
-async function hold(page: Page, method: string, path: string, status = 200): Promise<{ held: () => number; release: () => void }> {
+async function hold(page: Page, method: string, path: string, status = 200, fromPath?: string): Promise<{ held: () => number; release: () => void }> {
   const gate = Promise.withResolvers<void>();
   let held = 0;
   await page.route((url) => url.pathname.endsWith(path), async (route) => {
-    if (route.request().method() === method) {
+    const request = route.request();
+    const framePath = (() => {
+      try { return new URL(request.frame().url()).pathname; } catch { return ""; }
+    })();
+    const matchesFrame = fromPath === undefined || framePath.endsWith(fromPath);
+    if (request.method() === method && matchesFrame) {
       held += 1;
       await gate.promise;
       if (status !== 200) return route.fulfill({ status, contentType: "application/json", body: '{"error":{"code":"internal","message":"Synthetic failure."}}' });
@@ -469,7 +474,7 @@ test("an old address leads to its section even if what stands above it arrives l
     ["/accounts", "OAuth Providers", "/api/providers", () => page.getByRole("cell", { name: "Row 39", exact: true }), () => page.getByRole("link", { name: "GitHub Copilot" })],
     ["/models", "Public Models", "/api/combos", () => page.getByRole("heading", { name: "Configured Combos" }), () => page.getByRole("heading", { name: "Direct models" })],
   ] as const) {
-    const { held, release } = await hold(page, "GET", above);
+    const { held, release } = await hold(page, "GET", above, 200, from === "/accounts" ? "/providers" : "/combos");
     await page.goto(base + from);
     await own().waitFor();
     for (let i = 0; i < 200 && held() === 0; i++) await page.waitForTimeout(10);
@@ -600,12 +605,13 @@ for (const [name, input, status] of [
     const seen = () => page.evaluate(() => ({ ...(window as never as { sections: { observers: number; inputs: number } }).sections, y: window.scrollY }));
     /** Layout, observers and effects of what was done before have run after two frames. */
     const settle = () => page.evaluate(() => new Promise<void>((resolve) => void requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-    const combos = await hold(page, "GET", "/api/combos", status);
-    const direct = await hold(page, "GET", "/api/providers");
+    const combos = await hold(page, "GET", "/api/combos", status, "/combos");
+    const direct = await hold(page, "GET", "/api/providers", 200, "/combos");
     await page.goto(`${base}/models`);
     assert.equal(page.url(), `${base}/combos#public-models`);
-    // Both are asked by effects of the page, so its scripts run by now.
+    // Both are asked by effects of the page, so its scripts run by now; wait for PageSections' observer too.
     while (direct.held() === 0 || combos.held() === 0) await page.waitForTimeout(5);
+    await page.waitForFunction(() => (window as never as { sections: { observers: number } }).sections.observers > 0);
     const act = async () => {
       await page.mouse.move(700, 400);
       await page.mouse.wheel(0, -100_000);

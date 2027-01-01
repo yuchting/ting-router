@@ -47,6 +47,21 @@ export class Providers {
   private readonly accountVendors: ReadonlySet<string>;
   private readonly now: () => number;
   private readonly rrCursor = new Map<string, number>();
+  private readonly changeListeners = new Set<(providerId?: string) => void>();
+
+  /** Registers a listener invoked after committed provider mutations. Returns an unsubscribe function. */
+  onChange(listener: (providerId?: string) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private notifyChanged(providerId?: string): void {
+    for (const listener of this.changeListeners) {
+      listener(providerId);
+    }
+  }
 
   /** Providers with an account of any vendor outside accountVendors are never listed or used. */
   constructor(db: DatabaseSync, secrets: SecretStore, privateOrigins: ReadonlySet<string>, accountVendors: ReadonlySet<string> = new Set(), now: () => number = Date.now) {
@@ -117,7 +132,7 @@ export class Providers {
     const rawThinkingCompat = parseThinkingCompat(input.thinkingCompat ?? false);
     const thinkingCompat = format === "openai-chat" ? rawThinkingCompat : 0;
     const now = this.now();
-    return transaction(this.db, () => {
+    const result = transaction(this.db, () => {
       this.assertRoom();
       this.assertNameFree(name, id);
       const sealedKey = this.sealKey(id, url, apiKey);
@@ -129,6 +144,8 @@ export class Providers {
         .run(randomUUID(), id, sealedKey, now, now);
       return this.get(id);
     });
+    this.notifyChanged(id);
+    return result;
   }
 
   /** Called by Accounts inside its transaction, with the format and address of the vendor's adapter. */
@@ -204,7 +221,7 @@ export class Providers {
 
   /** Omitted fields stay as they are; a null API key removes it. */
   update(id: string, input: Record<string, unknown>): Provider {
-    return transaction(this.db, () => {
+    const result = transaction(this.db, () => {
       const row = this.row(id);
       if (this.accountOf(id) !== null && ["format", "baseUrl", "apiKey", "headers", "roundRobin", "connections", "thinkingCompat"].some((field) => input[field] !== undefined)) {
         throw new AppError(409, "provider_uses_account", "The address, format and credential of this provider come from its account.");
@@ -291,10 +308,12 @@ export class Providers {
         .run(name, enabled, format, url.href, secret, headers, now, thinkingCompat, id);
       return this.get(id);
     });
+    this.notifyChanged(id);
+    return result;
   }
 
   addConnection(providerId: string, input: Record<string, unknown>): { provider: Provider; connection: ProviderConnection } {
-    return transaction(this.db, () => {
+    const result = transaction(this.db, () => {
       const row = this.row(providerId);
       this.assertCustom(providerId);
       const name = parseConnectionName(input.name);
@@ -315,10 +334,12 @@ export class Providers {
       const provider = this.get(providerId);
       return { provider, connection: provider.connections.find((conn) => conn.id === id)! };
     });
+    this.notifyChanged(providerId);
+    return result;
   }
 
   updateConnection(providerId: string, connectionId: string, input: Record<string, unknown>): { provider: Provider; connection: ProviderConnection } {
-    return transaction(this.db, () => {
+    const result = transaction(this.db, () => {
       const row = this.row(providerId);
       this.assertCustom(providerId);
       const existing = this.connectionRows(providerId);
@@ -349,10 +370,12 @@ export class Providers {
       const provider = this.get(providerId);
       return { provider, connection: provider.connections.find((conn) => conn.id === connectionId)! };
     });
+    this.notifyChanged(providerId);
+    return result;
   }
 
   removeConnection(providerId: string, connectionId: string): { provider: Provider } {
-    return transaction(this.db, () => {
+    const result = transaction(this.db, () => {
       this.row(providerId);
       this.assertCustom(providerId);
       if (this.db.prepare("DELETE FROM provider_connections WHERE id = ? AND provider_id = ?").run(connectionId, providerId).changes === 0) {
@@ -363,6 +386,8 @@ export class Providers {
       this.syncPrimarySecret(providerId, this.now());
       return { provider: this.get(providerId) };
     });
+    this.notifyChanged(providerId);
+    return result;
   }
 
   /** Decrypts a specific connection's credential for connection/model testing, even if disabled. */
@@ -384,7 +409,9 @@ export class Providers {
 
   /** Adds one model immediately without replacing the rest of the provider's models. */
   addModel(id: string, input: { upstreamModel: unknown; alias?: unknown }): { provider: Provider; model: ModelMapping } {
-    return transaction(this.db, () => this.addModelInTx(id, input));
+    const result = transaction(this.db, () => this.addModelInTx(id, input));
+    this.notifyChanged(id);
+    return result;
   }
 
   /** Caller holds the write transaction (used by Accounts.addCustomModel to avoid nested BEGIN IMMEDIATE). */
@@ -416,7 +443,7 @@ export class Providers {
 
   /** Appends any valid non-duplicate models up to the per-provider limit. */
   addModelsBulk(id: string, upstreamModels: readonly string[]): { provider: Provider; added: number; omitted: number } {
-    return transaction(this.db, () => {
+    const result = transaction(this.db, () => {
       const row = this.row(id);
       if (!this.isAvailable(id)) throw accountUnavailable();
       const existing = new Set(this.db.prepare("SELECT upstream_model FROM provider_models WHERE provider_id = ?").all(id).map((entry) => String(entry.upstream_model)));
@@ -431,11 +458,13 @@ export class Providers {
       }
       return { provider: this.get(id), added: Math.min(room, wanted.length), omitted: Math.max(0, wanted.length - room) };
     });
+    this.notifyChanged(id);
+    return result;
   }
 
   /** Deletes one model immediately without rewriting sibling mappings. */
   removeModel(id: string, modelId: string): { provider: Provider; removed: string } {
-    return transaction(this.db, () => {
+    const result = transaction(this.db, () => {
       this.row(id);
       const existing = this.db.prepare("SELECT upstream_model FROM provider_models WHERE id = ? AND provider_id = ?").get(modelId, id);
       if (!existing) throw new AppError(404, "not_found", "Model not found.");
@@ -443,10 +472,13 @@ export class Providers {
       this.db.prepare("DELETE FROM provider_models WHERE id = ? AND provider_id = ?").run(modelId, id);
       return { provider: this.get(id), removed: String(existing.upstream_model) };
     });
+    this.notifyChanged(id);
+    return result;
   }
 
   remove(id: string): void {
     if (this.db.prepare("DELETE FROM providers WHERE id = ?").run(id).changes === 0) throw notFound();
+    this.notifyChanged(id);
   }
 
   /** Replaces the selection, whatever it is now. */
@@ -468,7 +500,7 @@ export class Providers {
   replaceModels(id: string, input: unknown, base?: unknown): ReplacedModels {
     const wanted = parseModels(input);
     const expected = base === undefined ? null : parseBase(base);
-    return transaction(this.db, () => {
+    const result = transaction(this.db, () => {
       const row = this.row(id);
       const current = new Map(
         this.db.prepare("SELECT id, upstream_model, alias FROM provider_models WHERE provider_id = ?").all(id).map((model) => [String(model.upstream_model), model]),
@@ -503,6 +535,8 @@ export class Providers {
       for (const [model, alias] of chosen) if (!current.has(model)) insert.run(randomUUID(), alias, id, model, this.now());
       return { provider: this.get(id), removed };
     });
+    this.notifyChanged(id);
+    return result;
   }
 
   /**
@@ -523,7 +557,9 @@ export class Providers {
       for (const id of affected) disable.run(now, id);
       return affected.size;
     };
-    return this.db.isTransaction ? run() : transaction(this.db, run);
+    const affectedCount = this.db.isTransaction ? run() : transaction(this.db, run);
+    this.notifyChanged(undefined);
+    return affectedCount;
   }
 
   private row(id: string): Row {

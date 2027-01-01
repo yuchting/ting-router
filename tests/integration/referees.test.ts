@@ -2,6 +2,7 @@
 // local fixtures. The same cases with real clients are in tests/harness/real-clients.ts, which "npm test" does not run.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { renderSystemInjection } from "../../server/modifier-injection.ts";
 import { PromptPacks } from "../../server/prompt-packs.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
 import { startCombo, type ComboSetup } from "../support/combo.ts";
@@ -34,7 +35,8 @@ async function start(formats: Protocol[]): Promise<{ setup: ComboSetup; pack: Js
   const started = (setup = await startCombo(formats));
   const { id } = started.modifiers.create({ name: "P", rules: [{ type: "prompt-pack", version: 1, options: { pack: "caveman" } }] });
   started.combos.update(started.combo.id, { profileId: id });
-  return { setup: started, pack: said(`<ting-router-caveman>\n${new PromptPacks(started.ting.db).snapshot("caveman", 1)!.text}\n</ting-router-caveman>`) };
+  const text = new PromptPacks(started.ting.db).snapshot("caveman", 1)!.text;
+  return { setup: started, pack: said(renderSystemInjection({ skills: [{ mode: "inline", slug: "caveman", content: text }] }).systemContainer!) };
 }
 const ask = (messages: Json[], extra: Json = {}) => setup!.post(MESSAGES, { model: "best", ...BASE, messages, ...extra }, { headers: { "x-ting-session-id": "s" } });
 const ok = async (pending: Promise<Response>) => {

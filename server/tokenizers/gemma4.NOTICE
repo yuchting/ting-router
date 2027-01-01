@@ -1,0 +1,26 @@
+Gemma 4 Tokenizer Vocabulary Attribution and Modification Notice
+================================================================
+
+Source repository: https://huggingface.co/google/gemma-4-E2B
+License: Apache License, Version 2.0 (see gemma4.LICENSE)
+Copyright: Google LLC
+Pinned revision: 433813a669639fd7eaa83155828e9000ed357d53
+Source file URL: https://huggingface.co/google/gemma-4-E2B/resolve/433813a669639fd7eaa83155828e9000ed357d53/tokenizer.json
+Source tokenizer.json SHA-256: 9cad58a1ba9824a35574be51e8c9dcc2164a662cdfe56b1b008e06a231f80f0b
+
+Derived file: gemma4-bpe.bin.br
+Derived file SHA-256: fc3b4104093be72df1e4ebba0efc128dc52448437534d4317c871c505ed9182f
+Derived file size: 1,874,136 bytes (from 32,157,288 bytes raw tokenizer.json)
+
+Modification notice (Apache-2.0 Section 4(b)):
+The file gemma4-bpe.bin.br was derived from the source tokenizer.json above by
+repackaging only the single-codepoint vocabulary mappings, added special token
+entries, byte-fallback base offset, and rank-ordered BPE merge table (stored as
+three planar 24-bit little-endian integer streams) into a compact binary format
+("GM4B" v1), then compressing the binary with Brotli (quality 10, window 22).
+No tokens or merge ranks were added, removed, or reordered.
+
+Runtime usage:
+Loaded lazily in a worker thread solely for offline Google local token
+estimation ("Estimated" in the ting-router API and console). Exact Google token
+counts come from the on-demand official Gemini countTokens endpoint.

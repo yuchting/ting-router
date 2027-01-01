@@ -8,7 +8,9 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { contextStats, ContextStore } from "../../server/context-store.ts";
+import { renderSystemInjection } from "../../server/modifier-injection.ts";
 import { createNextRenderer } from "../../server/next-renderer.ts";
+import { PromptPacks } from "../../server/prompt-packs.ts";
 import { SecretStore } from "../../server/secret-store.ts";
 import { launchOptions } from "../support/browser.ts";
 import { configIn } from "../support/context.ts";
@@ -92,10 +94,12 @@ test("the Combo form says which formats suit Claude Code and Codex, that the for
   }
   for (const width of [1280, 375, 320]) {
     const { page, problems } = await openPage("/combos", { width });
+    await page.getByRole("heading", { name: "Configured Combos" }).waitFor();
     const opener = page.getByRole("button", { name: "Create Combo" }).first();
     await opener.focus();
     await page.keyboard.press("Enter");
     const dialog = page.getByRole("dialog");
+    await dialog.waitFor();
     assert.equal(await focused(page), "Public name");
     const advice = dialog.getByTestId("protocol-guidance");
     await advice.getByText("Claude Code sends Anthropic Messages. It works best with models of Anthropic-compatible providers.").waitFor();
@@ -131,6 +135,7 @@ test("a custom pack is created, edited into versions that never change, and refu
   assert.deepEqual(await page.getByTestId("packs").locator("tbody code").allTextContents(), ["caveman", "ponytail"]);
   await page.getByRole("button", { name: "Create prompt pack" }).click();
   const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
   assert.equal(await focused(page), "Name");
   await dialog.getByLabel("Name", { exact: true }).fill("House rules");
   await dialog.getByLabel("Short name").fill("caveman");
@@ -141,17 +146,27 @@ test("a custom pack is created, edited into versions that never change, and refu
   assert.equal(await dialog.getByRole("textbox", { name: "Text", exact: true }).inputValue(), "First text.\nSecond line.");
   await dialog.getByLabel("Short name").fill("house");
   await dialog.getByRole("button", { name: "Create prompt pack" }).click();
+  await dialog.getByText(/Enter a short description of 1 to 1024 characters/).waitFor();
+  assert.equal(await dialog.getByRole("textbox", { name: "Text", exact: true }).inputValue(), "First text.\nSecond line.");
+  await dialog.getByLabel("Description", { exact: true }).fill("Short house rules.");
+  await dialog.getByRole("button", { name: "Create prompt pack" }).click();
   await page.waitForURL(/\/modifiers\?pack=/);
   await page.getByRole("heading", { name: "House rules" }).waitFor();
 
   const text = page.getByRole("textbox", { name: "Text", exact: true });
   assert.equal(await text.inputValue(), "First text.\nSecond line.");
+  const desc = page.getByLabel("Description", { exact: true });
+  assert.equal(await desc.inputValue(), "Short house rules.");
   const save = page.getByRole("button", { name: "Save prompt pack" });
   await text.fill("</ting-router-house>");
   await save.click();
   await page.getByText(/Enter a plain text of at most 32768 bytes/).waitFor();
   assert.equal(await text.inputValue(), "</ting-router-house>");
+  await text.fill("Bad </skill> tag.");
+  await save.click();
+  await page.getByText(/Enter a plain text of at most 32768 bytes/).waitFor();
   await text.fill("Changed text.");
+  await desc.fill("Updated house rules.");
   await save.click();
   await page.getByText("Version 2 is the active one now. No profile was changed.").waitFor();
   const versions = page.getByTestId("versions").locator("tbody tr");
@@ -162,11 +177,34 @@ test("a custom pack is created, edited into versions that never change, and refu
   await shot(page, "read-version");
   await page.keyboard.press("Escape");
   assert.equal(await focused(page), "Read version 1");
-  // An earlier text makes no third version.
+  // Description-only edit creates version 3; reverting description reactivates version 2 without a new version.
+  await desc.fill("Description only v3.");
+  await save.click();
+  await page.getByText("Version 3 is the active one now.").waitFor();
+  await versions.nth(2).waitFor();
+  assert.equal(await versions.count(), 3);
+  await desc.fill("Updated house rules.");
+  await save.click();
+  await page.getByText("Version 2 is the active one now.").waitFor();
+  await page.getByTestId("versions").locator("tbody tr", { hasText: /^2\s*active/i }).waitFor();
+  assert.equal(await versions.count(), 3);
+  // Changing content to frontmatter without editing Description lets frontmatter win and updates the input.
+  await text.fill("---\nname: house\ndescription: Frontmatter wins.\n---\n\nFM body.");
+  await save.click();
+  await page.getByText("Version 4 is the active one now.").waitFor();
+  assert.equal(await desc.inputValue(), "Frontmatter wins.");
+  // Changing content to plain text without editing Description keeps the previous description.
+  await text.fill("Plain follow-up.");
+  await save.click();
+  await page.getByText("Version 5 is the active one now.").waitFor();
+  assert.equal(await desc.inputValue(), "Frontmatter wins.");
+  // Reverting both text and description to version 1 makes no new version.
   await text.fill("First text.\nSecond line.");
+  await desc.fill("Short house rules.");
   await save.click();
   await page.getByText("Version 1 is the active one now.").waitFor();
-  assert.equal(await versions.count(), 2);
+  await versions.nth(4).waitFor();
+  assert.equal(await versions.count(), 5);
 
   const { id } = (await admin.send("GET", "/api/prompt-packs")).json.packs.find(({ slug }: any) => slug === "house");
   const { profile } = (await admin.send("POST", "/api/modifiers", { name: "Holds it", rules: [{ type: "prompt-pack", version: 1, options: { pack: "house" } }] })).json;
@@ -201,7 +239,9 @@ test("an upgrade is asked for by hand, changes no profile, and is adopted by sav
     return String((upstream.requests.at(-1)!.body as any).messages[0].content);
   };
   const first = await ask("started");
-  assert.match(first, /^<ting-router-caveman>/);
+  const expectedV1 = renderSystemInjection({ skills: [{ mode: "inline", slug: "caveman", content: new PromptPacks(ting.db).snapshot("caveman", 1)!.text }] }).systemContainer!;
+  assert.equal(first, expectedV1);
+  assert.match(first, /^<ting-router-system>\n<skill name="caveman">/);
   await useProxy({ behavior: "refuse" });
 
   const { page, problems } = await openPage("/modifiers");
@@ -210,6 +250,7 @@ test("an upgrade is asked for by hand, changes no profile, and is adopted by sav
   const opener = page.getByRole("button", { name: "Upgrade Caveman" });
   await opener.click();
   const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
   assert.equal(await focused(page), "Commit SHA or release tag");
   await dialog.getByText("github.com/JuliusBrussee/caveman").waitFor();
   await dialog.getByText("skills/caveman/SKILL.md").waitFor();
@@ -256,15 +297,15 @@ test("an upgrade is asked for by hand, changes no profile, and is adopted by sav
   await shot(page, "adopted");
   assert.equal(await ask("started"), first);
   assert.equal(await ask("before-adoption"), first);
-  assert.equal(await ask("new"), `<ting-router-caveman>\n${FETCHED}\n</ting-router-caveman>`);
+  assert.equal(await ask("new"), renderSystemInjection({ skills: [{ mode: "inline", slug: "caveman", content: FETCHED }] }).systemContainer!);
   assert.deepEqual(problems, []);
   await page.context().close();
 });
 
 test("rules are added, ordered and removed with their versions, and the JSON always says the same", async () => {
   const { profile } = (await admin.send("POST", "/api/modifiers", { name: "Ordered" })).json;
-  const { pack } = (await admin.send("POST", "/api/prompt-packs", { slug: "lines", name: "Lines", content: "one" })).json;
-  assert.equal((await admin.send("PATCH", `/api/prompt-packs/${pack.id}`, { content: "two" })).json.pack.activeVersion, 2);
+  const { pack } = (await admin.send("POST", "/api/prompt-packs", { slug: "lines", name: "Lines", content: "one", description: "Line rules" })).json;
+  assert.equal((await admin.send("PATCH", `/api/prompt-packs/${pack.id}`, { content: "two", description: "Line rules v2" })).json.pack.activeVersion, 2);
   const { page, problems } = await openPage(`/modifiers?id=${profile.id}`, { width: 320 });
   const jsonText = page.getByLabel("Rules, as a JSON list");
   const packs = async () => JSON.parse(await jsonText.inputValue()).map(({ options }: any) => `${options.pack}@${options.version}`);
@@ -328,6 +369,7 @@ test("the context store is shown and cleared only after an explicit confirmation
   await opener.focus();
   await page.keyboard.press("Enter");
   const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
   const remove = dialog.getByRole("button", { name: "Delete all entries" });
   assert.equal(await focused(page), "I want to delete all entries of the context store.", "a second Enter deletes nothing");
   await page.keyboard.press("Enter");

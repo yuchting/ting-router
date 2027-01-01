@@ -214,7 +214,7 @@ test("app/ and components/ contain no inline styles, arbitrary brackets, off-sca
 });
 
 test("always-dark console blocks use console* tokens instead of light-mode nav-hover", () => {
-  for (const file of ["components/console-panel.tsx", "components/endpoint-urls.tsx"]) {
+  for (const file of ["components/console-panel.tsx", "components/endpoint-urls.tsx", "components/modifier-preview.tsx"]) {
     const source = read(file);
     assert.match(source, /console-line/, `${file} must use console-line inside bg-console`);
     assert.doesNotMatch(source, /\bnav-hover\b/, `${file} must not mix nav-hover into always-dark console containers`);

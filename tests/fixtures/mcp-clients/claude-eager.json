@@ -1,0 +1,95 @@
+{
+  "client": "claude",
+  "version": "2.1.358",
+  "mode": "eager",
+  "mcpHandshakeOk": true,
+  "mcpReadSkillOk": true,
+  "sawSkillBodyInUpstream": true,
+  "toollessRequests": 0,
+  "mcpCalls": [
+    {
+      "method": "POST",
+      "status": 200,
+      "mcpProtocolHeader": "2026-07-28",
+      "rpcMethod": "server/discover",
+      "responseStatus": 200
+    },
+    {
+      "method": "POST",
+      "status": 200,
+      "mcpProtocolHeader": "2026-07-28",
+      "rpcMethod": "tools/list",
+      "responseStatus": 200
+    },
+    {
+      "method": "POST",
+      "status": 200,
+      "mcpProtocolHeader": "2026-07-28",
+      "rpcMethod": "tools/call",
+      "responseStatus": 200
+    }
+  ],
+  "request": {
+    "url": "/v1/messages?beta=true",
+    "tools": [
+      {
+        "description": "Read an immutable recallable skill snapshot (SKILL.md or an allowlisted read-only file) enabled for this API key.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "skill": {
+              "type": "string",
+              "description": "Skill short name (slug)."
+            },
+            "version": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Pinned skill version number."
+            },
+            "path": {
+              "type": "string",
+              "description": "Optional relative file path from files_manifest (defaults to SKILL.md)."
+            }
+          },
+          "required": [
+            "skill"
+          ],
+          "additionalProperties": false
+        },
+        "name": "mcp__ting-router__ting_router_read_skill"
+      },
+      {
+        "description": "Retrieve original uncompressed tool output captured during Headroom CCR compression.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "hash": {
+              "type": "string",
+              "description": "CCR marker hash identifier."
+            },
+            "query": {
+              "type": "string",
+              "description": "Optional substring filter."
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Optional byte offset."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32768,
+              "description": "Optional maximum bytes to return."
+            }
+          },
+          "required": [
+            "hash"
+          ],
+          "additionalProperties": false
+        },
+        "name": "mcp__ting-router__ting_router_retrieve_context"
+      }
+    ]
+  }
+}

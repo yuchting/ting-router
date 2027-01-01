@@ -272,10 +272,10 @@ async function seedInstance(ting: Awaited<ReturnType<typeof startTing>>, upstrea
   const profile = modifiers.create({ name: "default-passthrough" });
   // A custom pack whose profile still has an earlier version than the active one.
   const packs = new PromptPacks(ting.db);
-  const pack = packs.create({ slug: "house-rules", name: "House rules", content: "Answer in short sentences.\nName the file before you change it." });
+  const pack = packs.create({ slug: "house-rules", name: "House rules", content: "Answer in short sentences.\nName the file before you change it.", description: "Short house rules for concise answers." });
   const terse = modifiers.create({ name: "terse-sessions", rules: [{ type: "prompt-pack", version: 1, options: { pack: "caveman" } }] });
-  modifiers.update(terse.id, { rules: [{ type: "prompt-pack", version: 1, options: { pack: "caveman" } }, { type: "prompt-pack", version: 1, options: { pack: "house-rules" } }] });
-  packs.update(pack.id, { content: "Answer in short sentences.\nName the file before you change it.\nRun the tests afterwards." });
+  modifiers.update(terse.id, { rules: [{ type: "prompt-pack", version: 1, options: { pack: "caveman" } }, { type: "prompt-pack", version: 1, options: { pack: "house-rules", mode: "recallable" } }] });
+  packs.update(pack.id, { content: "Answer in short sentences.\nName the file before you change it.\nRun the tests afterwards.", description: "Short house rules for concise answers." });
 
   // Synthetic entries of conversations that never took place.
   const store = new ContextStore(configIn(ting.dataDir), secrets);

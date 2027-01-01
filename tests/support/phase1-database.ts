@@ -268,6 +268,43 @@ export const SCHEMA_10 = `
     || substr('89ab', 1 + abs(random() % 4), 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)));
   `;
 
+export const SCHEMA_11 = `
+  CREATE TABLE prompt_packs (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    source_kind TEXT NOT NULL CHECK (source_kind IN ('preset', 'custom')),
+    source_url TEXT,
+    source_path TEXT,
+    active_version INTEGER NOT NULL CHECK (active_version >= 1),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CHECK ((source_url IS NULL) = (source_kind = 'custom')),
+    CHECK ((source_path IS NULL) = (source_kind = 'custom'))
+  ) STRICT;
+  CREATE TABLE prompt_pack_versions (
+    pack_id TEXT NOT NULL REFERENCES prompt_packs(id),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    upstream_ref TEXT,
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+    content TEXT NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 32768),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (pack_id, version)
+  ) STRICT;
+  CREATE TRIGGER prompt_pack_sources_are_immutable BEFORE UPDATE OF id, slug, source_kind, source_url, source_path ON prompt_packs
+    BEGIN SELECT RAISE(ABORT, 'the source of a prompt pack cannot be changed'); END;
+  CREATE TRIGGER prompt_pack_versions_are_immutable BEFORE UPDATE ON prompt_pack_versions
+    BEGIN SELECT RAISE(ABORT, 'a prompt pack version cannot be changed'); END;
+  CREATE TRIGGER prompt_pack_versions_in_use_stay BEFORE DELETE ON prompt_pack_versions
+    WHEN EXISTS (
+      SELECT 1 FROM modifier_revisions r, json_each(r.rules) e
+        WHERE json_extract(r.rules, e.fullkey || '.type') = 'prompt-pack'
+          AND json_extract(r.rules, e.fullkey || '.options.version') = OLD.version
+          AND json_extract(r.rules, e.fullkey || '.options.pack') = (SELECT slug FROM prompt_packs WHERE id = OLD.pack_id)
+    )
+    BEGIN SELECT RAISE(ABORT, 'a prompt pack version is in use'); END;
+  `;
+
 export const PHASE_1 = { password: "synthetic-password-1", key: "tr_synthetic-phase-1-key", revokedKey: "tr_synthetic-phase-1-revoked", session: "p".repeat(43), publicUrl: "https://example.com/ting" };
 
 export async function createPhase1Database(path: string): Promise<void> {

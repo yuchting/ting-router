@@ -26,6 +26,7 @@ const EVENTS = {
   "request.finished": { level: "info", source: "inference", text: "Request {outcome:outcome} after {ms:number} ms and {attempts:number} attempts." },
   "request.problem": { level: "warn", source: "inference", text: "Request {outcome:outcome} after {ms:number} ms and {attempts:number} attempts: {code:code}, status {status:number}." },
   "request.denied": { level: "warn", source: "inference", text: "Request refused: {code:code}, status {status:number}." },
+  "request.mcp_warned": { level: "warn", source: "inference", text: "Request proceeded without required MCP tools ({outcome:outcome}, {missing:number} missing)." },
   "attempt.failed": { level: "warn", source: "inference", text: "Attempt {position:number} {outcome:outcome}: {code:code}, status {status:number}." },
   "admin.signed_in": { level: "info", source: "admin", text: "An admin signed in." },
   "admin.refused": { level: "warn", source: "admin", text: "{method:method} {area:area} was refused: {code:code}." },

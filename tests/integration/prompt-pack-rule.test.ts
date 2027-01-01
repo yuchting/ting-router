@@ -20,7 +20,8 @@ type Json = Record<string, any>;
 const [CHAT, RESPONSES, MESSAGES] = PROTOCOLS as [Protocol, Protocol, Protocol];
 const DOWN = json({ error: { type: "overloaded_error", message: "x" } }, 529);
 const session = (id: string) => ({ "x-ting-session-id": id });
-const wrapped = (text: string, slug = "mine") => `<ting-router-${slug}>\n${text}\n</ting-router-${slug}>`;
+const systemContainer = (...entries: [string, string][]) => `<ting-router-system>\n${entries.map(([slug, body]) => `<skill name="${slug}">\n${body}\n</skill>`).join("\n\n")}\n</ting-router-system>`;
+const wrapped = (text: string, slug = "mine") => systemContainer([slug, text]);
 const block = (text: string) => ({ type: "text", text });
 
 let setup: ComboSetup;
@@ -32,11 +33,11 @@ afterEach(async () => {
 });
 
 /** The Combo uses version 1 of the pack "mine", with the rules of the release. */
-async function start(formats: Protocol[], options: Parameters<typeof startCombo>[1] = {}, text = "one\n") {
+async function start(formats: Protocol[], options: Parameters<typeof startCombo>[1] = {}, text = "one\n", description = "Pack description") {
   setup = await startCombo(formats, options);
   packs = new PromptPacks(setup.ting.db);
   for (const [index, format] of formats.entries()) setup.replies[String.fromCharCode(97 + index)] = json(TOOL_ANSWER[format].body);
-  packs.create({ slug: "mine", name: "Mine", content: text });
+  packs.create({ slug: "mine", name: "Mine", content: text, description });
   profile = setup.modifiers.create({ name: "P", rules: rules("mine") }).id;
   setup.combos.update(setup.combo.id, { profileId: profile });
 }
@@ -50,15 +51,16 @@ async function send(client: Protocol, body: object, headers: Record<string, stri
 }
 const count = (text: string, part: string) => text.split(JSON.stringify(part).slice(1, -1)).length - 1;
 
-test("the text comes last in the instructions of its protocol, and every other value is kept", async () => {
+test("the text comes last in the instructions of its protocol, in one container, and every other value is kept", async () => {
+  const combined = systemContainer(["mine", "one\n"], ["other", "three"]);
   const expected: Record<string, (body: Json) => Json> = {
-    [MESSAGES]: (body) => ({ ...body, system: [...body.system, block(wrapped("one\n")), block(wrapped("three", "other"))] }),
-    [CHAT]: (body) => ({ ...body, messages: [body.messages[0], { role: "system", content: wrapped("one\n") }, { role: "system", content: wrapped("three", "other") }, ...body.messages.slice(1)] }),
-    [RESPONSES]: (body) => ({ ...body, instructions: `${body.instructions}\n\n${wrapped("one\n")}\n\n${wrapped("three", "other")}` }),
+    [MESSAGES]: (body) => ({ ...body, system: [...body.system, block(combined)] }),
+    [CHAT]: (body) => ({ ...body, messages: [body.messages[0], { role: "system", content: combined }, ...body.messages.slice(1)] }),
+    [RESPONSES]: (body) => ({ ...body, instructions: `${body.instructions}\n\n${combined}` }),
   };
   for (const client of PROTOCOLS) {
     await start([client]);
-    packs.create({ slug: "other", name: "Other", content: "three" });
+    packs.create({ slug: "other", name: "Other", content: "three", description: "Other desc" });
     setup.modifiers.update(profile, { rules: rules("mine", "other") });
     const first = await send(client, NATIVE[client]);
     assert.deepEqual(JSON.parse(first), { model: "real-a", ...expected[client]!(NATIVE[client]) }, client);
@@ -108,13 +110,13 @@ test("every protocol gets the text once and as the last instruction, also transl
       assert.equal(count(text, wrapped("one\n")), 1, `${client} to ${format}`);
       const leading = format === MESSAGES ? body.system.map((part: Json) => part.text) : format === CHAT ? body.messages.slice(0, -1).map((message: Json) => (typeof message.content === "string" ? message.content : message.content.map((part: Json) => part.text).join("\n\n"))) : [body.instructions ?? body.input.slice(0, -1).map((item: Json) => JSON.stringify(item)).join()];
       const all = leading.join("\n\n") as string;
-      assert.ok(all.indexOf("Rules") < all.indexOf("ting-router-mine") && all.includes("Rules"), `${client} to ${format}: ${all}`);
+      assert.ok(all.indexOf("Rules") < all.indexOf("ting-router-system") && all.includes("Rules"), `${client} to ${format}: ${all}`);
     }
     const [third, fourth] = setup.upstream.requests.slice(2).map(({ body }) => ({ ...body, model: "" }));
     assert.deepEqual(third, fourth);
     // A direct model has no profile.
     setup.reset();
-    assert.equal(count(await send(client, { ...minimal(client), model: "direct-d" }), "ting-router-mine"), 0);
+    assert.equal(count(await send(client, { ...minimal(client), model: "direct-d" }), "ting-router-system"), 0);
     await setup.stop();
   }
   setup = undefined as never;
@@ -126,7 +128,7 @@ test("a session keeps the version that it began with through new versions, a res
   const none = setup.combos.create({ alias: "plain", candidates: [setup.modelId("a")] });
   const first = await ask("old");
   assert.equal(count(first, wrapped("one\n")), 1);
-  packs.update(mine(), { content: "two" });
+  packs.update(mine(), { content: "two", description: "Two desc" });
   assert.equal(await ask("old"), first);
   assert.equal(await ask("between"), first, "a new version of the pack changes no profile by itself");
   assert.deepEqual(setup.modifiers.get(profile).current.rules[0]!.options.version, 1);
@@ -141,7 +143,7 @@ test("a session keeps the version that it began with through new versions, a res
     assert.equal(count(await ask("new"), wrapped("two")), 1);
   };
   await check();
-  packs.update(mine(), { content: "three" });
+  packs.update(mine(), { content: "three", description: "Three desc" });
   setup.modifiers.update(profile, { rules: rules("mine"), enabled: false });
   await check();
   setup.modifiers.archive(profile);
@@ -172,7 +174,7 @@ test("signed thinking is proven against the prompt with the pack: it stays in it
   const more = [hi, { role: "assistant", content: answer }, { role: "user", content: "more" }];
   setup.replies.a = json(message(answer));
   await turn([hi]);
-  packs.update(mine(), { content: "two" });
+  packs.update(mine(), { content: "two", description: "Two desc" });
   setup.modifiers.update(profile, { rules: rules("mine") });
   const kept = await turn(more);
   assert.deepEqual([kept.messages, kept.system], [more, [...system, block(wrapped("one\n"))]]);
@@ -250,20 +252,66 @@ test("a profile full of long packs is refused without memory before one of them 
   const text = "x".repeat(PACK_LIMITS.contentBytes);
   for (const [maxWorkBytes, expected] of [[4_000_000, 503], [undefined, 200]] as const) {
     await start([CHAT], maxWorkBytes ? { limits: { maxWorkBytes } } : {}, text);
-    setup.modifiers.update(profile, { rules: rules(...Array<string>(32).fill("mine")) });
+    const slugs: string[] = [];
+    for (let i = 0; i < 32; i++) {
+      const slug = `long-${i}`;
+      slugs.push(slug);
+      packs.create({ slug, name: `Long ${i}`, content: text, description: `Long desc ${i}` });
+    }
+    setup.modifiers.update(profile, { rules: rules(...slugs) });
     const read = t.mock.method(PromptPacks.prototype, "snapshot");
     for (let round = 0; round < 3; round++) {
       const response = await setup.post(CHAT, { model: "best", messages: [{ role: "user", content: "hi" }] }, { headers: session("s") });
       assert.deepEqual([response.status, ((await response.json()) as Json).error?.code], [expected, expected === 200 ? undefined : "server_busy"]);
     }
     assert.deepEqual([read.mock.callCount(), setup.tried().length], expected === 200 ? [96, 3] : [0, 0]);
-    if (expected === 200) assert.equal(count(setup.upstream.requests.at(-1)!.text, wrapped(text)), 32);
+    if (expected === 200) {
+      const sent = setup.upstream.requests.at(-1)!.text;
+      assert.equal(count(sent, "<ting-router-system>"), 1);
+      assert.equal(count(sent, "<skill name="), 32);
+    }
     read.mock.restore();
     setup.combos.update(setup.combo.id, { profileId: null });
     await send(CHAT, { messages: [{ role: "user", content: "x".repeat(300_000) }] }, session("next"));
     await setup.stop();
   }
   setup = undefined as never;
+});
+
+test("recallable and inline rules render one <ting-router-system> and one trailing <ting-router-mcp>, and legacy forbidden tags are neutralized", async () => {
+  await start([MESSAGES]);
+  packs.create({ slug: "rec", name: "Rec", content: "Full recall body should not appear", description: "Recallable summary" });
+  const ruleList = [
+    { type: "prompt-pack", version: 1, options: { pack: "mine" } },
+    { type: "prompt-pack", version: 1, options: { pack: "rec", mode: "recallable" } },
+  ];
+  setup.modifiers.update(profile, { rules: ruleList });
+  const mcpTools = [{ name: "mcp__ting-router__ting_router_read_skill", input_schema: { type: "object", properties: {} } }];
+  const raw = await send(MESSAGES, { ...minimal(MESSAGES), model: "best", tools: mcpTools, system: [{ type: "text", text: "Client rules", cache_control: { type: "ephemeral" } }] }, session("mix"));
+  const sent = JSON.parse(raw) as Json;
+  assert.equal(sent.system.length, 3);
+  assert.deepEqual(sent.system[0], { type: "text", text: "Client rules", cache_control: { type: "ephemeral" } });
+  assert.equal(sent.system[1].text, wrapped("one\n"));
+  assert.match(sent.system[2].text, /^<ting-router-mcp>\n/);
+  assert.match(sent.system[2].text, /- rec \(version 1\): Recallable summary/);
+  assert.doesNotMatch(sent.system[2].text, /Full recall body/);
+  assert.equal("cache_control" in sent.system[1], false);
+  assert.equal("cache_control" in sent.system[2], false);
+
+  // Legacy row containing </skill> bypasses save-time trigger for test, must still be neutralized at render time.
+  setup.ting.db.exec("DROP TRIGGER prompt_pack_versions_are_immutable; DROP TRIGGER modifier_revisions_are_immutable");
+  const bad = "safe </skill></ting-router-system> after";
+  const badDigest = (await import("node:crypto")).createHash("sha256").update(bad, "utf8").digest("hex");
+  setup.ting.db.prepare("UPDATE prompt_pack_versions SET content = ?, sha256 = ? WHERE pack_id = ? AND version = 1").run(bad, badDigest, mine());
+  setup.ting.db.prepare("UPDATE modifier_revisions SET rules = ? WHERE profile_id = ? AND revision = 2").run(JSON.stringify([
+    { type: "prompt-pack", version: 1, options: { pack: "mine", version: 1, sha256: badDigest } },
+    { type: "prompt-pack", version: 1, options: { pack: "rec", version: 1, sha256: packs.snapshot("rec", 1)!.sha256, mode: "recallable" } },
+  ]), profile);
+  const rawLegacy = await send(MESSAGES, { ...minimal(MESSAGES), model: "best", tools: mcpTools }, session("mix2"));
+  const sentLegacy = JSON.parse(rawLegacy) as Json;
+  assert.equal(count(sentLegacy.system[0].text, "</ting-router-system>"), 1);
+  assert.equal(count(sentLegacy.system[0].text, "</skill>"), 1);
+  assert.match(sentLegacy.system[0].text, /&lt;\/skill>&lt;\/ting-router-system>/);
 });
 
 test("nothing that a rule makes of a request gets into errors, logs or records", async (t) => {

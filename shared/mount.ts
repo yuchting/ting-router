@@ -16,7 +16,7 @@ export type Target =
 
 export const RECOVERY_PATH = "/setup";
 
-export const RESERVED_SEGMENTS: ReadonlySet<string> = new Set(["_next", "api", "v1", "setup"]);
+export const RESERVED_SEGMENTS: ReadonlySet<string> = new Set(["_next", "api", "v1", "mcp", "setup"]);
 
 const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._~-]*$/;
 const MAX_URL_LENGTH = 512;
@@ -99,7 +99,7 @@ export function externalTarget(rawTarget: string, configured: string | null, { p
   const received = pathOf(rawTarget);
   const prefix = header === undefined ? "" : parseForwardedPrefix(header);
   // API clients get no redirects, links or cookies, so without a configured prefix a wrong one does not matter to them.
-  const unusable = received.startsWith("/v1/") ? asReceived : "bad_prefix";
+  const unusable = received.startsWith("/v1/") || received === "/mcp" ? asReceived : "bad_prefix";
   if (originalUri !== undefined) {
     const original = pathOf(originalUri);
     if (original !== received && (prefix === null || original !== prefix + received)) return "bad_original_uri";

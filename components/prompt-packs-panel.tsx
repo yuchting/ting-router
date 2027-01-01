@@ -202,8 +202,14 @@ function CreatePackDialog({ onCancel }: { onCancel(): void }) {
         onSubmit={(event) => {
           event.preventDefault();
           const form = event.currentTarget;
+          const description = formValue(form, "description").trim();
           void run(async () => {
-            const { pack } = await request<{ pack: PromptPack }>("POST", "prompt-packs", { name: formValue(form, "name"), slug: formValue(form, "slug").trim(), content });
+            const { pack } = await request<{ pack: PromptPack }>("POST", "prompt-packs", {
+              name: formValue(form, "name"),
+              slug: formValue(form, "slug").trim(),
+              content,
+              ...(description ? { description } : {}),
+            });
             window.location.assign(`./modifiers?pack=${pack.id}`);
           });
         }}
@@ -211,6 +217,8 @@ function CreatePackDialog({ onCancel }: { onCancel(): void }) {
         <Field label="Name" name="name" maxLength={80} autoComplete="off" autoFocus required />
         <Field label="Short name" name="slug" placeholder="my-rules" maxLength={40} autoComplete="off" spellCheck={false} required />
         <p className="text-body-sm text-ink-subtle">Lowercase letters, digits and inner hyphens. Rules and requests name the pack by it, so it can never be changed.</p>
+        <Field label="Description" name="description" maxLength={PACK_LIMITS.descriptionChars} autoComplete="off" />
+        <p className="text-body-sm text-ink-subtle">Short summary for recallable skills. Optional if the text has a YAML frontmatter description.</p>
         <PackText value={content} onChange={setContent} />
         <ErrorText>{error}</ErrorText>
         <div className="flex flex-wrap gap-100">
@@ -233,15 +241,20 @@ function PackText({ value, onChange }: { value: string; onChange(value: string):
 
 function PackEditor({ pack, onSaved }: { pack: PromptPack; onSaved(): void }) {
   const { busy, error, run } = useAction();
-  /** The text of the active version, once it is there, and then the one that was saved last. */
+  /** The text and description of the active version, once loaded, and then those saved last. */
   const [stored, setStored] = useState<string | null>(null);
+  const [storedDescription, setStoredDescription] = useState("");
   const [content, setContent] = useState("");
+  const [description, setDescription] = useState("");
   const [saved, setSaved] = useState<string | null>(null);
   useEffect(() => {
     void run(async () => {
-      const version = await request<{ content: string }>("GET", `prompt-packs/${pack.id}/versions/${pack.activeVersion}`);
+      const version = await request<{ content: string; description: string | null }>("GET", `prompt-packs/${pack.id}/versions/${pack.activeVersion}`);
+      const loadedDescription = version.description ?? "";
       setStored(version.content);
       setContent(version.content);
+      setStoredDescription(loadedDescription);
+      setDescription(loadedDescription);
     });
     // Only once: a later version comes from this form, and must not replace what is being written.
   }, [pack.id]);
@@ -252,10 +265,22 @@ function PackEditor({ pack, onSaved }: { pack: PromptPack; onSaved(): void }) {
       onSubmit={(event) => {
         event.preventDefault();
         const name = formValue(event.currentTarget, "name");
+        const contentChanged = content !== stored;
+        const trimmedDescription = description.trim();
+        const descriptionChanged = trimmedDescription !== storedDescription;
         setSaved(null);
         void run(async () => {
-          const { pack: next } = await request<{ pack: PromptPack }>("PATCH", `prompt-packs/${pack.id}`, { name, ...(content === stored ? {} : { content }) });
-          setStored(content);
+          const { pack: next } = await request<{ pack: PromptPack }>("PATCH", `prompt-packs/${pack.id}`, {
+            name,
+            ...(contentChanged ? { content } : {}),
+            ...(descriptionChanged ? { description: trimmedDescription } : {}),
+          });
+          const persisted = await request<{ content: string; description: string | null }>("GET", `prompt-packs/${pack.id}/versions/${next.activeVersion}`);
+          const nextDescription = persisted.description ?? "";
+          setStored(persisted.content);
+          setContent(persisted.content);
+          setStoredDescription(nextDescription);
+          setDescription(nextDescription);
           setSaved(next.activeVersion === pack.activeVersion ? "Saved." : `Version ${next.activeVersion} is the active one now. No profile was changed.`);
           onSaved();
         });
@@ -263,8 +288,14 @@ function PackEditor({ pack, onSaved }: { pack: PromptPack; onSaved(): void }) {
     >
       <Field label="Name" name="name" defaultValue={pack.name} maxLength={80} autoComplete="off" required />
       <p className="text-body-sm text-ink-subtle">Short name: <code>{pack.slug}</code></p>
-      {stored !== null && <PackText value={content} onChange={setContent} />}
-      <p className="text-body-sm text-ink-subtle">A changed text is stored as a new version, which becomes the active one. A text that an earlier version has makes that one active again. A new name is no new version.</p>
+      {stored !== null && (
+        <>
+          <Field label="Description" name="description" maxLength={PACK_LIMITS.descriptionChars} autoComplete="off" value={description} onChange={(event) => setDescription(event.target.value)} />
+          <p className="text-body-sm text-ink-subtle">Short summary for recallable skills. Optional if the text has a YAML frontmatter description.</p>
+          <PackText value={content} onChange={setContent} />
+        </>
+      )}
+      <p className="text-body-sm text-ink-subtle">A changed text or description is stored as a new version, which becomes the active one. A text and description that an earlier version has makes that one active again. A new name is no new version.</p>
       <ErrorText>{error}</ErrorText>
       <p role="status" className="empty:hidden">{saved}</p>
       <div className="flex flex-wrap gap-100">

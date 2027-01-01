@@ -15,7 +15,9 @@ export function packOf({ type, version, options }: RuleDescriptor): { slug: stri
 /** A short text for lists. */
 export function describeRule(rule: RuleDescriptor): string {
   const pack = packOf(rule);
-  return pack ? `${pack.slug} (version ${pack.version ?? "active"})` : rule.type;
+  if (!pack) return rule.type;
+  const mode = rule.options?.mode === "recallable" ? ", recallable" : "";
+  return `${pack.slug} (version ${pack.version ?? "active"}${mode})`;
 }
 
 /** Null if the text is no list of objects. What the rules mean is for the server to say. */
@@ -57,27 +59,18 @@ export function RuleEditor({ text, onChange }: { text: string; onChange(text: st
             const pack = packs.find(({ slug }) => slug === used?.slug);
             const name = used?.slug ?? String(rule.type ?? "unknown");
             return (
-              <li key={`${position} ${name}`} className="flex flex-wrap items-center gap-100 rounded-md border border-line bg-surface-sunken p-100">
-                <span className="w-rank text-right text-body-sm font-medium text-ink-subtle tabular-nums">{position + 1}.</span>
-                <div className="min-w-0 flex-1">
-                  {used && pack ? (
-                    <VersionSelect
-                      pack={pack}
-                      version={used.version}
-                      // Without the old digest: the server adds the one of the chosen version.
-                      onChange={(version) => write(rules.with(position, { ...rule, options: { pack: used.slug, version } }))}
-                    />
-                  ) : (
-                    <p><code className="break-all">{name}</code> <span className="text-body-sm text-ink-subtle">Edit it as JSON below.</span></p>
-                  )}
-                </div>
-                {/* On a narrow screen in a line of its own, so that the choice of the version keeps its width. */}
-                <div className="flex w-full flex-wrap gap-100 sm:w-auto">
-                  <Button quiet size="sm" disabled={position === 0} aria-label={`Move rule ${position + 1}, ${name}, up`} onClick={() => move(position, position - 1)}>Up</Button>
-                  <Button quiet size="sm" disabled={position === rules.length - 1} aria-label={`Move rule ${position + 1}, ${name}, down`} onClick={() => move(position, position + 1)}>Down</Button>
-                  <Button quiet size="sm" aria-label={`Remove rule ${position + 1}, ${name}`} onClick={() => write(rules.toSpliced(position, 1))}>Remove</Button>
-                </div>
-              </li>
+              <PackRuleRow
+                key={`${position} ${name}`}
+                position={position}
+                total={rules.length}
+                name={name}
+                rule={rule}
+                used={used}
+                pack={pack}
+                onMove={move}
+                onRemove={() => write(rules.toSpliced(position, 1))}
+                onChange={(nextRule) => write(rules.with(position, nextRule))}
+              />
             );
           })}
         </ol>
@@ -106,23 +99,109 @@ export function RuleEditor({ text, onChange }: { text: string; onChange(text: st
   );
 }
 
-function VersionSelect({ pack, version, onChange }: { pack: PromptPack; version: number | null; onChange(version: number): void }) {
+function PackRuleRow({
+  position,
+  total,
+  name,
+  rule,
+  used,
+  pack,
+  onMove,
+  onRemove,
+  onChange,
+}: {
+  position: number;
+  total: number;
+  name: string;
+  rule: RuleDescriptor;
+  used: { slug: string; version: number | null } | null;
+  pack: PromptPack | undefined;
+  onMove(from: number, to: number): void;
+  onRemove(): void;
+  onChange(nextRule: RuleDescriptor): void;
+}) {
   const [versions, setVersions] = useState<number[]>([]);
-  const [error, setError] = useState<string | null>(null);
-  const { id, slug, name, activeVersion } = pack;
+  const [versionError, setVersionError] = useState<string | null>(null);
+  const packId = pack?.id ?? null;
+
   useEffect(() => {
-    request<{ versions: PromptPackVersion[] }>("GET", `prompt-packs/${id}`).then((result) => setVersions(result.versions.map((entry) => entry.version)), (cause: Error) => setError(cause.message));
-  }, [id]);
-  // The one in use is there from the beginning, and stays if the list does not come.
-  const choices = [...new Set([...versions, activeVersion, ...(version === null ? [] : [version])])].sort((a, b) => b - a);
+    if (!packId) return;
+    request<{ versions: PromptPackVersion[] }>("GET", `prompt-packs/${packId}`).then(
+      (result) => setVersions(result.versions.map((entry) => entry.version)),
+      (cause: Error) => setVersionError(cause.message),
+    );
+  }, [packId]);
+
+  const choices = pack
+    ? [...new Set([...versions, pack.activeVersion, ...(used?.version === null || used?.version === undefined ? [] : [used.version])])].sort((a, b) => b - a)
+    : [];
+  const showActiveNote = Boolean(pack && used && used.version !== null && used.version !== pack.activeVersion);
+
   return (
-    <>
-      <Select label={`${name}, version`} value={version ?? ""} onChange={(event) => onChange(Number(event.target.value))}>
-        {version === null && <option value="">The active one when you save</option>}
-        {choices.map((choice) => <option key={choice} value={choice}>{`Version ${choice}${choice === activeVersion ? " (active)" : ""}`}</option>)}
-      </Select>
-      {version !== null && version !== activeVersion && <p className="mt-050 text-body-sm text-ink-subtle">{`Version ${activeVersion} of ${slug} is the active one. Choose it here and save the profile to use it in new sessions.`}</p>}
-      <ErrorText>{error}</ErrorText>
-    </>
+    <li className="space-y-075 rounded-md border border-line bg-surface-sunken p-100">
+      <div className="flex flex-wrap items-end gap-100">
+        <span className="flex h-control-md w-rank shrink-0 items-center justify-end text-body-sm font-medium text-ink-subtle tabular-nums">{position + 1}.</span>
+        <div className="min-w-0 flex-1">
+          {used && pack ? (
+            <div className="grid grid-cols-1 gap-100 sm:grid-cols-2">
+              <Select
+                label={`${pack.name}, version`}
+                value={used.version ?? ""}
+                onChange={(event) => onChange({
+                  ...rule,
+                  options: {
+                    pack: used.slug,
+                    version: Number(event.target.value),
+                    ...(typeof rule.options?.mode === "string" ? { mode: rule.options.mode } : {}),
+                  },
+                })}
+              >
+                {used.version === null && <option value="">The active one when you save</option>}
+                {choices.map((choice) => (
+                  <option key={choice} value={choice}>{`Version ${choice}${choice === pack.activeVersion ? " (active)" : ""}`}</option>
+                ))}
+              </Select>
+              <Select
+                label={`${pack.name}, delivery mode`}
+                value={rule.options?.mode === "recallable" ? "recallable" : "inline"}
+                onChange={(event) => {
+                  const mode = event.target.value;
+                  const nextOptions: Record<string, unknown> = {
+                    ...rule.options,
+                    pack: used.slug,
+                    ...(used.version === null ? {} : { version: used.version }),
+                  };
+                  if (mode === "recallable") nextOptions.mode = "recallable";
+                  else delete nextOptions.mode;
+                  onChange({ ...rule, options: nextOptions });
+                }}
+              >
+                <option value="inline">Inline (in system prompt)</option>
+                <option value="recallable">Recallable (index + MCP)</option>
+              </Select>
+            </div>
+          ) : (
+            <p className="flex min-h-control-md items-center gap-075">
+              <code className="break-all">{name}</code>
+              <span className="text-body-sm text-ink-subtle">Edit it as JSON below.</span>
+            </p>
+          )}
+        </div>
+        {/* On a narrow screen in a line of its own, so that the choice of the version keeps its width. */}
+        <div className="flex w-full flex-wrap items-end gap-100 sm:w-auto">
+          <Button quiet size="sm" disabled={position === 0} aria-label={`Move rule ${position + 1}, ${name}, up`} onClick={() => onMove(position, position - 1)}>Up</Button>
+          <Button quiet size="sm" disabled={position === total - 1} aria-label={`Move rule ${position + 1}, ${name}, down`} onClick={() => onMove(position, position + 1)}>Down</Button>
+          <Button quiet size="sm" aria-label={`Remove rule ${position + 1}, ${name}`} onClick={onRemove}>Remove</Button>
+        </div>
+      </div>
+      {(showActiveNote || versionError) && (
+        <div className="space-y-050 sm:pl-400">
+          {showActiveNote && pack && (
+            <p className="text-body-sm text-ink-subtle">{`Version ${pack.activeVersion} of ${pack.slug} is the active one. Choose it here and save the profile to use it in new sessions.`}</p>
+          )}
+          <ErrorText>{versionError}</ErrorText>
+        </div>
+      )}
+    </li>
   );
 }

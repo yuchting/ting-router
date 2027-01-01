@@ -17,6 +17,7 @@ import { isDeepStrictEqual } from "node:util";
 import { crc32, deflateSync } from "node:zlib";
 import type { Egress } from "../../server/egress.ts";
 import type { AttemptRecord, InferenceHooks } from "../../server/inference/telemetry.ts";
+import { renderSystemInjection } from "../../server/modifier-injection.ts";
 import { PromptPacks } from "../../server/prompt-packs.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
 import { startCombo, type ComboSetup } from "../support/combo.ts";
@@ -116,7 +117,7 @@ class Case {
     this.setup.combos.update(id, { profileId: this.profile });
   }
   tag(version = 1): string {
-    return `<ting-router-caveman>\n${this.packs.snapshot("caveman", version)!.text}\n</ting-router-caveman>`;
+    return renderSystemInjection({ skills: [{ mode: "inline", slug: "caveman", content: this.packs.snapshot("caveman", version)!.text }] }).systemContainer!;
   }
 
   run(command: string[], settings: Record<string, string>, input = ""): Promise<Run> {

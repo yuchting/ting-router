@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
+import { parseSkillFrontmatter } from "../shared/prompt-pack-frontmatter.ts";
+import { DEFAULT_FILES_MANIFEST, isPackDescription } from "../shared/prompt-pack-types.ts";
 import { endpointUrl, parseUpstreamUrl, type UpstreamUrl } from "./upstream-url.ts";
 
 export interface PackPreset {
@@ -54,7 +56,9 @@ export function seedPresets(db: DatabaseSync): void {
     if (db.prepare("SELECT 1 FROM prompt_packs WHERE id = ?").get(id)) continue;
     const text = readFileSync(new URL(`./prompt-packs/${slug}.md`, import.meta.url), "utf8");
     if (digestOfText(text) !== seed.sha256) throw new Error(`The file of the prompt pack "${slug}" in this release is damaged.`);
+    const parsed = parseSkillFrontmatter(text);
+    if (!isPackDescription(parsed.description)) throw new Error(`The file of the prompt pack "${slug}" in this release has no valid description.`);
     db.prepare("INSERT INTO prompt_packs (id, slug, name, source_kind, source_url, source_path, active_version, created_at, updated_at) VALUES (?, ?, ?, 'preset', ?, ?, 1, ?, ?)").run(id, slug, name, sourceUrlOf(preset), path, now, now);
-    db.prepare("INSERT INTO prompt_pack_versions (pack_id, version, upstream_ref, sha256, content, created_at) VALUES (?, 1, ?, ?, ?, ?)").run(id, seed.ref, seed.sha256, text, now);
+    db.prepare("INSERT INTO prompt_pack_versions (pack_id, version, upstream_ref, sha256, content, created_at, description, files_manifest) VALUES (?, 1, ?, ?, ?, ?, ?, ?)").run(id, seed.ref, seed.sha256, text, now, parsed.description, JSON.stringify(DEFAULT_FILES_MANIFEST));
   }
 }

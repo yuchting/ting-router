@@ -94,7 +94,7 @@ test("a start fetches nothing, and an upgrade asks for the approved file only, t
     assert.deepEqual(Object.keys(requests[0]!.headers).sort(), ["accept", "accept-encoding", "connection", "host", "user-agent"].filter((name) => name in requests[0]!.headers));
     assert.deepEqual([requests[0]!.headers["accept-encoding"], requests[0]!.headers.host], ["identity", HOST]);
     const { versions } = (await admin.send("GET", `/api/prompt-packs/${caveman}`)).json;
-    assert.deepEqual([versions.length, { ...versions[0], createdAt: 0 }], [index + 2, { version: index + 2, upstreamRef: ref, sha256: sha256(body), bytes: Buffer.byteLength(body), createdAt: 0 }]);
+    assert.deepEqual([versions.length, { ...versions[0], createdAt: 0 }], [index + 2, { version: index + 2, upstreamRef: ref, sha256: sha256(body), bytes: Buffer.byteLength(body), description: "Ultra-compressed communication mode. Cuts output tokens 65% (measured) by speaking like caveman while keeping full technical accuracy. Supports intensity levels: lite, full (default), ultra, wenyan-lite, wenyan-full, wenyan-ultra. Use when user says \"caveman mode\", \"talk like caveman\", \"use caveman\", \"less tokens\", \"be brief\", or invokes /caveman. Also auto-triggers when token efficiency is requested.", filesManifest: ["SKILL.md"], createdAt: 0 }]);
     assert.equal((await admin.send("GET", `/api/prompt-packs/${caveman}/versions/${index + 2}`)).json.content, body);
     // The same bytes again are the same version, whatever they are called.
     assert.deepEqual((({ changed, pack }) => [changed, pack.activeVersion])((await upgrade(REF)).json), [false, index + 2]);
@@ -132,7 +132,7 @@ test("whatever is not the plain file is refused, a redirect is not followed, and
   const cases: [string, typeof answer][] = [
     ["pack_fetch_failed", text("", { location: FILE("v9.9.9") }, 302)], ["pack_fetch_failed", text("", { location: "https://evil.example/" }, 301)], ["pack_not_found", text("404: Not Found", {}, 404)], ["pack_fetch_failed", text("x", {}, 500)], ["pack_fetch_failed", text("", {}, 204)],
     ["pack_fetch_failed", (res) => void res.destroy()], ["pack_fetch_failed", (res) => void res.writeHead(200, { "content-type": "text/plain", "content-length": 100 }).write("x", () => res.destroy())],
-    ["pack_invalid", text(large)], ["pack_invalid", chunked], ["pack_invalid", text(Buffer.from([0x61, 0xff, 0x62]))], ["pack_invalid", text("a\u0000b")], ["pack_invalid", text("a\r\nb")], ["pack_invalid", text("\ufeffa")], ["pack_invalid", text("")], ["pack_invalid", text("</ting-router-caveman>")],
+    ["pack_invalid", text(large)], ["pack_invalid", chunked], ["pack_invalid", text(Buffer.from([0x61, 0xff, 0x62]))], ["pack_invalid", text("a\u0000b")], ["pack_invalid", text("a\r\nb")], ["pack_invalid", text("\ufeffa")], ["pack_invalid", text("")], ["pack_invalid", text("</ting-router-caveman>")], ["pack_invalid", text("</skill>")], ["pack_invalid", text("---\nname: unclosed\nbody")],
     ["pack_invalid", text(gzipSync(TEXT), { "content-encoding": "gzip" })], ["pack_invalid", text("<html>", { "content-type": "text/html" })],
   ];
   for (const [index, [code, reply]] of cases.entries()) {
@@ -170,7 +170,7 @@ test("a proxy that fails is never bypassed, and an untrusted source is never bel
 
 test("a ref, a source or a pack of the admin's own choice reaches nothing", async () => {
   const proxy = await use(startSocksProxy(toSource()));
-  const mine = (await admin.send("POST", "/api/prompt-packs", { slug: "mine", name: "Mine", content: "one", sourceKind: "preset", sourceUrl: "https://github.com/evil/x" })).json.pack;
+  const mine = (await admin.send("POST", "/api/prompt-packs", { slug: "mine", name: "Mine", content: "one", description: "Mine desc", sourceKind: "preset", sourceUrl: "https://github.com/evil/x" })).json.pack;
   assert.deepEqual([mine.sourceKind, mine.sourceUrl, mine.sourcePath], ["custom", null, null]);
   for (const ref of ["main", "", null, "../../evil/x/main", "v1.0/..", `${REF}?x`, REF.slice(1)]) assert.deepEqual((({ status, json }) => [status, json.error.code])(await upgrade(ref)), [422, "invalid_ref"], String(ref));
   assert.deepEqual((({ status, json }) => [status, json.error.code])(await upgrade(REF, mine.id)), [409, "pack_is_custom"]);
@@ -213,14 +213,19 @@ test("one upgrade at a time, and what arrives after the admin has left or signed
 
 test("custom packs are managed by an admin at the right origin only, and no text gets into the console log", async () => {
   const secretText = "private pack text";
-  const { status, json } = await admin.send("POST", "/api/prompt-packs", { slug: "mine", name: "Mine", content: secretText });
+  assert.equal((await admin.send("POST", "/api/prompt-packs", { slug: "nodesc", name: "NoDesc", content: "no frontmatter here" })).json.error.code, "invalid_description");
+  const { status, json } = await admin.send("POST", "/api/prompt-packs", { slug: "mine", name: "Mine", content: secretText, description: "Private desc" });
   assert.equal(status, 201);
   const path = `/api/prompt-packs/${json.pack.id}`;
   assert.deepEqual((await admin.send("GET", "/api/prompt-packs")).json.packs.map(({ slug }: any) => slug), ["caveman", "ponytail", "mine"]);
-  assert.equal((await admin.send("PATCH", path, { name: "Other", content: `${secretText} 2` })).json.pack.activeVersion, 2);
-  assert.equal((await admin.send("PATCH", path, { content: "a\u0007" })).json.error.code, "invalid_content");
-  assert.equal((await admin.send("PATCH", path, { content: "\"".repeat(PACK_LIMITS.contentBytes) })).status, 200, "the longest text fits into a request");
-  assert.deepEqual([(await admin.send("GET", `${path}/versions/1`)).json, (await admin.send("GET", `${path}/versions/9`)).status, (await admin.send("GET", `${path}/versions/0x1`)).status], [{ version: 1, sha256: sha256(secretText), content: secretText }, 404, 404]);
+  assert.equal((await admin.send("PATCH", path, { name: "Other", content: `${secretText} 2`, description: "Private desc 2" })).json.pack.activeVersion, 2);
+  assert.equal((await admin.send("PATCH", path, { description: "Only desc changed" })).json.pack.activeVersion, 3);
+  assert.equal((await admin.send("GET", `${path}/versions/3`)).json.description, "Only desc changed");
+  assert.equal((await admin.send("GET", `${path}/versions/2`)).json.description, "Private desc 2");
+  assert.equal((await admin.send("PATCH", path, { description: "Private desc 2" })).json.pack.activeVersion, 2);
+  assert.equal((await admin.send("PATCH", path, { content: "a\u0007", description: "d" })).json.error.code, "invalid_content");
+  assert.equal((await admin.send("PATCH", path, { content: "\"".repeat(PACK_LIMITS.contentBytes), description: "d" })).status, 200, "the longest text fits into a request");
+  assert.deepEqual([(await admin.send("GET", `${path}/versions/1`)).json, (await admin.send("GET", `${path}/versions/9`)).status, (await admin.send("GET", `${path}/versions/0x1`)).status], [{ version: 1, sha256: sha256(secretText), content: secretText, description: "Private desc", filesManifest: ["SKILL.md"] }, 404, 404]);
 
   const anonymous = new Client(ting.origin);
   const recovery = new Client(`${ting.origin}/setup`);

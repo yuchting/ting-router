@@ -13,6 +13,8 @@ export interface ModifierSnapshot {
   profileId: string | null;
   revision: number | null;
   rules: RuleDescriptor[];
+  /** Live profile-level setting; changing it applies immediately to pinned sessions without altering prompt bytes. */
+  strictMcpCheck: boolean;
   /** "request": there is no usable session ID, so nothing was stored. */
   binding: "new" | "existing" | "request";
 }
@@ -81,7 +83,8 @@ export class SessionBindings {
   private find(keyId: string, comboId: string, session: DownstreamSession): Row | undefined {
     return this.db
       .prepare(
-        `SELECT b.profile_id, b.revision, b.last_used_at, r.rules FROM session_bindings b
+        `SELECT b.profile_id, b.revision, b.last_used_at, r.rules, p.strict_mcp_check FROM session_bindings b
+          LEFT JOIN modifier_profiles p ON p.id = b.profile_id
           LEFT JOIN modifier_revisions r ON r.profile_id = b.profile_id AND r.revision = b.revision
           WHERE b.key_id = ? AND b.combo_id = ? AND b.session = ?`,
       )
@@ -92,7 +95,7 @@ export class SessionBindings {
   private current(comboId: string): Row | undefined {
     return this.db
       .prepare(
-        `SELECT r.profile_id, r.revision, r.rules FROM combos c
+        `SELECT r.profile_id, r.revision, r.rules, p.strict_mcp_check FROM combos c
           JOIN modifier_profiles p ON p.id = c.profile_id AND p.status = 'active'
           JOIN modifier_revisions r ON r.profile_id = p.id
           WHERE c.id = ? ORDER BY r.revision DESC LIMIT 1`,
@@ -108,6 +111,6 @@ export class SessionBindings {
 }
 
 function snapshot(row: Row | undefined, binding: ModifierSnapshot["binding"]): ModifierSnapshot {
-  if (!row || row.profile_id === null) return { profileId: null, revision: null, rules: [], binding };
-  return { profileId: String(row.profile_id), revision: Number(row.revision), rules: JSON.parse(String(row.rules)) as RuleDescriptor[], binding };
+  if (!row || row.profile_id === null) return { profileId: null, revision: null, rules: [], strictMcpCheck: true, binding };
+  return { profileId: String(row.profile_id), revision: Number(row.revision), rules: JSON.parse(String(row.rules)) as RuleDescriptor[], strictMcpCheck: row.strict_mcp_check === 1, binding };
 }

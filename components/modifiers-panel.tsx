@@ -4,9 +4,10 @@ import { Plus, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ModifierProfile, ModifierRevision, RuleInfo } from "../shared/combo-types.ts";
 import { Dialog } from "./dialog.tsx";
+import { ModifierPreview } from "./modifier-preview.tsx";
 import { usePanelLoading } from "./page-sections.tsx";
 import { describeRule, packOf, RuleEditor } from "./rule-editor.tsx";
-import { Badge, Button, Card, DataTable, EmptyState, ErrorText, Field, LINK, Notice, SectionHeader, SectionTitle, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
+import { Badge, Button, Card, DataTable, EmptyState, ErrorText, Field, LINK, Notice, SectionHeader, SectionTitle, Switch, TABLE_CELL, TABLE_ROW } from "./ui.tsx";
 import { formValue, request, useAction } from "./use-request.ts";
 
 const STATUS_TONE: Record<ModifierProfile["status"], "success" | "neutral" | "warning"> = {
@@ -15,7 +16,15 @@ const STATUS_TONE: Record<ModifierProfile["status"], "success" | "neutral" | "wa
   archived: "warning",
 };
 
-export function ModifiersPanel({ selected }: { selected: string | null }) {
+export function ModifiersPanel({
+  selected,
+  effectiveUrl,
+  configured,
+}: {
+  selected: string | null;
+  effectiveUrl: string;
+  configured: boolean;
+}) {
   const [profiles, setProfiles] = useState<ModifierProfile[] | null>(null);
   const [rules, setRules] = useState<RuleInfo[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -60,10 +69,12 @@ export function ModifiersPanel({ selected }: { selected: string | null }) {
       {profiles !== null && selected !== null && !current && <p>This profile does not exist.</p>}
       {current && (
         <ProfileEditor
-          key={current.updatedAt}
+          key={current.id}
           profile={current}
           rules={rules}
           added={added}
+          effectiveUrl={effectiveUrl}
+          configured={configured}
           onChange={(next) => {
             setAdded(next.current.revision === current.current.revision ? null : next.current.revision);
             setProfiles((all) => all?.map((item) => (item.id === next.id ? next : item)) ?? null);
@@ -135,7 +146,12 @@ function ProfileList({ profiles, onCreate }: { profiles: ModifierProfile[]; onCr
           {profiles.map((profile) => (
             <tr key={profile.id} className={TABLE_ROW}>
               <td className={`${TABLE_CELL} font-medium`}><a className={LINK} href={`./modifiers?id=${profile.id}`}>{profile.name}</a></td>
-              <td className={TABLE_CELL}><Badge tone={STATUS_TONE[profile.status]}>{profile.status}</Badge></td>
+              <td className={TABLE_CELL}>
+                <div className="flex flex-wrap items-center gap-075">
+                  <Badge tone={STATUS_TONE[profile.status]}>{profile.status}</Badge>
+                  {!profile.strictMcpCheck && <Badge tone="warning" dot={false}>MCP: warn</Badge>}
+                </div>
+              </td>
               <td className={`${TABLE_CELL} tabular-nums`}>{profile.current.revision}</td>
               <td className={`${TABLE_CELL} text-ink-subtle`}>{profile.current.rules.length === 0 ? "none" : profile.current.rules.map((rule, position) => (
                 <span key={position}>{position > 0 && ", "}<span className="whitespace-nowrap">{describeRule(rule)}</span></span>
@@ -148,11 +164,39 @@ function ProfileList({ profiles, onCreate }: { profiles: ModifierProfile[]; onCr
   );
 }
 
-function ProfileEditor({ profile, rules, added, onChange }: { profile: ModifierProfile; rules: RuleInfo[]; added: number | null; onChange(profile: ModifierProfile): void }) {
+function ProfileEditor({
+  profile,
+  rules,
+  added,
+  effectiveUrl,
+  configured,
+  onChange,
+}: {
+  profile: ModifierProfile;
+  rules: RuleInfo[];
+  added: number | null;
+  effectiveUrl: string;
+  configured: boolean;
+  onChange(profile: ModifierProfile): void;
+}) {
   const { busy, error, run } = useAction();
   const [text, setText] = useState(() => JSON.stringify(profile.current.rules, null, 2));
+  const [syncedRevision, setSyncedRevision] = useState(profile.current.revision);
+  const [strictStatus, setStrictStatus] = useState<string | null>(null);
   const archived = profile.status === "archived";
-  const patch = (input: () => object) => run(async () => onChange((await request<{ profile: ModifierProfile }>("PATCH", `modifiers/${profile.id}`, input())).profile));
+
+  // Refresh the draft text only when a new saved revision lands, never when strictMcpCheck toggles.
+  if (syncedRevision !== profile.current.revision) {
+    setSyncedRevision(profile.current.revision);
+    setText(JSON.stringify(profile.current.rules, null, 2));
+  }
+
+  const patch = (input: () => object, after?: (next: ModifierProfile) => void) =>
+    run(async () => {
+      const next = (await request<{ profile: ModifierProfile }>("PATCH", `modifiers/${profile.id}`, input())).profile;
+      onChange(next);
+      after?.(next);
+    });
   return (
     <>
       <SectionTitle>{profile.name}</SectionTitle>
@@ -160,9 +204,13 @@ function ProfileEditor({ profile, rules, added, onChange }: { profile: ModifierP
         <p className="mb-200 flex flex-wrap items-center gap-100">
           <span>ID: <code className="break-all">{profile.id}</code></span>
           <Badge tone={STATUS_TONE[profile.status]}>{profile.status}</Badge>
+          {!profile.strictMcpCheck && <Badge tone="warning" dot={false}>MCP: warn</Badge>}
         </p>
         {archived ? (
-          <p>An archived profile cannot be changed. Sessions that started with it keep their revision.</p>
+          <div className="space-y-100">
+            <p>An archived profile cannot be changed. Sessions that started with it keep their revision.</p>
+            <p className="text-body-sm text-ink-subtle">Strict MCP check: <strong>{profile.strictMcpCheck ? "On" : "Off (warn and proceed)"}</strong></p>
+          </div>
         ) : (
           <form
             method="post"
@@ -170,10 +218,35 @@ function ProfileEditor({ profile, rules, added, onChange }: { profile: ModifierP
             onSubmit={(event) => {
               event.preventDefault();
               const form = event.currentTarget;
+              setStrictStatus(null);
               void patch(() => ({ name: formValue(form, "name"), ...(rules.length === 0 ? {} : { rules: parseList(text) }) }));
             }}
           >
             <Field label="Profile name" name="name" defaultValue={profile.name} maxLength={80} autoComplete="off" required />
+            <div className="rounded-md border border-line bg-surface-sunken p-150">
+              <div className="flex flex-wrap items-center justify-between gap-100">
+                <span className="font-medium text-ink">Strict MCP check</span>
+                <Switch
+                  checked={profile.strictMcpCheck}
+                  disabled={busy}
+                  ariaLabel="Strict MCP check"
+                  onChange={(next) => {
+                    void patch(
+                      () => ({ strictMcpCheck: next }),
+                      (updated) => {
+                        setStrictStatus(
+                          `Strict MCP check is now ${updated.strictMcpCheck ? "on" : "off"}. Applies immediately to the next request, including already-pinned sessions.`,
+                        );
+                      },
+                    );
+                  }}
+                />
+              </div>
+              <p className="mt-075 text-body-sm text-ink-subtle">
+                When enabled, requests to a Combo using recallable skills or CCR tools fail fast with HTTP 400 if the client did not register the built-in MCP tools. Toggling this does not create a revision and applies immediately, also to already-pinned sessions.
+              </p>
+              <p role="status" className="mt-075 text-body-sm font-medium text-success-ink empty:hidden">{strictStatus}</p>
+            </div>
             {rules.length > 0 && <RuleEditor text={text} onChange={setText} />}
             <p className="text-body-sm text-ink-subtle">Changed rules become a new revision for new sessions. A new name does not. Without an active profile, new sessions start with &quot;change nothing&quot; and keep that.</p>
             <p className="text-body-sm text-ink-subtle">A session that has started keeps its revision for good, with the exact version of each prompt pack. Neither an upgrade of a pack nor a new revision changes it. To use new rules, start a new session in the client.</p>
@@ -199,7 +272,15 @@ function ProfileEditor({ profile, rules, added, onChange }: { profile: ModifierP
           </form>
         )}
       </Card>
-      <Revisions id={profile.id} />
+      <ModifierPreview
+        profileId={profile.id}
+        revision={profile.current.revision}
+        archived={archived}
+        draftText={text}
+        effectiveUrl={effectiveUrl}
+        configured={configured}
+      />
+      <Revisions id={profile.id} revision={profile.current.revision} />
     </>
   );
 }
@@ -212,12 +293,12 @@ function parseList(text: string): unknown {
   }
 }
 
-function Revisions({ id }: { id: string }) {
+function Revisions({ id, revision }: { id: string; revision: number }) {
   const [revisions, setRevisions] = useState<ModifierRevision[]>([]);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     request<{ revisions: ModifierRevision[] }>("GET", `modifiers/${id}`).then((result) => setRevisions(result.revisions), (cause: Error) => setError(cause.message));
-  }, [id]);
+  }, [id, revision]);
   return (
     <Card title="Revisions">
       <p className="mb-200 text-body-sm text-ink-subtle">Revisions never change. The newest one applies to new sessions.</p>

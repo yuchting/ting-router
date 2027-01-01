@@ -22,6 +22,8 @@ export interface PackSnapshot {
   version: number;
   sha256: string;
   text: string;
+  description: string | null;
+  filesManifest: readonly string[];
 }
 
 export interface PackSource {

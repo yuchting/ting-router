@@ -88,6 +88,10 @@ const MIGRATIONS = [
   ) STRICT;
   CREATE INDEX events_by_time ON events (at);
   `,
+  `
+  ALTER TABLE requests ADD COLUMN mcp_check TEXT CHECK (mcp_check IN ('passed', 'warned', 'not_required'));
+  ALTER TABLE attempts ADD COLUMN mcp_check TEXT CHECK (mcp_check IN ('passed', 'warned', 'not_required'));
+  `,
 ];
 
 /**

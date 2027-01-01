@@ -232,7 +232,12 @@ test("Combos, profiles and pinned sessions are in backups; a phase 2 backup remo
     const [fast] = combos.selectable();
     const combo = combos.create({ alias: "best", candidates: [fast!.id], profileId: profile.id });
     const session = { source: "ting" as const, digest: Buffer.alloc(32, 7) };
-    assert.deepEqual(sessions.resolve("k1", combo.id, "best", session), { profileId: profile.id, revision: 1, rules: [], binding: "new" });
+    assert.deepEqual(sessions.resolve("k1", combo.id, "best", session), { profileId: profile.id, revision: 1, rules: [], binding: "new", strictMcpCheck: true });
+    modifiers.update(profile.id, { strictMcpCheck: false });
+    assert.equal(sessions.resolve("k1", combo.id, "best", session).strictMcpCheck, false, "pinned sessions read live strict_mcp_check");
+    modifiers.update(profile.id, { enabled: false });
+    assert.equal(sessions.resolve("k1", combo.id, "best", session).strictMcpCheck, false, "disabled profiles keep live strict_mcp_check for pinned sessions");
+    modifiers.update(profile.id, { enabled: true });
     await backupDatabase(file, saved);
 
     const { previous } = await restoreDatabase(phase2, file, ACCEPT);
@@ -241,7 +246,9 @@ test("Combos, profiles and pinned sessions are in backups; a phase 2 backup remo
     for (const backup of [saved, previous!]) {
       await restoreDatabase(backup, file, ACCEPT);
       assert.deepEqual(combos.list(), [{ ...combo, sessions: 1 }]);
+      assert.equal(modifiers.get(profile.id).strictMcpCheck, false, "strictMcpCheck survives backup/restore");
       assert.equal(sessions.resolve("k1", combo.id, "best", session).binding, "existing");
+      assert.equal(sessions.resolve("k1", combo.id, "best", session).strictMcpCheck, false);
       assert.equal(new AdminAuth(db).findSession([PHASE_1.session]), null, "admin sign-ins never return");
     }
   } finally {
@@ -269,7 +276,7 @@ test("damaged Combos, profiles and sessions are refused at startup, by backup an
   addProvider(db);
   const rules = `'[{"type":"from-a-later-release","version":3,"options":{}}]'`;
   const combo = (id = C, alias = "best", profile = `'${P}'`) => `INSERT INTO combos (id, alias, enabled, profile_id, created_at, updated_at) VALUES ('${id}', '${alias}', 1, ${profile}, 1, 1);`;
-  const profile = (id = P, name = "P") => `INSERT INTO modifier_profiles VALUES ('${id}', '${name}', 'active', 1, 1);`;
+  const profile = (id = P, name = "P") => `INSERT INTO modifier_profiles (id, name, status, created_at, updated_at) VALUES ('${id}', '${name}', 'active', 1, 1);`;
   const revision = (number: number, text = rules, id = P) => `INSERT INTO modifier_revisions VALUES ('${id}', ${number}, ${text}, 1);`;
   const candidate = (position: number, model = M1, id = C) => `INSERT INTO combo_candidates VALUES ('${id}', ${position}, '${model}');`;
   const session = (source = "ting", key = "k1") => `INSERT INTO session_bindings VALUES ('${key}', '${C}', randomblob(32), '${source}', '${P}', 1, 1, 1);`;
@@ -291,7 +298,7 @@ test("damaged Combos, profiles and sessions are refused at startup, by backup an
     [candidate(3, M2), /Combo candidates/], [candidate(2, "../x"), /candidate ID/], [`${numbers(2, 16)} INSERT INTO combo_candidates SELECT '${C}', i, ${uuid} FROM n`, /Combo candidates/], [`${numbers(1, 200)} INSERT INTO combos (id, alias, enabled, profile_id, created_at, updated_at) SELECT ${uuid}, 'c' || i, 1, NULL, 1, 1 FROM n`, /number of Combos/],
     [profile("p", "Q") + revision(1, "'[]'", "p"), /profile ID/], [profile(R, " Q") + revision(1, "'[]'", R), /profile name/], [profile(R, "") + revision(1, "'[]'", R), /profile name/], [profile(R, "x".repeat(81)) + revision(1, "'[]'", R), /profile name/],
     [profile(R, "Q"), /revisions/], [profile(R, "Q") + revision(2, "'[]'", R), /revisions/], [revision(4), /revisions/], [`${numbers(3, 501)} INSERT INTO modifier_revisions SELECT '${P}', i, '[]', 1 FROM n`, /revisions/],
-    [`${numbers(1, 200)} INSERT INTO modifier_profiles SELECT ${uuid}, 'p' || i, 'active', 1, 1 FROM n`, /number of context modifier profiles/],
+    [`${numbers(1, 200)} INSERT INTO modifier_profiles (id, name, status, created_at, updated_at) SELECT ${uuid}, 'p' || i, 'active', 1, 1 FROM n`, /number of context modifier profiles/],
     ...[`'[{"type":1}]'`, `'{}'`, `'[{"type":"a","version":0}]'`, `'[{"type":"a","version":1,"extra":1}]'`, `'"' || printf('%.20000c', 'x') || '"'`, `'[' || printf('%.33s', '') || '${Array.from({ length: 33 }, () => '{"type":"a","version":1}').join(",")}]'`].map((text): [string, RegExp] => [revision(3, text), /rules/]),
     [session("other"), /source/], [session("ting", "k2"), /revoked/], ["UPDATE api_keys SET status = 'revoked'", /revoked/],
     [`${numbers(1, 100_000)} INSERT INTO session_bindings SELECT 'k1', '${C}', randomblob(32), 'ting', NULL, NULL, 1, 1 FROM n`, /number of sessions/],

@@ -1,0 +1,169 @@
+{
+  "client": "opencode",
+  "version": "2.7.0",
+  "mode": "codemode-false",
+  "serverName": "ting-router",
+  "strictMcpCheck": true,
+  "exitStatus": 0,
+  "mcpReadSkillOk": true,
+  "mcpCalls": [
+    {
+      "status": 200,
+      "proto": "2026-07-28",
+      "mcpMethod": "server/discover",
+      "mcpName": null,
+      "rpcMethod": "server/discover"
+    },
+    {
+      "status": 200,
+      "proto": "2026-07-28",
+      "mcpMethod": "tools/list",
+      "mcpName": null,
+      "rpcMethod": "tools/list"
+    },
+    {
+      "status": 200,
+      "proto": "2026-07-28",
+      "mcpMethod": "tools/call",
+      "mcpName": "ting_router_read_skill",
+      "rpcMethod": "tools/call"
+    }
+  ],
+  "request": {
+    "url": "/v1/chat/completions",
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "edit"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "glob"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "grep"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "question"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "read"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "shell"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "skill"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "subagent"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "description": "Read an immutable recallable skill snapshot (SKILL.md or an allowlisted read-only file) enabled for this API key.",
+          "name": "ting-router_ting_router_read_skill",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "description": "Optional relative file path from files_manifest (defaults to SKILL.md).",
+                "type": "string"
+              },
+              "skill": {
+                "description": "Skill short name (slug).",
+                "type": "string"
+              },
+              "version": {
+                "description": "Pinned skill version number.",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "skill"
+            ],
+            "additionalProperties": false
+          },
+          "strict": false
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "description": "Retrieve original uncompressed tool output captured during Headroom CCR compression.",
+          "name": "ting-router_ting_router_retrieve_context",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "hash": {
+                "description": "CCR marker hash identifier.",
+                "type": "string"
+              },
+              "limit": {
+                "description": "Optional maximum bytes to return.",
+                "maximum": 32768,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "offset": {
+                "description": "Optional byte offset.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "query": {
+                "description": "Optional substring filter.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "hash"
+            ],
+            "additionalProperties": false
+          },
+          "strict": false
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "websearch"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "write"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "execute"
+        }
+      }
+    ]
+  }
+}

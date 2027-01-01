@@ -11,12 +11,12 @@ import type { Protocol } from "../../shared/provider-types.ts";
 
 type Json = Record<string, any>;
 const SHA = "a".repeat(64);
-const packs = { size: () => 6, snapshot: (slug: string, version = 2) => (slug === "mine" && version <= 2 ? { slug, version, sha256: SHA, text: `text ${version}` } : null) };
+const packs = { size: () => 6, snapshot: (slug: string, version = 2) => (slug === "mine" && version <= 2 ? { slug, version, sha256: SHA, text: `text ${version}`, description: `desc ${version}`, filesManifest: ["SKILL.md"] } : null) };
 const options = promptPack.bind!({ pack: "mine", version: 1, sha256: SHA }, packs);
-const PACK = "<ting-router-mine>\ntext 1\n</ting-router-mine>";
+const PACK = '<ting-router-system>\n<skill name="mine">\ntext 1\n</skill>\n</ting-router-system>';
 const apply = (protocol: Protocol, body: JsonObject) => promptPack.transform({ protocol, body: deepFreeze(body), request: undefined as never }, options) as Json;
 
-test("options are saved with the version and the digest, and anything else is refused", () => {
+test("options are saved with the version and the digest, optional mode is preserved only when given, and anything else is refused", () => {
   const code = (input: JsonObject) => {
     try {
       return promptPack.validate(input, packs);
@@ -26,7 +26,9 @@ test("options are saved with the version and the digest, and anything else is re
   };
   assert.deepEqual(code({ pack: "mine" }), { pack: "mine", version: 2, sha256: SHA });
   assert.deepEqual(code({ pack: "mine", version: 1, sha256: SHA }), { pack: "mine", version: 1, sha256: SHA });
-  for (const input of [{}, { pack: "../x" }, { pack: "mine", version: 0 }, { pack: "mine", version: "1" }, { pack: "mine", text: "x" }, { pack: "mine", sha256: 5 }]) assert.equal(code(input), "invalid_rules", JSON.stringify(input));
+  assert.deepEqual(code({ pack: "mine", mode: "recallable" }), { pack: "mine", version: 2, sha256: SHA, mode: "recallable" });
+  assert.deepEqual(code({ pack: "mine", mode: "inline" }), { pack: "mine", version: 2, sha256: SHA, mode: "inline" });
+  for (const input of [{}, { pack: "../x" }, { pack: "mine", version: 0 }, { pack: "mine", version: "1" }, { pack: "mine", text: "x" }, { pack: "mine", sha256: 5 }, { pack: "mine", mode: "auto" }]) assert.equal(code(input), "invalid_rules", JSON.stringify(input));
   for (const input of [{ pack: "gone" }, { pack: "mine", version: 3 }, { pack: "mine", sha256: "b".repeat(64) }]) assert.equal(code(input), "unknown_pack", JSON.stringify(input));
 });
 
@@ -45,14 +47,30 @@ test("the announced size is enough for every form of a request", () => {
 
 test("the announced size of a text is enough, even if JSON has to escape all of it, and a text that is gone has none", () => {
   for (const [slug, text] of [["s".repeat(40), "\"\\\n\t".repeat(8_192)], ["s".repeat(40), "x"], ["a", "\u2028ü😀"]] as const) {
-    const source = { size: () => Buffer.byteLength(text), snapshot: () => ({ slug, version: 1, sha256: SHA, text }) };
+    const source = { size: () => Buffer.byteLength(text), snapshot: () => ({ slug, version: 1, sha256: SHA, text, description: "desc", filesManifest: ["SKILL.md"] }) };
     const reference = { pack: slug, version: 1, sha256: SHA };
     const [limit, json] = [promptPack.bindLimit!(reference, source), JSON.stringify(promptPack.bind!(reference, source))];
     assert.ok(Buffer.byteLength(json) <= limit.bytes, `${Buffer.byteLength(json)} of ${limit.bytes}`);
   }
-  const replaced = { size: () => 1, snapshot: () => ({ slug: "a", version: 1, sha256: "b".repeat(64), text: "x" }) };
+  // Recallable bindLimit also covers full snapshot content bytes before snapshot() reads the text.
+  const recallRef = { pack: "s".repeat(40), version: 1, sha256: SHA, mode: "recallable" as const };
+  const recallSource = { size: () => 32_768, snapshot: () => assert.fail("must not read snapshot during bindLimit") };
+  assert.ok(promptPack.bindLimit!(recallRef, recallSource).bytes >= 2 * 32_768);
+  const replaced = { size: () => 1, snapshot: () => ({ slug: "a", version: 1, sha256: "b".repeat(64), text: "x", description: "desc", filesManifest: ["SKILL.md"] }) };
   assert.throws(() => promptPack.bind!({ pack: "a", version: 1, sha256: SHA }, replaced), { reason: "snapshot_unavailable" }, "replaced between the two reads");
   assert.throws(() => promptPack.bindLimit!({ pack: "gone", version: 1, sha256: SHA }, { size: () => null, snapshot: () => assert.fail() }), { reason: "snapshot_unavailable" });
+});
+
+test("limit() bounds recallable and inline output conservatively from raw input lengths", () => {
+  const recallOptions = promptPack.bind!({ pack: "mine", version: 1, sha256: SHA, mode: "recallable" }, {
+    size: () => 10,
+    snapshot: () => ({ slug: "mine", version: 1, sha256: SHA, text: "hidden body", description: "desc \"quoted\"\nline 2", filesManifest: ["SKILL.md", "references/guide.md"] }),
+  });
+  const base = { model: "m", messages: [{ role: "user", content: "hi" }] };
+  const baseSize = { bytes: Buffer.byteLength(JSON.stringify(base)), values: 8 };
+  const recallLimit = promptPack.limit(baseSize, recallOptions);
+  const recallResult = promptPack.transform({ protocol: "openai-chat", body: deepFreeze(base), request: undefined as never }, recallOptions);
+  assert.ok(Buffer.byteLength(JSON.stringify(recallResult)) <= recallLimit.bytes);
 });
 
 test("numbers that only this server writes in full do not count against the rule", async () => {

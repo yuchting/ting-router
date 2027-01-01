@@ -72,6 +72,7 @@ export function createRecorder(db: DatabaseSync, pricing: Pricing, history: Hist
         outcome: record.outcome, status: failure?.status ?? null, code: failure?.code ?? null, usage: usage?.state ?? null, ...counts,
         price: price && { versionId: price.version.id, version: price.version.version, model: price.model, rates: price.version.rates, assumeUncached: price.version.assumeUncached },
         costState: cost?.state ?? null, cost: cost?.amount ?? null,
+        mcpCheck: record.mcpCheck ?? null,
       });
       if (failure) logAttempt(history, record);
     },
@@ -98,6 +99,7 @@ export function createRecorder(db: DatabaseSync, pricing: Pricing, history: Hist
           request: {
             traceId: record.traceId, at: record.startedAt, durationMs: Math.round(record.durationMs), protocol: record.protocol, stream: record.stream, keyId: record.keyId, keyName: nameOf("api_keys", record.keyId),
             route: route && alias !== null ? { ...route, alias } : null, session: record.session, modifier: modifier && { profileId: modifier.profileId, revision: modifier.revision, binding: modifier.binding },
+            mcpCheck: record.mcpCheck ?? null,
             outcome: record.outcome, status: record.status, code: record.code,
           },
           attempts,
@@ -115,7 +117,8 @@ function logAttempt(history: History, { traceId, position, outcome, failure }: A
   history.log("attempt.failed", { position, outcome, code: failure!.code, status: failure!.status }, traceId);
 }
 
-function logRequest(history: History, { traceId, outcome, status, code, attempts, durationMs: ms }: RequestRecord): void {
+function logRequest(history: History, { traceId, outcome, status, code, attempts, durationMs: ms, mcpCheck, mcpMissing }: RequestRecord): void {
+  if (mcpCheck === "warned") history.log("request.mcp_warned", { outcome: "warned", missing: mcpMissing ?? 1 }, traceId);
   if (outcome === "denied") history.log("request.denied", { code, status }, traceId);
   else history.log(outcome === "completed" ? "request.finished" : "request.problem", { outcome, ms, attempts, code, status }, traceId);
 }

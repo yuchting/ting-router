@@ -72,6 +72,8 @@ export interface ModifierProfile {
   id: string;
   name: string;
   status: ProfileStatus;
+  /** Enforces built-in MCP tool presence before upstream dispatch when required by the resolved revision. */
+  strictMcpCheck: boolean;
   /** The one that new sessions get. */
   current: ModifierRevision;
   createdAt: number;

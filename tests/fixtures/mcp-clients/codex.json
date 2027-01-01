@@ -1,0 +1,113 @@
+{
+  "client": "codex",
+  "version": "0.180.0",
+  "mcp2026": false,
+  "exitStatus": 0,
+  "mcpHandshakeOk": true,
+  "mcpReadSkillOk": true,
+  "toollessRequests": 0,
+  "mcpCalls": [
+    {
+      "method": "POST",
+      "status": 200,
+      "mcpProtocolHeader": null,
+      "rpcMethod": "initialize",
+      "responseStatus": 200
+    },
+    {
+      "method": "POST",
+      "status": 202,
+      "mcpProtocolHeader": "2025-06-18",
+      "rpcMethod": "notifications/initialized",
+      "responseStatus": 202
+    },
+    {
+      "method": "POST",
+      "status": 200,
+      "mcpProtocolHeader": "2025-06-18",
+      "rpcMethod": "tools/list",
+      "responseStatus": 200
+    },
+    {
+      "method": "POST",
+      "status": 200,
+      "mcpProtocolHeader": "2025-06-18",
+      "rpcMethod": "tools/call",
+      "responseStatus": 200
+    }
+  ],
+  "request": {
+    "url": "/v1/responses",
+    "tools": [
+      {
+        "type": "function",
+        "name": "exec_command"
+      },
+      {
+        "type": "namespace",
+        "description": "Tools in the mcp__ting_router namespace.",
+        "name": "mcp__ting_router",
+        "tools": [
+          {
+            "type": "function",
+            "name": "ting_router_read_skill",
+            "description": "Read an immutable recallable skill snapshot (SKILL.md or an allowlisted read-only file) enabled for this API key.",
+            "strict": false,
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "Optional relative file path from files_manifest (defaults to SKILL.md)."
+                },
+                "skill": {
+                  "type": "string",
+                  "description": "Skill short name (slug)."
+                },
+                "version": {
+                  "type": "integer",
+                  "description": "Pinned skill version number."
+                }
+              },
+              "required": [
+                "skill"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "type": "function",
+            "name": "ting_router_retrieve_context",
+            "description": "Retrieve original uncompressed tool output captured during Headroom CCR compression.",
+            "strict": false,
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "hash": {
+                  "type": "string",
+                  "description": "CCR marker hash identifier."
+                },
+                "limit": {
+                  "type": "integer",
+                  "description": "Optional maximum bytes to return."
+                },
+                "offset": {
+                  "type": "integer",
+                  "description": "Optional byte offset."
+                },
+                "query": {
+                  "type": "string",
+                  "description": "Optional substring filter."
+                }
+              },
+              "required": [
+                "hash"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

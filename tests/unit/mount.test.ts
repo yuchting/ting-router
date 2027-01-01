@@ -35,7 +35,7 @@ test("rejects ambiguous, encoded and reserved public URLs", () => {
     "https://example.com/%74ing", "https://example.com/a%2Fb", "https://example.com/a\\b", "https://example.com/a b",
     "https://example.com/a;b", "https://example.com/\u00e9", "https://example.com/.well-known",
     "https://example.com/setup", "https://example.com/_next", "https://example.com/x/_next/y",
-    "https://example.com/api", "https://example.com/v1", "https://example.com/SETUP", "https://example.com/a/API",
+    "https://example.com/api", "https://example.com/v1", "https://example.com/mcp", "https://example.com/SETUP", "https://example.com/a/API", "https://example.com/a/MCP",
     "http://0x7f.1", "http://192.168.1", "http://user@192.168.1.4", "http://192.168.1.4/a/../b", "http://192.168.1.4/setup", "http://192.168.1.4/%2e",
     `https://example.com/${"a".repeat(300)}`, "https://example.com/a/b/c/d/e/f/g/h/i",
   ];
@@ -99,5 +99,6 @@ test("the headers alone say whether a proxy has removed the prefix, never the re
   assert.equal(external("/keys", "/ting", undefined, "/ting/keys"), "bad_original_uri", "removed, but not named");
   assert.equal(external("/keys", null, "/a/../b"), "bad_prefix");
   assert.equal(external("/v1/models", null, "/a/../b"), " /v1/models");
+  assert.equal(external("/mcp", null, "/a/../b"), " /mcp");
   assert.equal(external("*", null, "/ting"), " *");
 });

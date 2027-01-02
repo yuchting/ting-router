@@ -6,8 +6,9 @@ import { runCases, type RunCasesOptions, type Summary } from "./cases.ts";
 import { assertClientsPresent, findClient, type Client } from "./clients.ts";
 import { startFixture } from "./fixture.ts";
 import { fixtureTransport, liveTransport } from "./gate.ts";
+import { prepareHeadroomCache, type PrepareHeadroomOptions } from "./headroom-cache.ts";
 import { openJournal } from "./journal.ts";
-import { describePlan, parseCommand, usage, UsageError, VENDORS, type ClientName, type Plan, type Vendor } from "./plan.ts";
+import { describePlan, isHeadroom, parseCommand, usage, UsageError, VENDORS, type ClientName, type Plan, type Vendor } from "./plan.ts";
 
 /** 0: all cases passed or had non-blocking outcomes. 1: another non-pass. 2: refused without sending. */
 export type ExitCode = 0 | 1 | 2;
@@ -26,6 +27,8 @@ export interface Surroundings {
   signal: AbortSignal;
   /** Replaced in tests, which have to see that a refused run gets nowhere near a provider. */
   run?: (plan: Plan, options: RunCasesOptions) => Promise<Summary>;
+  /** Replaced in unit tests so guard checks never inspect or install real Headroom. */
+  prepareHeadroom?: (options: PrepareHeadroomOptions) => Promise<string>;
 }
 
 const CI = ["CI", "CONTINUOUS_INTEGRATION", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "JENKINS_URL", "TEAMCITY_VERSION", "TF_BUILD"];
@@ -54,7 +57,7 @@ function launchMode(argv: string[], env: NodeJS.ProcessEnv, terminal: boolean): 
   return "live";
 }
 
-export async function main(argv: string[], { env, key, repository, say, terminal, keyFromEnvironment, promptKey, signal, run = runCases }: Surroundings): Promise<ExitCode> {
+export async function main(argv: string[], { env, key, repository, say, terminal, keyFromEnvironment, promptKey, signal, run = runCases, prepareHeadroom = prepareHeadroomCache }: Surroundings): Promise<ExitCode> {
   let journal = null;
   let fixture = null;
   try {
@@ -64,7 +67,7 @@ export async function main(argv: string[], { env, key, repository, say, terminal
       say(usage(command));
       return 0;
     }
-    say(describePlan(plan, rehearse));
+    say(describePlan(plan, rehearse, env));
     if (command.kind === "plan") return 0;
 
     const { vendor } = plan;
@@ -91,14 +94,22 @@ export async function main(argv: string[], { env, key, repository, say, terminal
     }
     if (signal.aborted) throw new UsageError("Interrupted.");
 
+    const headroomCache = plan.cases.some(isHeadroom)
+      ? await prepareHeadroom({ env, rehearse, repository, signal, say })
+      : null;
+    if (signal.aborted) throw new UsageError("Interrupted.");
+
     if (rehearse) fixture = await startFixture();
     const transport = fixture ? fixtureTransport(plan, fixture.origin, randomBytes(32).toString("hex")) : liveTransport(plan, key!);
     journal = openJournal(command.log, [transport.credential], { vendor: vendor.id, repository });
     say(`Results: ${journal.path}`);
-    const summary = await run(plan, { transport, clients, journal, signal, say });
+    const summary = await run(plan, { transport, clients, journal, signal, say, headroomCache });
     if (summary.cache) {
       const { client_changed_prefix, client_cache_markers_missing, upstream_cache_miss, cache_unverified } = summary.cache;
       say(`Cache non-passes (separate from failures): ${client_changed_prefix} client changed prefix, ${client_cache_markers_missing} missing client markers, ${upstream_cache_miss} upstream miss, ${cache_unverified} unverified.`);
+    }
+    if (summary.headroom) {
+      say(`Headroom non-passes (separate from failures): ${summary.headroom.headroom_unverified} unverified.`);
     }
     const nonBlocking = summary.nonBlocking ?? { model_wrong_answer: 0, known_client_limitation: 0 };
     say(`${transport.mode === "live" ? "Live run" : "Rehearsal with a fixture, NOT a live result"}: ${summary.passed} passed, ${summary.failed} failed, ${summary.unsupported} unsupported, ${summary.notRun} not run, ${summary.posts} of at most ${plan.maxPosts} requests used${plan.maxInjections ? `; ${summary.injectedFailures ?? 0} of at most ${plan.maxInjections} local injected failures (not sent)` : ""}. Non-blocking (not passed): ${nonBlocking.model_wrong_answer} model wrong answer, ${nonBlocking.known_client_limitation} known client limitation.`);

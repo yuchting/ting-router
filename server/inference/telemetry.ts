@@ -7,10 +7,13 @@ import type { ObservedUsage } from "./usage.ts";
 import type { ModifierSnapshot } from "../session-bindings.ts";
 import type { RuleAudit } from "../modifier-rules.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
-import type { McpCheckStatus } from "../../shared/usage-types.ts";
+import type { McpCheckStatus, ModifierPipelineState, ModifierSkipReason } from "../../shared/usage-types.ts";
 
 /** What the context modifier did for one request. Bounded by the number of rules, and without content. */
-export type ModifierAudit = Omit<ModifierSnapshot, "rules" | "strictMcpCheck"> & { rules: RuleAudit[] };
+export type ModifierAudit = Omit<ModifierSnapshot, "rules" | "strictMcpCheck" | "binding"> & {
+  binding: ModifierSnapshot["binding"] | "skipped";
+  rules: RuleAudit[];
+};
 
 /** One HTTP request of a client, whatever number of attempts it took. */
 export interface RequestRecord {
@@ -29,6 +32,12 @@ export interface RequestRecord {
   /** Where the session ID came from, or null without one. Never the ID. */
   session: SessionSource | null;
   modifier: ModifierAudit | null;
+  /** Set when a Combo has a Modifier Profile but the pipeline was skipped (e.g., no recognized session ID or no declared tools). */
+  modifierSkipReason?: ModifierSkipReason | null;
+  /** Pipeline outcome on a profiled Combo: "applied", "no_session", or "no_tools". */
+  modifierPipeline?: ModifierPipelineState | null;
+  /** Bounded, sanitized User-Agent recorded only in the console warning when modifiers are skipped. */
+  skippedUserAgent?: string | null;
   /** Outcome of the MCP presence check when required by the resolved revision. */
   mcpCheck?: McpCheckStatus | null;
   /** Count of missing required MCP tools (content-free; set only when warned). */

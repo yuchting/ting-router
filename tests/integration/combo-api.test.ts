@@ -169,7 +169,7 @@ test("rules are validated by type, version, form and size", async () => {
   assert.equal((await admin.send("GET", "/api/modifiers")).json.profiles.length, 1);
   // This is what the released server offers.
   assert.throws(() => new Modifiers(ting.db).create({ name: "R", rules: [rule] }), code("invalid_rules"));
-  assert.deepEqual(new Modifiers(ting.db).available().map(({ type, version }) => [type, version]), [["prompt-pack", 1]]);
+  assert.deepEqual(new Modifiers(ting.db).available().map(({ type, version }) => [type, version]), [["prompt-pack", 1], ["headroom-compress", 1]]);
 });
 
 test("an archived profile stays for whoever uses it, frees its name, and goes with the last use", async () => {

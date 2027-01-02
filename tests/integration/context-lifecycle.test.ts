@@ -102,7 +102,7 @@ test("backup and restore of the settings and of the usage leave the context stor
     const db = new DatabaseSync(file, { readOnly: true });
     const tables = db.prepare("SELECT name FROM sqlite_schema").all().map(({ name }) => String(name));
     db.close();
-    assert.deepEqual(tables.filter((name) => /context|sidecar|lineage|snapshot|response_chains/.test(name)), []);
+    assert.deepEqual(tables.filter((name) => /context|sidecar|lineage|snapshot|response_chains|ccr_entries/.test(name)), []);
   }
   await restoreDatabase(copy, database, { acceptCredentialRollback: true });
   assert.deepEqual(readFileSync(settings.context.path), before);

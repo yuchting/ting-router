@@ -68,7 +68,7 @@ export function groupsOf(protocol: OpaqueProtocol, body: JsonObject): Group[] {
   return groups;
 }
 
-function isAnswerItem(item: JsonObject): boolean {
+export function isAnswerItem(item: JsonObject): boolean {
   return ANSWER_ITEMS.has(item.type) && (item.type !== "message" || item.role === "assistant");
 }
 
@@ -129,7 +129,7 @@ export function lineOf(protocol: OpaqueProtocol, part: unknown): string {
 }
 
 /** Without the cache markers, where the protocol has a place for them. The input of a tool can have a field of that name. */
-function unmarked(part: unknown): unknown {
+export function unmarked(part: unknown): unknown {
   if (!isObject(part)) return part;
   const rest = { ...part };
   delete rest.cache_control;

@@ -92,6 +92,14 @@ const MIGRATIONS = [
   ALTER TABLE requests ADD COLUMN mcp_check TEXT CHECK (mcp_check IN ('passed', 'warned', 'not_required'));
   ALTER TABLE attempts ADD COLUMN mcp_check TEXT CHECK (mcp_check IN ('passed', 'warned', 'not_required'));
   `,
+  `
+  ALTER TABLE requests ADD COLUMN modifier_skip_reason TEXT CHECK (modifier_skip_reason IN ('no_session'));
+  `,
+  `
+  ALTER TABLE requests ADD COLUMN modifier_pipeline TEXT CHECK (modifier_pipeline IN ('applied', 'no_session', 'no_tools'));
+  UPDATE requests SET modifier_pipeline = 'no_session' WHERE modifier_skip_reason = 'no_session';
+  UPDATE requests SET modifier_pipeline = 'applied' WHERE profile_id IS NOT NULL AND modifier_skip_reason IS NULL;
+  `,
 ];
 
 /**

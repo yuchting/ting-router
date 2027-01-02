@@ -234,7 +234,7 @@ test("an upgrade is asked for by hand, changes no profile, and is adopted by sav
     const settings = (await admin.send("GET", "/api/egress")).json;
     await admin.send("PUT", "/api/egress", { enabled: false, proxyUrl: null, credential: null, testUrl: settings.testUrl });
     upstream.reply = json(TOOL_ANSWER["openai-chat"].body);
-    const response = await fetch(`${ting.origin}/v1/chat/completions`, { method: "POST", headers: { authorization: `Bearer ${secret}`, "content-type": "application/json", "x-ting-session-id": session }, body: JSON.stringify({ model: "terse", messages: [{ role: "user", content: "hi" }] }) });
+    const response = await fetch(`${ting.origin}/v1/chat/completions`, { method: "POST", headers: { authorization: `Bearer ${secret}`, "content-type": "application/json", "x-ting-session-id": session }, body: JSON.stringify({ model: "terse", tools: [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }], messages: [{ role: "user", content: "hi" }] }) });
     assert.equal(response.status, 200, await response.text());
     return String((upstream.requests.at(-1)!.body as any).messages[0].content);
   };

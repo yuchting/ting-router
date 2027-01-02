@@ -20,7 +20,7 @@ const ATTEMPT_COST = 8 * 1_024;
 const MAX_ERROR_TEXT = 500;
 /** Characters of the finished record apart from its parts. */
 const FRAME = 1_024;
-const RULE = 256;
+const RULE = 384;
 
 /**
  * Collects the detail of one request. Every part is reduced to its small,

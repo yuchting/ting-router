@@ -86,6 +86,7 @@ function Facts({ stats, maxBytes, ttlMs }: { stats: ContextStats; maxBytes: numb
     ["Response chains", rows.response_chains.toLocaleString()],
     ["Prefix snapshots", rows.prefix_snapshots.toLocaleString()],
     ["Prefix lineages", rows.prefix_lineages.toLocaleString()],
+    ["CCR entries", rows.ccr_entries.toLocaleString()],
     ["Expired", `${stats.expired.toLocaleString()} of them, waiting for the hourly cleanup`],
     ["Kept for", `${ttlMs / DAY_MS} days. If there is no room, the oldest entries go earlier.`],
   ];

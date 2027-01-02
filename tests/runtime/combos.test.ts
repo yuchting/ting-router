@@ -185,7 +185,11 @@ test("fallback, pinned sessions and keys survive restarts, upgrades of the addre
   upstream.reply = (res, request) => (request.url.startsWith("/one/") ? res.writeHead(503).end() : json(TOOL_ANSWER["openai-chat"].body)(res, request));
   const ask = async (session: string) => {
     const openai = new OpenAI({ apiKey: secret, baseURL: `${origin + mount}/v1`, maxRetries: 0, defaultHeaders: { "X-Ting-Session-Id": session } });
-    return (await openai.chat.completions.create({ model: "best", messages: [{ role: "user", content: "hi" }] })).model;
+    return (await openai.chat.completions.create({
+      model: "best",
+      tools: [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }],
+      messages: [{ role: "user", content: "hi" }],
+    })).model;
   };
   const sessions = async () => (await (await signedIn()).send("GET", "/api/combos")).json.combos[0].sessions;
   assert.equal(await ask("s1"), "best");

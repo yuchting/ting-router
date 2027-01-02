@@ -3,15 +3,16 @@ import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import type { Config } from "./config.ts";
-import { assertCurrent, openAs, pragma, type DatabaseFormat } from "./database.ts";
+import { assertCurrent, assertSupported, openAs, pragma, type DatabaseFormat } from "./database.ts";
 import { HISTORY_FILE } from "./history/format.ts";
 
 /** ASCII "TINC". A context store can never be taken for the main database or the history, nor one of them for it. */
 export const CONTEXT_ID = 0x54494e43;
 
 /** The tables with encrypted payloads, in the order that decides between entries of the same age. */
-export const PAYLOAD_TABLES = ["signature_sidecar", "response_chains", "prefix_snapshots"] as const;
+export const PAYLOAD_TABLES = ["signature_sidecar", "response_chains", "prefix_snapshots", "ccr_entries"] as const;
 export type PayloadTable = (typeof PAYLOAD_TABLES)[number];
+const V1_PAYLOAD_TABLES = ["signature_sidecar", "response_chains", "prefix_snapshots"] as const;
 
 /** The ID of the key that a value was sealed with, as secret-store.ts writes it. */
 const sealedWith = (row: "NEW" | "OLD") => `lower(hex(substr(${row}.payload_enc, 2, 8)))`;
@@ -113,7 +114,7 @@ const MIGRATIONS = [
     ${PAYLOAD},
     PRIMARY KEY (key_id, route_id, response_id)
   ) STRICT;
-  ${PAYLOAD_TABLES.map(governed).join("\n  ")}
+  ${V1_PAYLOAD_TABLES.map(governed).join("\n  ")}
   CREATE TRIGGER prefix_lineages_grown AFTER INSERT ON prefix_snapshots BEGIN
     UPDATE prefix_lineages SET size_bytes = size_bytes + NEW.size_bytes WHERE lineage_id = NEW.lineage_id;
   END;
@@ -124,6 +125,25 @@ const MIGRATIONS = [
   CREATE TRIGGER prefix_lineages_shrunk AFTER DELETE ON prefix_snapshots BEGIN
     UPDATE prefix_lineages SET size_bytes = size_bytes - OLD.size_bytes WHERE lineage_id = OLD.lineage_id;
   END;
+  `,
+  `
+  CREATE TABLE ccr_entries (
+    key_id ${ID} (key_id <> ''),
+    ccr_hash ${ID} (ccr_hash <> ''),
+    combo_id ${ID} (combo_id <> ''),
+    tool_name TEXT CHECK (tool_name <> ''),
+    original_tokens INTEGER CHECK (original_tokens >= 0),
+    original_item_count INTEGER CHECK (original_item_count >= 0),
+    compressed_item_count INTEGER CHECK (compressed_item_count >= 0),
+    ${SIZE},
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    ${PAYLOAD},
+    PRIMARY KEY (key_id, ccr_hash)
+  ) STRICT;
+  ${governed("ccr_entries")}
+  UPDATE context_meta SET schema_version = 2;
   `,
 ];
 
@@ -170,14 +190,30 @@ export function openContextReader(config: Config): DatabaseSync | null {
   }
 }
 
+/** For questions on any supported schema version. Null if there is no store yet. Creates and upgrades nothing. */
+export function openContextSupported(config: Config): { db: DatabaseSync; version: number } | null {
+  if (!findContext(config)) return null;
+  const db = new DatabaseSync(config.context.path, { readOnly: true, timeout: 5_000 });
+  try {
+    const version = assertSupported(CONTEXT, db);
+    if (db.prepare("SELECT schema_version FROM context_meta").get()?.schema_version !== version) {
+      throw new Error("The context store is damaged: context_meta does not fit the schema.");
+    }
+    return { db, version };
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
 /** Whether there are entries that can only be read with the present key file. Fails if that cannot be found out. */
 export function holdsContext(config: Config): boolean {
-  const db = openContextReader(config);
-  if (!db) return false;
+  const opened = openContextSupported(config);
+  if (!opened) return false;
   try {
-    return db.prepare("SELECT secret_key_id FROM context_meta").get()?.secret_key_id !== null;
+    return opened.db.prepare("SELECT secret_key_id FROM context_meta").get()?.secret_key_id !== null;
   } finally {
-    db.close();
+    opened.db.close();
   }
 }
 

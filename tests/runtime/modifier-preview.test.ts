@@ -146,12 +146,16 @@ test("strictMcpCheck toggle applies immediately to pinned sessions and preserves
   await admin.send("POST", "/api/combos", { alias: "strict-combo", candidates: [modelId], profileId: profile.id });
   const { secret } = (await admin.send("POST", "/api/keys", { name: "strict-client" })).json;
 
-  // Pin a session and confirm strict check blocks tool-less request with 400.
+  // Pin a session and confirm strict check blocks non-MCP-tool request with 400.
   const ask = () =>
     fetch(`${ting.origin}/v1/chat/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${secret}`, "content-type": "application/json", "x-ting-session-id": "pinned-ui" },
-      body: JSON.stringify({ model: "strict-combo", messages: [{ role: "user", content: "hi" }] }),
+      body: JSON.stringify({
+        model: "strict-combo",
+        tools: [{ type: "function", function: { name: "read_logs", parameters: { type: "object", properties: {} } } }],
+        messages: [{ role: "user", content: "hi" }],
+      }),
     });
   const blocked = await ask();
   assert.equal(blocked.status, 400);

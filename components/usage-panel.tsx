@@ -7,6 +7,7 @@ import type { Provider } from "../shared/provider-types.ts";
 import { REQUEST_OUTCOMES, USAGE_GROUPS, type CostState, type UsageBucket, type UsageGroup, type UsageReport, type UsageRequestRow, type UsageScope, type UsageTotals } from "../shared/usage-types.ts";
 import { Badge, Button, Card, DataTable, EmptyState, ErrorText, Field, Select, TABLE_CELL, TABLE_CELL_COMPACT, TABLE_ROW } from "./ui.tsx";
 import { cost, duration, LINK, time, tokens } from "./usage-format.ts";
+import { ModifierApplied, ModifierSkipped } from "./usage-modifier.tsx";
 import { request, useAction } from "./use-request.ts";
 
 const HOUR = 60 * 60 * 1000;
@@ -97,8 +98,13 @@ export function UsagePanel({ query }: { query: Query }) {
           <DataTable dense headings={["Time", "Name", "Last provider", "Outcome", ...(isPart ? ["Matching attempts", "Matching input", "Matching output", "Matching cost"] : ["Attempts", "Input", "Output", "Cost"]), "Duration"]}>
             {rows.map((row) => (
               <tr key={row.traceId} className={TABLE_ROW}>
-                <td className={`${TABLE_CELL_COMPACT} whitespace-nowrap tabular-nums`}><a className={LINK} href={`./usage?request=${row.traceId}`}>{time(row.at)}</a></td>
-                <td className={`${TABLE_CELL_COMPACT} font-medium whitespace-nowrap`}>{row.route?.alias ?? "none"}</td>
+                <td className={`${TABLE_CELL_COMPACT} tabular-nums xs:whitespace-nowrap`}><a className={LINK} href={`./usage?request=${row.traceId}`}>{time(row.at)}</a></td>
+                <td className={TABLE_CELL_COMPACT}>
+                  <span className="font-medium whitespace-nowrap">{row.route?.alias ?? "none"}</span>
+                  {row.modifierSkipReason
+                    ? <div className="mt-050"><ModifierSkipped reason={row.modifierSkipReason} /></div>
+                    : (row.modifierPipeline === "applied" || row.modifier?.profileId) && <div className="mt-050"><ModifierApplied /></div>}
+                </td>
                 <td className={TABLE_CELL_COMPACT}>{row.provider === null ? "none" : `${row.model ?? "unknown model"} (${row.provider})`}</td>
                 <td className={TABLE_CELL_COMPACT}><Badge tone={OUTCOME_TONE(row.outcome)}>{row.outcome}{row.code && ` (${row.code})`}</Badge></td>
                 <td className={`${TABLE_CELL_COMPACT} tabular-nums`}>{isPart ? `${row.matching} of ${row.attempts}` : row.attempts}</td>

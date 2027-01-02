@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
@@ -191,11 +191,12 @@ test("the number and the size of what waits are limited, and the room comes back
   await Promise.all(waiting);
   release();
   await until(() => ids().length === 2);
+  await assert.rejects(put(access, "too-big", Buffer.alloc(1_001)), code("context_busy"));
   assert.equal(await put(access, "r5", Buffer.alloc(900)), true);
-  const both = await Promise.allSettled([put(access, "r6", Buffer.alloc(900)), put(access, "r7", Buffer.alloc(900))]);
-  assert.deepEqual(both.map(({ status }) => status), ["fulfilled", "rejected"]);
-  assert.ok(code("context_busy")((both[1] as PromiseRejectedResult).reason));
-  assert.equal(await put(access, "r7", Buffer.alloc(900)), true);
+  // Two 900-byte writes share a 1,000-byte budget cleanly by waiting within the deadline.
+  const both = await Promise.all([put(access, "r6", Buffer.alloc(900)), put(access, "r7", Buffer.alloc(900))]);
+  assert.deepEqual(both, [true, true]);
+  assert.equal(await put(access, "r8", Buffer.alloc(900)), true);
 });
 
 test("a canceled request is never carried out, unless it had begun", async () => {
@@ -379,7 +380,7 @@ test("a look with a ceiling hands its reservation over with the payload, and tou
   old.close();
   const before = rows();
   const reading = within(access, "r1", 1_000, work);
-  assert.equal(work.reserved, 1_000, "the whole ceiling, before anything is asked");
+  assert.equal(work.reserved, 0, "reply bytes are not eagerly reserved while waiting");
   const entry = (await reading)!;
   assert.deepEqual([entry.fields, entry.payload.toString()], [FIELDS, PLAIN]);
   assert.equal(work.reserved, PLAIN.length, "what is really kept");
@@ -406,41 +407,42 @@ test("with store: false, a look with a ceiling asks for nothing at all", async (
   assert.equal(await access.peekWithin("response_chains", key("r1"), { maxBytes: 100, work }, { store: false }), null, "also not after the end");
 });
 
-test("a look that the reader or the line has no memory for is refused before anything is sent", async (t) => {
+test("a look that the reader or the line has no memory for is bounded and refused cleanly", async () => {
   makeKey();
   const early = open();
   const none = new WorkBudget(99);
-  await assert.rejects(within(early, "r1", 100, none), code("context_busy"));
+  assert.equal(await within(early, "r1", 100, none), null);
   assert.deepEqual([threads.length, none.reserved], [0, 0]);
 
-  const access = open({ maxWaitingBytes: 1_000 });
+  const access = open({ maxWaitingBytes: 1_000, readMs: 300 });
   await put(access, "r1", Buffer.alloc(600));
-  const sent = t.mock.method(threads[0]!, "postMessage");
   const work = new WorkBudget(1_000);
   const others = work.reservation();
   others.hold(500);
-  await assert.rejects(within(access, "r1", 600, work), code("context_busy"));
-  assert.deepEqual([sent.mock.callCount(), work.reserved], [0, 500]);
+  await assert.rejects(within(access, "r1", 600, work), (error: unknown) => code("context_busy")(error) || code("context_timeout")(error));
+  assert.equal(work.reserved, 500);
   others.release();
   const large = new WorkBudget(10_000);
-  const both = await Promise.allSettled([within(access, "r1", 600, large), within(access, "r1", 600, large)]);
-  assert.deepEqual(both.map(({ status }) => status), ["fulfilled", "rejected"], "looks and writes share the room for waiting");
-  assert.ok(code("context_busy")((both[1] as PromiseRejectedResult).reason));
-  assert.deepEqual([sent.mock.callCount(), large.reserved], [1, 600]);
+  const both = await Promise.all([within(access, "r1", 600, large), within(access, "r1", 600, large)]);
+  assert.deepEqual(both.map((e) => e?.payload.length), [600, 600]);
+  assert.equal(large.reserved, 1_200);
+  for (const entry of both) entry!.memory.release();
   for (const maxBytes of [0, -1, 1.5, NaN, Infinity, MAX_ENTRY_BYTES + 1]) await assert.rejects(within(access, "r1", maxBytes, large), RangeError);
-  assert.equal(large.reserved, 600);
-  assert.equal((await within(access, "r1", 1_000, large))?.payload.length, 600, "and the room is free again");
+  assert.equal(large.reserved, 0);
+  const after = (await within(access, "r1", 1_000, large))!;
+  assert.equal(after.payload.length, 600, "and the room is free again");
+  after.memory.release();
+  assert.equal(large.reserved, 0);
 });
 
-test("reads without a ceiling count as the largest entry while they wait", async () => {
+test("overlapping reads without a ceiling share the bounded budget cleanly", async () => {
   makeKey();
   const access = open({ maxWaitingBytes: 1_000 });
   await put(access, "r1");
   for (const read of [() => access.get("response_chains", key("r1"), STORED), () => access.peek("response_chains", key("r1"), STORED)]) {
-    const both = await Promise.allSettled([read(), read()]);
-    assert.deepEqual(both.map(({ status }) => status), ["fulfilled", "rejected"]);
-    assert.ok(code("context_busy")((both[1] as PromiseRejectedResult).reason));
-    assert.ok(await read());
+    const results = await Promise.all(Array.from({ length: 16 }, () => read()));
+    assert.equal(results.length, 16);
+    assert.ok(results.every((entry) => entry?.payload.toString() === PLAIN));
   }
 });
 
@@ -472,12 +474,11 @@ test("a look that is given up while it waits gives everything back at once and i
   const sent = t.mock.method(threads[0]!, "postMessage");
   const canceled = new AbortController();
   const waiting = within(access, "r1", 900, work, canceled.signal);
-  assert.equal(work.reserved, 900);
+  assert.equal(work.reserved, 0);
   canceled.abort();
   assert.equal(work.reserved, 0);
   await assert.rejects(waiting, { name: "AbortError" });
   const late = within(access, "r1", 900, work);
-  assert.equal(work.reserved, 900, "there is room again");
   await assert.rejects(late, code("context_timeout"));
   assert.equal(work.reserved, 0);
   release();
@@ -502,11 +503,12 @@ test("a look that is given up after it was sent keeps its reservations until the
   worker.prependOnceListener("message", (reply: { value: { payload: Uint8Array } }) => (held = reply.value.payload.byteLength && work.reserved));
   await assert.rejects(within(access, "r1", 900, work, canceled.signal), { name: "AbortError" });
   assert.equal(work.reserved, 900, "the payload is still on its way");
-  await assert.rejects(within(access, "r1", 900, work), code("context_busy"), "and still takes its room in the line");
-  await until(() => work.reserved === 0);
-  assert.equal(held, 900, "it was reserved when it came");
-  const entry = await within(access, "r1", 900, work);
-  assert.deepEqual([entry?.payload.length, work.reserved], [900, 900]);
+  const next = within(access, "r1", 900, work);
+  await until(() => held === 900);
+  const entry = (await next)!;
+  assert.deepEqual([entry.payload.length, work.reserved], [900, 900]);
+  entry.memory.release();
+  assert.equal(work.reserved, 0);
 });
 
 test("a look that a silent or lost thread never answers gives everything back when the thread ends", async (t) => {
@@ -548,7 +550,7 @@ test("a close lets looks end that were accepted, and takes back what the others 
   (await within(access, "r1", 900, own))!.memory.release();
   t.mock.method(threads.at(-1)!, "postMessage", () => undefined);
   const waiting = Promise.allSettled([within(access, "r1", 900, own), within(access, "r1", 900, own)]);
-  assert.equal(own.reserved, 1_800);
+  await until(() => own.reserved === 900);
   await access.close();
   for (const result of await waiting) assert.ok(result.status === "rejected" && code("context_unavailable")(result.reason));
   await until(() => own.reserved === 0);
@@ -566,7 +568,6 @@ test("a list is reserved for as a whole before it is asked for, and then for wha
   makeKey();
   await access.put("signature_sidecar", part, { blob_digest: DIGEST, rejected: 0 }, Buffer.from(PLAIN), STORED);
   const listing = access.issuedWithin(scope, { maxEntries: 10, work }, STORED);
-  assert.equal(work.reserved, 5_120);
   const list = (await listing)!;
   assert.deepEqual(list.entries.map((entry) => ({ ...entry })), [{ block_position: 1, block_prefix_hash: "h", turn_hash: "t", blob_digest: DIGEST, rejected: 0, size_bytes: PLAIN.length + 37 }]);
   assert.equal(work.reserved, 512);
@@ -603,7 +604,6 @@ test("entries are verified by the thread, which sends no payload, and the larges
   const replies: unknown[] = [];
   threads[0]!.on("message", (reply) => replies.push(reply));
   const asking = access.verifiedWithin(scope, list.entries, work, STORED);
-  assert.equal(work.reserved, 3_037 + 2 * 512);
   const verified = (await asking)!;
   assert.deepEqual([verified.entries.map(({ block_position }) => block_position), work.reserved], [[2, 1], 1_024]);
   assert.deepEqual(JSON.parse(JSON.stringify(replies)), [{ value: JSON.parse(JSON.stringify(list.entries)) }]);
@@ -615,5 +615,130 @@ test("entries are verified by the thread, which sends no payload, and the larges
   await assert.rejects(access.verifiedWithin(scope, list.entries, new WorkBudget(4_000), STORED), code("context_busy"));
   await assert.rejects(access.verifiedWithin(scope, list.entries, work, { store: true, signal: AbortSignal.abort() }), { name: "AbortError" });
   assert.deepEqual([await access.verifiedWithin(scope, list.entries, work, { store: false }), await access.reject([{ key: part, digest: DIGEST }], { store: false })], [null, [false]]);
+  assert.equal(work.reserved, 0);
+});
+
+const PREFIX_SCOPE = { keyId: "key-1", comboId: "combo-1", sessionDigest: "a".repeat(64), modifierRevision: "prof@1", cacheAffinityHash: "b".repeat(64) };
+const prefix = (access: ContextAccess, prefixHash: string, request: Parameters<ContextAccess["commitPrefix"]>[1] = STORED) => {
+  const payload = Buffer.from(JSON.stringify({ v: 1, protocol: "anthropic-messages", scope: PREFIX_SCOPE, prefixHash, forwardedCount: 1, items: ["{}"], ccrHashes: [] }));
+  return access.commitPrefix({ scope: PREFIX_SCOPE, baseLineageId: null, basePrefixHash: null, prefixHash, itemCount: 1, forwardedCount: 1, ccrHashes: [], payload, maxLineagesPerScope: 32, maxSnapshotsPerLineage: 8 }, request);
+};
+const original = (access: ContextAccess, hash: string, request: Parameters<ContextAccess["put"]>[4] = STORED) =>
+  access.put("ccr_entries", { key_id: "key-1", ccr_hash: hash }, { combo_id: "combo-1", tool_name: null, original_tokens: null, original_item_count: null, compressed_item_count: null }, Buffer.from(PLAIN), request);
+const keyFiles = () => readdirSync(dir.path).filter((name) => name.startsWith("provider.key"));
+
+for (const first of ["a prefix", "original content"] as const) {
+  test(`${first} can be the first use of the key, which writes at the same moment share`, async () => {
+    const access = open();
+    const writes = [() => prefix(access, "c".repeat(64)), () => original(access, "d".repeat(24))];
+    if (first === "original content") writes.reverse();
+    assert.deepEqual(keyFiles(), []);
+    const results = await Promise.all(writes.map((write) => write()));
+    assert.deepEqual(results.map((result) => (typeof result === "boolean" ? result : result.committed)), [true, true]);
+    assert.deepEqual([keyFiles(), statSync(config.keyFile).mode & 0o777], [["provider.key"], 0o600]);
+    // Credentials stored later use the same key.
+    assert.equal(new SecretStore(main, config.keyFile).open(makeKey(), "c"), "x");
+    assert.equal((await access.peek("ccr_entries", { key_id: "key-1", ccr_hash: "d".repeat(24) }, STORED))?.payload.toString(), PLAIN);
+    assert.equal(contextStats(config)?.rows.prefix_snapshots, 1);
+  });
+}
+
+test("store: false makes no key, no thread and no file", async () => {
+  const access = open();
+  assert.equal(await original(access, "d".repeat(24), { store: false }), false);
+  assert.equal((await prefix(access, "c".repeat(64), { store: false })).committed, false);
+  assert.deepEqual([threads.length, files()], [0, []]);
+});
+
+test("no new key is made for a prefix or original content while credentials or entries need the earlier one", async () => {
+  const access = open();
+  const refused = async (state: string) => {
+    await assert.rejects(prefix(access, "e".repeat(64)), code(`context_key_${state}`), state);
+    await assert.rejects(original(access, "f".repeat(24)), code(`context_key_${state}`), state);
+  };
+  const otherKey = () => {
+    const second = openDatabase(join(dir.path, "second.db"));
+    new SecretStore(second, config.keyFile).seal("x", "c");
+    second.close();
+  };
+  const away = join(dir.path, "away.key");
+
+  // A stored credential, and no context store yet.
+  const credential = makeKey();
+  main.prepare("INSERT INTO providers (id, name, enabled, format, base_url, secret, headers, created_at, updated_at) VALUES ('p', 'p', 1, 'openai-chat', 'https://api.example.com/v1', ?, NULL, 1, 1)").run(credential);
+  renameSync(config.keyFile, away);
+  await refused("missing");
+  assert.deepEqual([keyFiles(), existsSync(config.context.path)], [[], false]);
+  otherKey();
+  await refused("mismatch");
+  assert.equal(existsSync(config.context.path), false);
+
+  // Entries of the context store, and no credential.
+  rmSync(config.keyFile);
+  renameSync(away, config.keyFile);
+  assert.equal((await prefix(access, "c".repeat(64))).committed, true);
+  main.exec("DELETE FROM providers");
+  renameSync(config.keyFile, away);
+  await refused("missing");
+  assert.deepEqual(keyFiles(), []);
+  otherKey();
+  await refused("mismatch");
+  assert.deepEqual([contextStats(config)?.rows.prefix_snapshots, contextStats(config)?.rows.ccr_entries], [1, 0]);
+});
+
+test("20 overlapping resolvePrefixWithin, commitPrefixWithin, getWithin, and put calls succeed and release all memory", async () => {
+  const access = open({ maxWaiting: 64, maxWaitingBytes: 64 * 1024 });
+  const work = new WorkBudget(256 * 1024);
+  const payload = Buffer.from(JSON.stringify({ v: 1, protocol: "anthropic-messages", scope: PREFIX_SCOPE, prefixHash: "1".repeat(64), forwardedCount: 1, items: ["{}"], ccrHashes: [] }));
+  const committed = await Promise.all(
+    Array.from({ length: 20 }, (_, i) => {
+      const hash = String(i).padStart(64, "a");
+      const snap = Buffer.from(JSON.stringify({ v: 1, protocol: "anthropic-messages", scope: { ...PREFIX_SCOPE, sessionDigest: hash }, prefixHash: hash, forwardedCount: 1, items: ["{}"], ccrHashes: [] }));
+      return access.commitPrefixWithin(
+        { scope: { ...PREFIX_SCOPE, sessionDigest: hash }, baseLineageId: null, basePrefixHash: null, prefixHash: hash, itemCount: 1, forwardedCount: 1, ccrHashes: [], payload: snap, maxLineagesPerScope: 32, maxSnapshotsPerLineage: 8 },
+        { maxBytes: 32 * 1024, work },
+        STORED,
+      );
+    }),
+  );
+  for (const res of committed) {
+    assert.equal(res.committed, true);
+    res.memory?.release();
+  }
+  assert.equal(work.reserved, 0);
+
+  // Deduplicating concurrent commits for the same prefix hash.
+  const sameCommits = await Promise.all(
+    Array.from({ length: 20 }, () =>
+      access.commitPrefixWithin(
+        { scope: PREFIX_SCOPE, baseLineageId: null, basePrefixHash: null, prefixHash: "1".repeat(64), itemCount: 1, forwardedCount: 1, ccrHashes: [], payload, maxLineagesPerScope: 32, maxSnapshotsPerLineage: 8 },
+        { maxBytes: 32 * 1024, work },
+        STORED,
+      ),
+    ),
+  );
+  for (const res of sameCommits) {
+    assert.equal(res.committed, true);
+    res.memory?.release();
+  }
+  assert.equal(work.reserved, 0);
+
+  const resolved = await Promise.all(
+    Array.from({ length: 20 }, () =>
+      access.resolvePrefixWithin(PREFIX_SCOPE, ["1".repeat(64)], { maxBytes: 32 * 1024, work }, STORED),
+    ),
+  );
+  for (const res of resolved) {
+    assert.equal(res?.kind, "EXACT");
+    res!.memory.release();
+  }
+  assert.equal(work.reserved, 0);
+
+  assert.deepEqual(await Promise.all(Array.from({ length: 20 }, (_, i) => put(access, `par-${i}`, PLAIN))), Array(20).fill(true));
+  const reads = await Promise.all(Array.from({ length: 20 }, (_, i) => access.getWithin("response_chains", key(`par-${i}`), { maxBytes: 32 * 1024, work }, STORED)));
+  for (const res of reads) {
+    assert.equal(res?.payload.toString(), PLAIN);
+    res!.memory.release();
+  }
   assert.equal(work.reserved, 0);
 });

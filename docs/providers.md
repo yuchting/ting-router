@@ -78,7 +78,7 @@ Redirects are never followed. The proxy address itself is not restricted, becaus
 
 ## Stored credentials
 
-Provider API keys, header values, the proxy credential, and the tokens of [accounts](accounts.md) are encrypted with AES-256-GCM. The key is in a separate file, `provider.key` in the data directory, or the path in `TING_KEY_FILE`. It is created when the first credential is stored, must belong to the server's user, and must not be accessible to others (mode `0600`).
+Provider API keys, header values, the proxy credential, and the tokens of [accounts](accounts.md) are encrypted with AES-256-GCM. The key is in a separate file, `provider.key` in the data directory, or the path in `TING_KEY_FILE`. It is created when it is first needed: when the first credential is stored, or, on a server without one, when a Headroom profile first writes to the [context store](../README.md#context-store) or a Combo first captures a signed `thinking` or encrypted `reasoning` block (never for `store: false`, and never replacing a lost key while credentials or context ciphertext exist). It must belong to the server's user, and must not be accessible to others (mode `0600`).
 
 - **Backups do not contain the key file.** Copy it once and keep it apart from the backups. Whoever has both can read the credentials.
 - To restore on another machine, put the key file in place as well. Backups from before this release restore normally and need no key file.

@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { Config } from "./config.ts";
-import { findContext, openContext, openContextReader, PAYLOAD_TABLES, type PayloadTable } from "./context-format.ts";
+import { CONTEXT, findContext, openContext, openContextSupported, PAYLOAD_TABLES, type PayloadTable } from "./context-format.ts";
 import { transaction } from "./database.ts";
 import { AppError } from "./errors.ts";
 import { keyStateFor, SEAL_BYTES, type SecretStore } from "./secret-store.ts";
@@ -9,6 +10,20 @@ import type { ContextStats } from "../shared/context-types.ts";
 
 /** Limit of one encrypted payload. */
 export const MAX_ENTRY_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Thrown before decrypting or reading a stored payload when its plaintext size
+ * exceeds the caller's tentative reservation but stays within `maxBytes`.
+ */
+export class NeedBytesError extends Error {
+  override name = "NeedBytesError";
+  readonly bytes: number;
+
+  constructor(bytes: number) {
+    super(`Context entry requires ${bytes} bytes.`);
+    this.bytes = bytes;
+  }
+}
 /** The expiry is authenticated, so moving it means encrypting the payload again. Smaller steps are not worth that. */
 const REFRESH_MS = 60 * 60 * 1000;
 /** Limits of one step of the cleanup, so that nobody waits long for the lock. */
@@ -27,6 +42,7 @@ export interface ContextKeys {
   };
   response_chains: { key_id: string; route_id: string; response_id: string };
   prefix_snapshots: { lineage_id: string; turn_seq: number };
+  ccr_entries: { key_id: string; ccr_hash: string };
 }
 
 /** What is stored readably beside the payload. For a part of an answer, all of it is authenticated with the payload. */
@@ -34,6 +50,13 @@ export interface ContextFields {
   signature_sidecar: { blob_digest: string; rejected: 0 | 1 };
   response_chains: { parent_response_id: string | null; turn_count: number };
   prefix_snapshots: { prefix_hash: string; forwarded_count: number };
+  ccr_entries: {
+    combo_id: string;
+    tool_name: string | null;
+    original_tokens: number | null;
+    original_item_count: number | null;
+    compressed_item_count: number | null;
+  };
 }
 
 export interface ContextEntry<Table extends PayloadTable> {
@@ -57,18 +80,63 @@ const KEYS: { [Table in PayloadTable]: readonly (keyof ContextKeys[Table] & stri
   signature_sidecar: ["key_id", "combo_id", "session_digest", "provider_id", "credential_fingerprint", "issued_endpoint_url", "upstream_model", "protocol", "block_position", "block_prefix_hash", "turn_hash"],
   response_chains: ["key_id", "route_id", "response_id"],
   prefix_snapshots: ["lineage_id", "turn_seq"],
+  ccr_entries: ["key_id", "ccr_hash"],
 };
 const SCOPE = ["key_id", "combo_id", "session_digest", "provider_id", "credential_fingerprint", "issued_endpoint_url", "upstream_model", "protocol"] as const satisfies readonly (keyof IssuerScope)[];
 const FIELDS: { [Table in PayloadTable]: readonly (keyof ContextFields[Table] & string)[] } = {
   signature_sidecar: ["blob_digest", "rejected"],
   response_chains: ["parent_response_id", "turn_count"],
   prefix_snapshots: ["prefix_hash", "forwarded_count"],
+  ccr_entries: ["combo_id", "tool_name", "original_tokens", "original_item_count", "compressed_item_count"],
 };
 
 export interface Deleted {
   entries: number;
   /** Of their payloads. */
   bytes: number;
+}
+
+export interface PrefixScope {
+  keyId: string;
+  comboId: string;
+  sessionDigest: string;
+  modifierRevision: string;
+  cacheAffinityHash: string;
+}
+
+export interface ResolvedPrefixRow {
+  kind: "EXACT" | "EXTEND";
+  lineageId: string;
+  turnSeq: number;
+  isHead: boolean;
+  matchedCount: number;
+  prefixHash: string;
+  payload: Buffer;
+}
+
+export interface CommitPrefixInput {
+  scope: PrefixScope;
+  baseLineageId: string | null;
+  basePrefixHash: string | null;
+  prefixHash: string;
+  itemCount: number;
+  forwardedCount: number;
+  ccrHashes: readonly string[];
+  payload: Uint8Array;
+  maxLineagesPerScope: number;
+  maxSnapshotsPerLineage: number;
+  maxBytes?: number;
+  budgetBytes?: number;
+}
+
+export interface CommitPrefixOutcome {
+  committed: boolean;
+  lineageId: string | null;
+  turnSeq: number | null;
+  forked: boolean;
+  deduplicated: boolean;
+  /** Present when `deduplicated` is true: the winning encrypted snapshot's plaintext envelope. */
+  payload?: Buffer;
 }
 
 /**
@@ -86,7 +154,7 @@ export class ContextStore {
   private readonly now: () => number;
   private db: DatabaseSync | null = null;
   /** For peek() only. */
-  private reader: DatabaseSync | null = null;
+  private reader: { db: DatabaseSync; version: number } | null = null;
   private closed = false;
 
   constructor(config: Config, secrets: SecretStore, now: () => number = Date.now) {
@@ -118,6 +186,20 @@ export class ContextStore {
         const present = this.recorded(db, key as SidecarKey);
         if (present === "damaged" || (present?.rejected === 1 && present.blob_digest === (fields as ContextFields["signature_sidecar"]).blob_digest)) return false;
       }
+      if (table === "ccr_entries") {
+        let existing: ReturnType<ContextStore["find"]> = null;
+        try {
+          existing = this.find(db, "ccr_entries", key as ContextKeys["ccr_entries"], now);
+        } catch (error) {
+          if (error instanceof AppError) return false;
+          throw error;
+        }
+        if (existing) {
+          if (!existing.payload.equals(payload)) return false;
+          db.prepare("UPDATE ccr_entries SET last_used_at = ?, expires_at = ?, payload_enc = ? WHERE rowid = ?").run(now, expiresAt, sealed, existing.id);
+          return true;
+        }
+      }
       const identity = KEYS[table].map((name) => key[name] as SQLInputValue);
       db.prepare(`DELETE FROM ${table} WHERE ${matching(table)}`).run(...identity);
       const lineage = lineageOf(table, key);
@@ -135,11 +217,14 @@ export class ContextStore {
   }
 
   /** Null if there is no such entry, or it has expired. Fails if it cannot be decrypted. */
-  get<Table extends PayloadTable>(table: Table, key: ContextKeys[Table]): ContextEntry<Table> | null {
+  get<Table extends PayloadTable>(table: Table, key: ContextKeys[Table], maxBytes = MAX_ENTRY_BYTES, budgetBytes = Infinity): ContextEntry<Table> | null {
     if (!this.db && !this.closed && !findContext(this.config)) return null;
     const db = this.open();
     return transaction(db, () => {
       const now = this.now();
+      const plainBytes = sizeOf(db, table, key, now);
+      if (plainBytes > maxBytes) throw new AppError(503, "context_too_large", "The entry is larger than its reader allows.");
+      if (plainBytes > budgetBytes) throw new NeedBytesError(plainBytes);
       const found = this.find(db, table, key, now);
       if (!found) return null;
       const { id, owner, fields, payload } = found;
@@ -160,20 +245,254 @@ export class ContextStore {
    * order and its expiry. The connection cannot write, and waits for no writer.
    * Fails if the payload has more than maxBytes, without reading or decrypting it.
    */
-  peek<Table extends PayloadTable>(table: Table, key: ContextKeys[Table], maxBytes = Infinity): ContextEntry<Table> | null {
+  peek<Table extends PayloadTable>(table: Table, key: ContextKeys[Table], maxBytes = Infinity, budgetBytes = Infinity): ContextEntry<Table> | null {
     if (this.closed) throw unavailable("The context store is closed.");
-    const db = (this.reader ??= openContextReader(this.config));
-    if (!db) return null;
+    const opened = this.openReader(table === "ccr_entries" ? 2 : 1);
+    if (!opened) return null;
+    if (table === "ccr_entries" && opened.version < 2) return null;
+    const { db } = opened;
     // An entry, its size and its lineage have to be of the same moment.
     db.exec("BEGIN");
     try {
       const now = this.now();
-      if (sizeOf(db, table, key, now) > maxBytes) throw new AppError(503, "context_too_large", "The entry is larger than its reader allows.");
+      const plainBytes = sizeOf(db, table, key, now);
+      if (plainBytes > maxBytes) throw new AppError(503, "context_too_large", "The entry is larger than its reader allows.");
+      if (plainBytes > budgetBytes) throw new NeedBytesError(plainBytes);
       const found = this.find(db, table, key, now);
       return found && { fields: found.fields, payload: found.payload };
     } finally {
       db.exec("ROLLBACK");
     }
+  }
+
+  /**
+   * Refreshes live CCR entries referenced by a committed or replayed prefix
+   * snapshot, extending their expiry at least to `minExpiresAt` (or `now + ttlMs`).
+   * Missing, expired, or tampered entries are skipped without throwing.
+   */
+  refreshCcr(keyId: string, hashes: readonly string[], minExpiresAt = 0): number {
+    if (hashes.length === 0) return 0;
+    if (!this.db && !this.closed && !findContext(this.config)) return 0;
+    const db = this.open();
+    return transaction(db, () => this.refreshCcrInTx(db, keyId, hashes, this.now(), minExpiresAt));
+  }
+
+  /**
+   * Resolves the best matching live prefix snapshot in `scope` against the
+   * ordered cumulative `itemHashes` chain. Refreshes snapshot, lineage, and
+   * referenced CCR entry expiries atomically in one transaction.
+   */
+  resolvePrefix(scopeKey: PrefixScope, itemHashes: readonly string[], maxBytes = MAX_ENTRY_BYTES, budgetBytes = Infinity): ResolvedPrefixRow | null {
+    if (itemHashes.length === 0) return null;
+    if (!this.db && !this.closed && !findContext(this.config)) return null;
+    const db = this.open();
+    return transaction(db, () => {
+      const now = this.now();
+      const hashToCount = new Map<string, number>();
+      itemHashes.forEach((hash, index) => hashToCount.set(hash, index + 1));
+
+      const candidates = db.prepare(`
+        SELECT s.rowid AS id, s.lineage_id, s.turn_seq, s.prefix_hash, s.forwarded_count, s.size_bytes, s.last_used_at, s.expires_at,
+               l.head_hash, l.last_used_at AS lineage_last_used_at
+        FROM prefix_snapshots s
+        JOIN prefix_lineages l ON l.lineage_id = s.lineage_id
+        WHERE l.key_id = ? AND l.combo_id = ? AND l.session_digest = ? AND l.modifier_revision = ? AND l.cache_affinity_hash = ?
+          AND l.expires_at > ? AND s.expires_at > ?
+      `).all(
+        scopeKey.keyId, scopeKey.comboId, scopeKey.sessionDigest, scopeKey.modifierRevision, scopeKey.cacheAffinityHash,
+        now, now,
+      ) as {
+        id: SQLInputValue; lineage_id: string; turn_seq: number; prefix_hash: string; forwarded_count: number;
+        size_bytes: number; last_used_at: number; expires_at: number; head_hash: string; lineage_last_used_at: number;
+      }[];
+
+      let best: { row: (typeof candidates)[number]; matchedCount: number; isExact: boolean } | null = null;
+      for (const row of candidates) {
+        const matchedCount = hashToCount.get(row.prefix_hash);
+        if (matchedCount === undefined) continue;
+        const isExact = matchedCount === itemHashes.length;
+        if (!best
+          || (isExact && !best.isExact)
+          || (isExact === best.isExact && matchedCount > best.matchedCount)
+          || (isExact === best.isExact && matchedCount === best.matchedCount && Number(row.last_used_at) > Number(best.row.last_used_at))
+          || (isExact === best.isExact && matchedCount === best.matchedCount && Number(row.last_used_at) === Number(best.row.last_used_at) && Number(row.lineage_last_used_at) > Number(best.row.lineage_last_used_at))
+          || (isExact === best.isExact && matchedCount === best.matchedCount && Number(row.last_used_at) === Number(best.row.last_used_at) && Number(row.lineage_last_used_at) === Number(best.row.lineage_last_used_at) && Number(row.turn_seq) > Number(best.row.turn_seq))) {
+          best = { row, matchedCount, isExact };
+        }
+      }
+      if (!best) return null;
+
+      const { row, matchedCount, isExact } = best;
+      const plainBytes = Math.max(0, Number(row.size_bytes) - SEAL_BYTES);
+      if (plainBytes > maxBytes) {
+        throw new AppError(503, "context_too_large", "The entry is larger than its reader allows.");
+      }
+      if (plainBytes > budgetBytes) {
+        throw new NeedBytesError(plainBytes);
+      }
+
+      const key: ContextKeys["prefix_snapshots"] = { lineage_id: row.lineage_id, turn_seq: Number(row.turn_seq) };
+      const found = this.find(db, "prefix_snapshots", key, now);
+      if (!found) return null;
+
+      const ccrHashes = verifyPrefixEnvelope(found.payload, scopeKey, row.prefix_hash, Number(row.forwarded_count));
+      const newExpiresAt = now + this.config.context.ttlMs;
+      const refreshStep = Math.min(REFRESH_MS, Math.floor(this.config.context.ttlMs / 4));
+      let effectiveExpiresAt = found.expiresAt;
+      if (Math.abs(newExpiresAt - found.expiresAt) >= refreshStep) {
+        const sealed = this.seal(db, found.payload, scope("prefix_snapshots", key, scopeKey.keyId, newExpiresAt, found.fields as ContextFields["prefix_snapshots"]));
+        db.prepare("UPDATE prefix_snapshots SET last_used_at = ?, expires_at = ?, payload_enc = ? WHERE rowid = ?").run(now, newExpiresAt, sealed, found.id);
+        effectiveExpiresAt = newExpiresAt;
+      } else {
+        db.prepare("UPDATE prefix_snapshots SET last_used_at = ? WHERE rowid = ?").run(now, found.id);
+      }
+      extend(db, row.lineage_id, now, effectiveExpiresAt);
+      this.refreshCcrInTx(db, scopeKey.keyId, ccrHashes, now, effectiveExpiresAt);
+
+      return {
+        kind: isExact ? "EXACT" : "EXTEND",
+        lineageId: row.lineage_id,
+        turnSeq: Number(row.turn_seq),
+        isHead: row.head_hash === row.prefix_hash,
+        matchedCount,
+        prefixHash: row.prefix_hash,
+        payload: found.payload,
+      };
+    });
+  }
+
+  /**
+   * Commits a forwarded prefix snapshot atomically using compare-and-swap on
+   * `(baseLineageId, basePrefixHash)`. Deduplicates identical concurrent retries,
+   * forks a new lineage when the base moved ahead or is a non-head snapshot,
+   * enforces per-scope lineage and per-lineage rolling snapshot caps, and
+   * refreshes referenced CCR entry expiries.
+   */
+  commitPrefix(input: CommitPrefixInput): CommitPrefixOutcome {
+    const { maxBytes, ttlMs } = this.config.context;
+    const { scope: scopeKey, baseLineageId, basePrefixHash, prefixHash, itemCount, forwardedCount, ccrHashes, payload, maxLineagesPerScope, maxSnapshotsPerLineage } = input;
+    if (prefixHash === "" || !isStorable(this.config, payload.byteLength)) {
+      return { committed: false, lineageId: null, turnSeq: null, forked: false, deduplicated: false };
+    }
+    const size = payload.byteLength + SEAL_BYTES;
+    const db = this.open();
+    return transaction(db, () => {
+      const now = this.now();
+      const expiresAt = now + ttlMs;
+      // Check key state before mutating anything, without encrypting the payload twice.
+      this.assertKeyReady(db);
+
+      // Deduplicate retries for the same raw prefix hash within the same scope.
+      const maxReadBytes = input.maxBytes ?? MAX_ENTRY_BYTES;
+      const dup = db.prepare(`
+        SELECT s.rowid AS id, s.lineage_id, s.turn_seq, s.forwarded_count, s.size_bytes, s.expires_at
+        FROM prefix_snapshots s
+        JOIN prefix_lineages l ON l.lineage_id = s.lineage_id
+        WHERE l.key_id = ? AND l.combo_id = ? AND l.session_digest = ? AND l.modifier_revision = ? AND l.cache_affinity_hash = ?
+          AND l.expires_at > ? AND s.expires_at > ? AND s.prefix_hash = ?
+        ORDER BY (CASE WHEN l.lineage_id = ? THEN 0 ELSE 1 END), s.last_used_at DESC, s.turn_seq DESC
+        LIMIT 1
+      `).get(
+        scopeKey.keyId, scopeKey.comboId, scopeKey.sessionDigest, scopeKey.modifierRevision, scopeKey.cacheAffinityHash,
+        now, now, prefixHash, baseLineageId ?? "",
+      ) as { id: SQLInputValue; lineage_id: string; turn_seq: number; forwarded_count: number; size_bytes: number; expires_at: number } | undefined;
+
+      if (dup) {
+        const plainBytes = Math.max(0, Number(dup.size_bytes) - SEAL_BYTES);
+        if (plainBytes > maxReadBytes) {
+          throw new AppError(503, "context_too_large", "The entry is larger than its reader allows.");
+        }
+        if (input.budgetBytes !== undefined && plainBytes > input.budgetBytes) {
+          throw new NeedBytesError(plainBytes);
+        }
+        const snapKey: ContextKeys["prefix_snapshots"] = { lineage_id: dup.lineage_id, turn_seq: Number(dup.turn_seq) };
+        const found = this.find(db, "prefix_snapshots", snapKey, now);
+        if (found) {
+          const winningCcrHashes = verifyPrefixEnvelope(found.payload, scopeKey, prefixHash, Number(dup.forwarded_count));
+          const refreshStep = Math.min(REFRESH_MS, Math.floor(ttlMs / 4));
+          let effectiveExpiresAt = found.expiresAt;
+          if (Math.abs(expiresAt - found.expiresAt) >= refreshStep) {
+            const reSealed = this.seal(db, found.payload, scope("prefix_snapshots", snapKey, scopeKey.keyId, expiresAt, found.fields as ContextFields["prefix_snapshots"]));
+            db.prepare("UPDATE prefix_snapshots SET last_used_at = ?, expires_at = ?, payload_enc = ? WHERE rowid = ?").run(now, expiresAt, reSealed, found.id);
+            effectiveExpiresAt = expiresAt;
+          } else {
+            db.prepare("UPDATE prefix_snapshots SET last_used_at = ? WHERE rowid = ?").run(now, found.id);
+          }
+          extend(db, dup.lineage_id, now, effectiveExpiresAt);
+          this.refreshCcrInTx(db, scopeKey.keyId, winningCcrHashes, now, effectiveExpiresAt);
+          return { committed: true, lineageId: dup.lineage_id, turnSeq: Number(dup.turn_seq), forked: false, deduplicated: true, payload: found.payload };
+        }
+      }
+
+      // Check compare-and-swap on the base lineage.
+      let targetLineageId: string | null = null;
+      let forked = false;
+      if (baseLineageId !== null && basePrefixHash !== null) {
+        const base = db.prepare(`
+          SELECT head_hash FROM prefix_lineages
+          WHERE lineage_id = ? AND key_id = ? AND combo_id = ? AND session_digest = ? AND modifier_revision = ? AND cache_affinity_hash = ? AND expires_at > ?
+        `).get(
+          baseLineageId, scopeKey.keyId, scopeKey.comboId, scopeKey.sessionDigest, scopeKey.modifierRevision, scopeKey.cacheAffinityHash, now,
+        ) as { head_hash: string } | undefined;
+        if (base && base.head_hash === basePrefixHash) {
+          targetLineageId = baseLineageId;
+        } else {
+          forked = true;
+        }
+      }
+
+      let turnSeq: number;
+      if (targetLineageId !== null) {
+        turnSeq = Number(db.prepare("SELECT coalesce(max(turn_seq), 0) + 1 AS next FROM prefix_snapshots WHERE lineage_id = ?").get(targetLineageId)!.next);
+        const keep = Math.max(0, maxSnapshotsPerLineage - 1);
+        const existingSnaps = db.prepare("SELECT rowid AS id FROM prefix_snapshots WHERE lineage_id = ? ORDER BY turn_seq DESC").all(targetLineageId) as { id: SQLInputValue }[];
+        const removeSnap = db.prepare("DELETE FROM prefix_snapshots WHERE rowid = ?");
+        for (const old of existingSnaps.slice(keep)) removeSnap.run(old.id);
+        db.prepare("UPDATE prefix_lineages SET head_hash = ?, item_count = ?, last_used_at = ?, expires_at = max(expires_at, ?) WHERE lineage_id = ?")
+          .run(prefixHash, itemCount, now, expiresAt, targetLineageId);
+      } else {
+        // Enforce per-(key, combo, session, modifier_revision) lineage cap (LRU eviction).
+        db.prepare(`
+          DELETE FROM prefix_lineages
+          WHERE key_id = ? AND combo_id = ? AND session_digest = ? AND modifier_revision = ? AND expires_at <= ?
+        `).run(scopeKey.keyId, scopeKey.comboId, scopeKey.sessionDigest, scopeKey.modifierRevision, now);
+        const liveCount = () => Number(db.prepare(`
+          SELECT count(*) AS n FROM prefix_lineages
+          WHERE key_id = ? AND combo_id = ? AND session_digest = ? AND modifier_revision = ?
+        `).get(scopeKey.keyId, scopeKey.comboId, scopeKey.sessionDigest, scopeKey.modifierRevision)!.n);
+        const removeOldest = db.prepare(`
+          DELETE FROM prefix_lineages WHERE lineage_id = (
+            SELECT lineage_id FROM prefix_lineages
+            WHERE key_id = ? AND combo_id = ? AND session_digest = ? AND modifier_revision = ?
+            ORDER BY last_used_at ASC, rowid ASC LIMIT 1
+          )
+        `);
+        while (liveCount() >= Math.max(1, maxLineagesPerScope)) {
+          removeOldest.run(scopeKey.keyId, scopeKey.comboId, scopeKey.sessionDigest, scopeKey.modifierRevision);
+        }
+        targetLineageId = randomUUID();
+        turnSeq = 1;
+        db.prepare(`
+          INSERT INTO prefix_lineages (lineage_id, key_id, combo_id, session_digest, modifier_revision, cache_affinity_hash, head_hash, item_count, created_at, last_used_at, expires_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          targetLineageId, scopeKey.keyId, scopeKey.comboId, scopeKey.sessionDigest, scopeKey.modifierRevision, scopeKey.cacheAffinityHash,
+          prefixHash, itemCount, now, now, expiresAt,
+        );
+      }
+
+      const snapKey: ContextKeys["prefix_snapshots"] = { lineage_id: targetLineageId, turn_seq: turnSeq };
+      const snapFields: ContextFields["prefix_snapshots"] = { prefix_hash: prefixHash, forwarded_count: forwardedCount };
+      const finalSealed = this.seal(db, payload, scope("prefix_snapshots", snapKey, scopeKey.keyId, expiresAt, snapFields));
+      evict(db, maxBytes - size, Infinity, targetLineageId);
+      db.prepare(`
+        INSERT INTO prefix_snapshots (lineage_id, turn_seq, prefix_hash, forwarded_count, size_bytes, last_used_at, expires_at, payload_enc)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(targetLineageId, turnSeq, prefixHash, forwardedCount, size, now, expiresAt, finalSealed);
+      extend(db, targetLineageId, now, expiresAt);
+      this.refreshCcrInTx(db, scopeKey.keyId, ccrHashes, now, expiresAt);
+      return { committed: true, lineageId: targetLineageId, turnSeq, forked, deduplicated: false };
+    });
   }
 
   /**
@@ -183,10 +502,10 @@ export class ContextStore {
    */
   issued(scope: IssuerScope, limit: number): IssuedEntry[] {
     if (this.closed) throw unavailable("The context store is closed.");
-    const db = (this.reader ??= openContextReader(this.config));
-    if (!db) return [];
+    const opened = this.openReader(1);
+    if (!opened) return [];
     // With the plus sign, SQLite searches for the scope instead of walking through all entries from the newest one on.
-    return db
+    return opened.db
       .prepare(`SELECT block_position, block_prefix_hash, turn_hash, blob_digest, rejected, size_bytes FROM signature_sidecar WHERE ${SCOPE.map((name) => `${name} = ?`).join(" AND ")} AND expires_at > ? ORDER BY +rowid DESC LIMIT ?`)
       .all(...SCOPE.map((name) => scope[name]), this.now(), limit) as unknown as IssuedEntry[];
   }
@@ -199,9 +518,9 @@ export class ContextStore {
    */
   verified(issuer: IssuerScope, entries: readonly IssuedEntry[]): IssuedEntry[] {
     if (this.closed) throw unavailable("The context store is closed.");
-    const db = (this.reader ??= openContextReader(this.config));
-    if (!db) return [];
-    const present = db.prepare(`SELECT expires_at, payload_enc FROM signature_sidecar WHERE ${matching("signature_sidecar")} AND expires_at > ? AND blob_digest = ? AND rejected = 0 AND length(payload_enc) = ?`);
+    const opened = this.openReader(1);
+    if (!opened) return [];
+    const present = opened.db.prepare(`SELECT expires_at, payload_enc FROM signature_sidecar WHERE ${matching("signature_sidecar")} AND expires_at > ? AND blob_digest = ? AND rejected = 0 AND length(payload_enc) = ?`);
     const open = this.secrets.opener();
     const now = this.now();
     return entries.filter(({ block_position, block_prefix_hash, turn_hash, blob_digest, size_bytes }) => {
@@ -246,10 +565,46 @@ export class ContextStore {
 
   close(): void {
     this.closed = true;
-    this.reader?.close();
+    this.reader?.db.close();
     this.reader = null;
     this.db?.close();
     this.db = null;
+  }
+
+  private openReader(minVersion: number): { db: DatabaseSync; version: number } | null {
+    if (this.reader && this.reader.version < minVersion && this.reader.version < CONTEXT.migrations.length) {
+      this.reader.db.close();
+      this.reader = null;
+    }
+    return (this.reader ??= openContextSupported(this.config));
+  }
+
+  private refreshCcrInTx(db: DatabaseSync, keyId: string, hashes: readonly string[], now: number, minExpiresAt: number): number {
+    if (hashes.length === 0) return 0;
+    const refreshStep = Math.min(REFRESH_MS, Math.floor(this.config.context.ttlMs / 4));
+    const unique = new Set(hashes);
+    let refreshed = 0;
+    for (const hash of unique) {
+      if (hash === "") continue;
+      const key = { key_id: keyId, ccr_hash: hash };
+      let found: ReturnType<ContextStore["find"]> = null;
+      try {
+        found = this.find(db, "ccr_entries", key, now);
+      } catch (error) {
+        if (error instanceof AppError) continue;
+        throw error;
+      }
+      if (!found) continue;
+      const targetExpiry = Math.max(now + this.config.context.ttlMs, minExpiresAt);
+      if (found.expiresAt < minExpiresAt || Math.abs(targetExpiry - found.expiresAt) >= refreshStep) {
+        const sealed = this.seal(db, found.payload, scope("ccr_entries", key, keyId, targetExpiry, found.fields as ContextFields["ccr_entries"]));
+        db.prepare("UPDATE ccr_entries SET last_used_at = ?, expires_at = ?, payload_enc = ? WHERE rowid = ?").run(now, targetExpiry, sealed, found.id);
+      } else {
+        db.prepare("UPDATE ccr_entries SET last_used_at = ? WHERE rowid = ?").run(now, found.id);
+      }
+      refreshed += 1;
+    }
+    return refreshed;
   }
 
   /** What is authentic about an entry, also if it has expired. */
@@ -290,11 +645,22 @@ export class ContextStore {
     return (this.db ??= openContext(this.config));
   }
 
+  private assertKeyReady(db: DatabaseSync): void {
+    const sealedWith = keyIdOf(db);
+    if (sealedWith !== null) {
+      const state = keyStateFor(this.config.keyFile, sealedWith);
+      if (state !== "ready") throw new AppError(503, `context_key_${state}`, `The provider key file is ${state === "mismatch" ? "another one" : state}, but the context store holds entries encrypted with the original. Put the original file back, or purge the context store.`);
+      return;
+    }
+    const secretState = this.secrets.state();
+    if (secretState === "missing" || secretState === "mismatch" || secretState === "unusable") {
+      throw new AppError(409, `secret_key_${secretState}`, "The provider key file cannot be used.");
+    }
+  }
+
   /** The state of the stored credentials is checked by the secret store, that of the entries here. */
   private seal(db: DatabaseSync, payload: Uint8Array, context: string): Buffer {
-    const sealedWith = keyIdOf(db);
-    const state = sealedWith === null ? "ready" : keyStateFor(this.config.keyFile, sealedWith);
-    if (state !== "ready") throw new AppError(503, `context_key_${state}`, `The provider key file is ${state === "mismatch" ? "another one" : state}, but the context store holds entries encrypted with the original. Put the original file back, or purge the context store.`);
+    this.assertKeyReady(db);
     return this.secrets.seal(payload, context);
   }
 
@@ -315,6 +681,40 @@ export function isStorable({ context: { maxBytes } }: Config, bytes: number): bo
 
 function unavailable(message: string): AppError {
   return new AppError(503, "context_unavailable", message);
+}
+
+function verifyPrefixEnvelope(payload: Buffer, expectedScope: PrefixScope, expectedPrefixHash: string, expectedForwardedCount: number): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload.toString("utf8"));
+  } catch {
+    throw unavailable("A prefix snapshot could not be parsed.");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw unavailable("A prefix snapshot is malformed.");
+  }
+  const env = parsed as Record<string, unknown>;
+  const scope = env.scope as Record<string, unknown> | undefined;
+  const scopeOk = scope !== null && typeof scope === "object" && !Array.isArray(scope)
+    && scope.keyId === expectedScope.keyId
+    && scope.comboId === expectedScope.comboId
+    && scope.sessionDigest === expectedScope.sessionDigest
+    && scope.modifierRevision === expectedScope.modifierRevision
+    && scope.cacheAffinityHash === expectedScope.cacheAffinityHash;
+  if (
+    env.v !== 1
+    || !scopeOk
+    || env.prefixHash !== expectedPrefixHash
+    || env.forwardedCount !== expectedForwardedCount
+    || !Array.isArray(env.items)
+    || env.items.length !== expectedForwardedCount
+    || !env.items.every((item) => typeof item === "string")
+    || !Array.isArray(env.ccrHashes)
+    || !env.ccrHashes.every((hash) => typeof hash === "string")
+  ) {
+    throw unavailable("A prefix snapshot failed integrity verification.");
+  }
+  return env.ccrHashes as string[];
 }
 
 function keyIdOf(db: DatabaseSync): string | null {
@@ -453,19 +853,28 @@ export function purgeContext(config: Config, until: number): Deleted | null {
 
 /** Counts only: no payload is read, and nothing is changed. Null if there is no store. */
 export function contextStats(config: Config, now = Date.now()): ContextStats | null {
-  const db = openContextReader(config);
-  if (!db) return null;
+  const opened = openContextSupported(config);
+  if (!opened) return null;
+  const { db, version } = opened;
   try {
     // One consistent state for all numbers.
     db.exec("BEGIN");
     const count = (sql: string, ...values: number[]) => Number(db.prepare(`SELECT count(*) AS total FROM ${sql}`).get(...values)?.total);
     const tables = [...PAYLOAD_TABLES, "prefix_lineages"] as const;
+    const presentTables = version >= 2 ? tables : tables.filter((table) => table !== "ccr_entries");
     const { path } = config.context;
     return {
       payloadBytes: totalBytes(db),
       fileBytes: [path, `${path}-wal`].reduce((sum, file) => sum + (statSync(file, { throwIfNoEntry: false })?.size ?? 0), 0),
-      rows: Object.fromEntries(tables.map((table) => [table, count(table)])) as ContextStats["rows"],
-      expired: tables.reduce((sum, table) => sum + count(`${table} WHERE expires_at <= ?`, now), 0),
+      rows: {
+        signature_sidecar: 0,
+        response_chains: 0,
+        prefix_snapshots: 0,
+        prefix_lineages: 0,
+        ccr_entries: 0,
+        ...Object.fromEntries(presentTables.map((table) => [table, count(table)])),
+      } as ContextStats["rows"],
+      expired: presentTables.reduce((sum, table) => sum + count(`${table} WHERE expires_at <= ?`, now), 0),
       key: keyStateFor(config.keyFile, keyIdOf(db)),
     };
   } finally {

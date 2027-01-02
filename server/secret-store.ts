@@ -104,12 +104,27 @@ export class SecretStore {
     };
   }
 
+  /** True only when no key file exists and nothing in this database or elsewhere requires an earlier key. */
+  canCreateKey(): boolean {
+    return this.state() === "unused" && !(this.mayBeNeededElsewhere() && readKey(this.keyFile) === "missing");
+  }
+
   /**
    * A key for another purpose than sealing, from which the stored one cannot be
-   * found out. Null if the key file is missing or unusable: none is created for
-   * this. The database is not asked whether its credentials fit the key.
+   * found out. Null if the key file is missing or unusable: none is created
+   * unless `createIfUnused` is true, and even then only under the same
+   * fail-closed rules as `seal()` (never replacing a lost key while credentials
+   * or context ciphertext exist).
    */
-  deriveKey(purpose: string): Buffer | null {
+  deriveKey(purpose: string, options?: { createIfUnused?: boolean }): Buffer | null {
+    if (options?.createIfUnused) {
+      const state = this.state();
+      if (state === "missing" || state === "mismatch" || state === "unusable") return null;
+      if (state === "unused") {
+        if (this.mayBeNeededElsewhere() && readKey(this.keyFile) === "missing") return null;
+        this.createKey();
+      }
+    }
     const key = readKey(this.keyFile);
     return typeof key === "string" ? null : Buffer.from(hkdfSync("sha256", key, "", `ting-router ${purpose}`, 32));
   }

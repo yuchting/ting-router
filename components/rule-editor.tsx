@@ -1,10 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { MODIFIER_LIMITS, type RuleDescriptor } from "../shared/combo-types.ts";
+import { useEffect, useId, useState } from "react";
+import { MODIFIER_LIMITS, type RuleDescriptor, type RuleInfo } from "../shared/combo-types.ts";
 import type { PromptPack, PromptPackVersion } from "../shared/prompt-pack-types.ts";
-import { Button, ErrorText, LINK, Select, TextArea } from "./ui.tsx";
+import { HEADROOM_COMPRESS_DEFAULTS, HEADROOM_COMPRESS_LIMITS, HEADROOM_MODE_DESCRIPTIONS } from "../shared/sidecar-types.ts";
+import { Button, ErrorText, Field, LINK, Select, TextArea } from "./ui.tsx";
 import { request } from "./use-request.ts";
+
+const HEADROOM_RULE = { type: "headroom-compress", version: 1 } as const;
+const isHeadroom = ({ type, version }: Pick<RuleDescriptor, "type" | "version">) => type === HEADROOM_RULE.type && version === HEADROOM_RULE.version;
 
 /** The pack that a rule adds, or null for any other rule. Without a version, saving takes the active one. */
 export function packOf({ type, version, options }: RuleDescriptor): { slug: string; version: number | null } | null {
@@ -32,10 +36,10 @@ function readRules(text: string): RuleDescriptor[] | null {
 
 /**
  * The rules of a profile. The JSON text is what counts and what is saved; the
- * list above it only reads and writes that text, and knows prompt packs. So a
- * rule that this page does not know can be edited too.
+ * list above it reads and writes that text. A rule that this page does not
+ * know can still be edited as JSON.
  */
-export function RuleEditor({ text, onChange }: { text: string; onChange(text: string): void }) {
+export function RuleEditor({ text, available, onChange }: { text: string; available: readonly RuleInfo[]; onChange(text: string): void }) {
   const [packs, setPacks] = useState<PromptPack[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [next, setNext] = useState("");
@@ -93,6 +97,11 @@ export function RuleEditor({ text, onChange }: { text: string; onChange(text: st
           </Button>
         </div>
         <p className="text-body-sm text-ink-subtle">Texts and versions are under <a className={LINK} href="./modifiers#prompt-packs">Prompt packs</a>.</p>
+        {available.some(isHeadroom) && !rules?.some(isHeadroom) && (
+          <Button quiet disabled={rules === null || rules.length >= MODIFIER_LIMITS.rules} onClick={() => write([...rules!, { ...HEADROOM_RULE, options: {} }])}>
+            Add Headroom compression
+          </Button>
+        )}
       </fieldset>
       <TextArea label="Rules, as a JSON list" name="rules" rows={8} spellCheck={false} value={text} onChange={(event) => onChange(event.target.value)} />
     </>
@@ -181,9 +190,9 @@ function PackRuleRow({
               </Select>
             </div>
           ) : (
-            <p className="flex min-h-control-md items-center gap-075">
+            <p className="flex min-h-control-md flex-wrap items-center gap-075">
               <code className="break-all">{name}</code>
-              <span className="text-body-sm text-ink-subtle">Edit it as JSON below.</span>
+              {isHeadroom(rule) ? <span className="text-body-sm text-ink-subtle">Version {rule.version}</span> : <span className="text-body-sm text-ink-subtle">Edit it as JSON below.</span>}
             </p>
           )}
         </div>
@@ -194,6 +203,7 @@ function PackRuleRow({
           <Button quiet size="sm" aria-label={`Remove rule ${position + 1}, ${name}`} onClick={onRemove}>Remove</Button>
         </div>
       </div>
+      {isHeadroom(rule) && <HeadroomOptions rule={rule} onChange={onChange} />}
       {(showActiveNote || versionError) && (
         <div className="space-y-050 sm:pl-400">
           {showActiveNote && pack && (
@@ -203,5 +213,60 @@ function PackRuleRow({
         </div>
       )}
     </li>
+  );
+}
+
+function HeadroomOptions({ rule, onChange }: { rule: RuleDescriptor; onChange(rule: RuleDescriptor): void }) {
+  const id = useId();
+  const options = rule.options ?? {};
+  const {
+    mode = HEADROOM_COMPRESS_DEFAULTS.mode,
+    timeoutMs = HEADROOM_COMPRESS_DEFAULTS.timeoutMs,
+    minLiveBytes = HEADROOM_COMPRESS_DEFAULTS.minLiveBytes,
+    allowFailOpenOnSidecarError = HEADROOM_COMPRESS_DEFAULTS.allowFailOpenOnSidecarError,
+  } = options;
+  const selected = HEADROOM_MODE_DESCRIPTIONS.find((entry) => entry.mode === mode);
+  const change = (key: string, value: string | number | boolean) => onChange({ ...rule, options: { ...options, [key]: value } });
+  return (
+    <div className="space-y-150 p-100 sm:pl-400">
+      <Select label="Compression mode" value={selected?.mode ?? ""} required aria-describedby={`${id}-mode`} onChange={(event) => change("mode", event.currentTarget.value)}>
+        {!selected && <option value="">Choose a supported mode</option>}
+        {HEADROOM_MODE_DESCRIPTIONS.map((entry) => <option key={entry.mode} value={entry.mode}>{entry.label}</option>)}
+      </Select>
+      <div id={`${id}-mode`} className="space-y-050 text-body-sm text-ink-subtle">
+        {HEADROOM_MODE_DESCRIPTIONS.filter((entry) => entry.recommended || entry.mode === HEADROOM_COMPRESS_DEFAULTS.mode).map((entry) => (
+          <p key={entry.mode}>
+            <strong className="font-medium text-ink">{entry.label}</strong> is the {entry.recommended ? "recommended " : ""}{entry.mode === HEADROOM_COMPRESS_DEFAULTS.mode ? "default" : "mode"}.
+          </p>
+        ))}
+        {selected && (
+          <dl className="space-y-050">
+            {[["Keeps", selected.keeps], ["Loses", selected.loses], ["Saves", selected.saves]].map(([label, description]) => (
+              <div key={label}>
+                <dt className="inline font-medium text-ink">{label}: </dt>
+                <dd className="inline">{description}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+        <p>Every mode requires <code className="text-body-sm">ting-router-mcp</code>, even when no retrieval guide is injected.</p>
+      </div>
+      <div className="grid grid-cols-1 gap-100 sm:grid-cols-2">
+        <Field label="Timeout (ms)" type="number" required min={HEADROOM_COMPRESS_LIMITS.minTimeoutMs} max={HEADROOM_COMPRESS_LIMITS.maxTimeoutMs} value={typeof timeoutMs === "number" ? timeoutMs : ""} onChange={(event) => change("timeoutMs", event.currentTarget.valueAsNumber)} />
+        <div className="min-w-0 space-y-050">
+          <Field label="Minimum live bytes" type="number" required min={HEADROOM_COMPRESS_LIMITS.minLiveBytes} max={HEADROOM_COMPRESS_LIMITS.maxLiveBytes} value={typeof minLiveBytes === "number" ? minLiveBytes : ""} aria-describedby={`${id}-threshold`} onChange={(event) => change("minLiveBytes", event.currentTarget.valueAsNumber)} />
+          <p id={`${id}-threshold`} className="text-body-sm text-ink-subtle">Skip the sidecar call when eligible new tool output is below this size.</p>
+        </div>
+      </div>
+      <div className="space-y-050 rounded-md border border-line-warning bg-warning-subtle p-100">
+        <label className="flex items-start gap-100 font-medium">
+          <input type="checkbox" className="mt-050" checked={allowFailOpenOnSidecarError === true} aria-describedby={`${id}-fail-open`} onChange={(event) => change("allowFailOpenOnSidecarError", event.currentTarget.checked)} />
+          <span>Allow fail-open on sidecar error</span>
+        </label>
+        <p id={`${id}-fail-open`} className="text-body-sm text-ink-subtle">
+          Off by default: a sidecar error rejects the request with HTTP 503. Turning this on sends the new content upstream uncompressed, which can increase token use and cost. The request is marked degraded, and any saved prefix keeps those uncompressed bytes.
+        </p>
+      </div>
+    </div>
   );
 }

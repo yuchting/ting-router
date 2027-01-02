@@ -6,6 +6,7 @@ import { Egress, EgressError, type EgressRequest } from "../../server/egress.ts"
 import type { Protocol } from "../../shared/provider-types.ts";
 import { TOOL } from "./clients.ts";
 import { OpaqueTurnWitness, witnessFailover, type FailoverWitnessResult } from "./combo-witness.ts";
+import { HEADROOM_ALLOWED_TOOLS } from "./headroom.ts";
 import { CACHE_PAUSE_MS, needsReplay, outboundContract, upstreamOf, UsageError, type CaseSpec, type Contract, type Json, type Plan } from "./plan.ts";
 import { missingReasoning, ReasoningWitness, type ReasoningInspection, type ReasoningShape } from "./reasoning.ts";
 import { OpenRouterCostObserver } from "./reported-cost.ts";
@@ -241,11 +242,18 @@ export class Gate {
     const known = [...FIELDS[protocol], cap, ...Object.keys(settings)];
     const limit: unknown = body[cap];
     const tools = (body.tools ?? []) as Json[];
+    const toolName = (tool: Json): unknown => protocol === "openai-chat" ? tool.function?.name : tool.name;
     const isTool = (tool: Json): boolean => {
       const type: unknown = tool.type;
-      const name: unknown = protocol === "openai-chat" ? tool.function?.name : tool.name;
-      return type === (protocol === "anthropic-messages" ? undefined : "function") && name === TOOL[spec.client];
+      const name: unknown = toolName(tool);
+      const validType = type === (protocol === "anthropic-messages" ? undefined : "function");
+      if (spec.task === "headroom-compress") {
+        return validType && typeof name === "string" && HEADROOM_ALLOWED_TOOLS[spec.client].includes(name);
+      }
+      return validType && name === TOOL[spec.client];
     };
+    const maxTools = spec.task === "short" || spec.task === "headroom-passthrough" ? 0 : spec.task === "headroom-compress" ? HEADROOM_ALLOWED_TOOLS[spec.client].length : 1;
+    const toolsUnique = !Array.isArray(tools) || new Set(tools.map(toolName)).size === tools.length;
     const isPlanned =
       Object.keys(body).every((name) => known.includes(name)) &&
       body.model === model &&
@@ -253,7 +261,7 @@ export class Gate {
       (body.store ?? false) === false &&
       limit === spec.outputCap &&
       Object.entries(settings).every(([name, value]) => isDeepStrictEqual(body[name], value)) &&
-      Array.isArray(tools) && tools.length <= (spec.task === "short" ? 0 : 1) && tools.every(isTool);
+      Array.isArray(tools) && tools.length <= maxTools && toolsUnique && tools.every(isTool);
     return isPlanned ? body : null;
   }
 }

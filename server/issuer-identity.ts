@@ -22,9 +22,9 @@ export interface IssuerIdentity {
  * instead, and what this server has made for one request alone. Two connections
  * of a provider are never the same, also if they have the same key or none.
  */
-export function issuerIdentity(secrets: SecretStore, { target: { id, account, connectionId }, request, headers }: PreparedCall): IssuerIdentity | null {
+export function issuerIdentity(secrets: SecretStore, { target: { id, account, connectionId }, request, headers }: PreparedCall, options?: { createIfUnused?: boolean }): IssuerIdentity | null {
   if (account && (account.vendor === undefined || account.generation === undefined)) return null;
-  const key = secrets.deriveKey("issuer-identity-v1");
+  const key = secrets.deriveKey("issuer-identity-v1", options);
   if (key === null) return null;
   const { origin, path } = requestTarget(request.url);
   const url = origin + path;

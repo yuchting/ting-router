@@ -62,18 +62,25 @@ test("the text comes last in the instructions of its protocol, in one container,
     await start([client]);
     packs.create({ slug: "other", name: "Other", content: "three", description: "Other desc" });
     setup.modifiers.update(profile, { rules: rules("mine", "other") });
-    const first = await send(client, NATIVE[client]);
+    const first = await send(client, NATIVE[client], session("s-wire"));
     assert.deepEqual(JSON.parse(first), { model: "real-a", ...expected[client]!(NATIVE[client]) }, client);
-    assert.equal(await send(client, reversed({ model: "best", ...NATIVE[client] } as never)), first, `${client}: one text for one value`);
+    assert.equal(await send(client, reversed({ model: "best", ...NATIVE[client] } as never), session("s-wire")), first, `${client}: one text for one value`);
     await setup.stop();
   }
   setup = undefined as never;
 });
 
+const toolFor = (protocol: Protocol) =>
+  protocol === "openai-chat"
+    ? [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }]
+    : protocol === "openai-responses"
+      ? [{ type: "function", name: "ping", parameters: { type: "object", properties: {} } }]
+      : [{ name: "ping", input_schema: { type: "object", properties: {} } }];
+
 test("missing, empty and plain instructions get the same treatment", async () => {
   const text = wrapped("one\n");
   await start([MESSAGES]);
-  const system = async (extra: object) => (JSON.parse(await send(MESSAGES, { ...minimal(MESSAGES), model: "best", ...extra })) as Json).system;
+  const system = async (extra: object) => (JSON.parse(await send(MESSAGES, { ...minimal(MESSAGES), model: "best", tools: toolFor(MESSAGES), ...extra }, session("s-msg"))) as Json).system;
   assert.deepEqual(await system({}), [block(text)]);
   assert.deepEqual(await system({ system: "" }), [block(text)], "an empty block would be refused");
   assert.deepEqual(await system({ system: [] }), [block(text)]);
@@ -83,7 +90,7 @@ test("missing, empty and plain instructions get the same treatment", async () =>
   await setup.stop();
 
   await start([CHAT]);
-  const messages = async (list: object[]) => (JSON.parse(await send(CHAT, { messages: list })) as Json).messages;
+  const messages = async (list: object[]) => (JSON.parse(await send(CHAT, { messages: list, tools: toolFor(CHAT) }, session("s-chat"))) as Json).messages;
   const [added, hi] = [{ role: "system", content: text }, { role: "user", content: "hi" }];
   assert.deepEqual(await messages([hi]), [added, hi]);
   const leading = [{ role: "system", content: "a" }, { role: "developer", content: [block("b")] }];
@@ -92,7 +99,7 @@ test("missing, empty and plain instructions get the same treatment", async () =>
   await setup.stop();
 
   await start([RESPONSES]);
-  const instructions = async (extra: object) => (JSON.parse(await send(RESPONSES, { input: "hi", ...extra })) as Json).instructions;
+  const instructions = async (extra: object) => (JSON.parse(await send(RESPONSES, { input: "hi", tools: toolFor(RESPONSES), ...extra }, session("s-resp"))) as Json).instructions;
   for (const extra of [{}, { instructions: null }, { instructions: "" }]) assert.equal(await instructions(extra), text);
   assert.equal(await instructions({ instructions: "Rules" }), `Rules\n\n${text}`);
 });
@@ -103,7 +110,7 @@ test("every protocol gets the text once and as the last instruction, also transl
     await start([...others, client, client]);
     Object.assign(setup.replies, { a: DOWN, b: DOWN, c: DOWN });
     const own = { [MESSAGES]: { system: "Rules" }, [CHAT]: { messages: [{ role: "system", content: "Rules" }, { role: "user", content: "hi" }] }, [RESPONSES]: { instructions: "Rules" } }[client]!;
-    await send(client, { ...minimal(client), model: "best", ...own }, session("s"));
+    await send(client, { ...minimal(client), model: "best", tools: toolFor(client), ...own }, session("s"));
     assert.deepEqual(setup.tried(), ["a", "b", "c", "d"]);
     for (const [index, format] of [...others, client, client].entries()) {
       const { body, text } = setup.upstream.requests[index]!;
@@ -124,7 +131,7 @@ test("every protocol gets the text once and as the last instruction, also transl
 
 test("a session keeps the version that it began with through new versions, a restart of the profile, and a restore", async () => {
   await start([CHAT]);
-  const ask = async (id: string) => await send(CHAT, { messages: [{ role: "user", content: "hi" }], seed: 9 }, session(id));
+  const ask = async (id: string) => await send(CHAT, { messages: [{ role: "user", content: "hi" }], tools: toolFor(CHAT), seed: 9 }, session(id));
   const none = setup.combos.create({ alias: "plain", candidates: [setup.modelId("a")] });
   const first = await ask("old");
   assert.equal(count(first, wrapped("one\n")), 1);
@@ -166,7 +173,7 @@ test("signed thinking is proven against the prompt with the pack: it stays in it
   // Without a cache marker, which would keep the request from every provider of another protocol.
   const system = [block("Rules")];
   const turn = async (messages: Json[], id = "s") => {
-    const response = await setup.post(MESSAGES, { model: "best", max_tokens: 64, system, messages }, { headers: session(id) });
+    const response = await setup.post(MESSAGES, { model: "best", max_tokens: 64, system, tools: toolFor(MESSAGES), messages }, { headers: session(id) });
     assert.equal(response.status, 200, await response.clone().text());
     return setup.upstream.requests.at(-1)!.body as Json;
   };
@@ -213,12 +220,12 @@ test("a version that is missing or has other bytes ends the request before any p
   const lines = silence(t);
   const records: RequestRecord[] = [];
   await start([CHAT], { hooks: { request: (record) => void records.push(record) } }, "private pack text");
-  await send(CHAT, { messages: [{ role: "user", content: "private words" }] }, session("s"));
+  await send(CHAT, { messages: [{ role: "user", content: "private words" }], tools: toolFor(CHAT) }, session("s"));
   setup.reset();
   setup.ting.db.exec("DROP TRIGGER prompt_pack_versions_are_immutable; DROP TRIGGER prompt_pack_versions_in_use_stay");
   for (const sql of [`UPDATE prompt_pack_versions SET content = 'x', sha256 = '${"0".repeat(64)}' WHERE content = 'private pack text'`, "DELETE FROM prompt_pack_versions WHERE content = 'x'"]) {
     setup.ting.db.exec(sql);
-    const response = await setup.post(CHAT, { model: "best", messages: [{ role: "user", content: "private words" }] }, { headers: session("s") });
+    const response = await setup.post(CHAT, { model: "best", messages: [{ role: "user", content: "private words" }], tools: toolFor(CHAT) }, { headers: session("s") });
     assert.deepEqual([response.status, response.headers.get("x-should-retry"), ((await response.json()) as Json).error.code], [503, "false", "context_modifier_failed"]);
   }
   while (records.length < 3) await new Promise((resolve) => setTimeout(resolve, 5));
@@ -234,7 +241,7 @@ test("the text counts for the size and the memory of the request, which are give
   const text = "x".repeat(4_000);
   await start([CHAT], { limits: { maxRequestBytes: 5_000, maxWorkBytes: 150_000 } }, text);
   const ask = async (length: number) => {
-    const response = await setup.post(CHAT, { model: "best", messages: [{ role: "user", content: "y".repeat(length) }] });
+    const response = await setup.post(CHAT, { model: "best", messages: [{ role: "user", content: "y".repeat(length) }], tools: toolFor(CHAT) }, { headers: session("s-mem") });
     return [response.status, ((await response.json()) as Json).error?.code];
   };
   for (let round = 0; round < 4; round++) {
@@ -245,7 +252,10 @@ test("the text counts for the size and the memory of the request, which are give
   await start([CHAT], { limits: { maxWorkBytes: 30_000 } }, text);
   for (let round = 0; round < 4; round++) assert.deepEqual(await ask(10), [503, "server_busy"], "less than the changed copy needs");
   setup.combos.update(setup.combo.id, { profileId: null });
-  assert.deepEqual(await ask(10), [200, undefined], "nothing was left behind");
+  assert.deepEqual(await (async () => {
+    const response = await setup.post(CHAT, { model: "best", messages: [{ role: "user", content: "y".repeat(10) }] }, { headers: session("s-mem-after") });
+    return [response.status, ((await response.json()) as Json).error?.code];
+  })(), [200, undefined], "nothing was left behind");
 });
 
 test("a profile full of long packs is refused without memory before one of them is read, and nothing is left behind", async (t) => {
@@ -261,7 +271,7 @@ test("a profile full of long packs is refused without memory before one of them 
     setup.modifiers.update(profile, { rules: rules(...slugs) });
     const read = t.mock.method(PromptPacks.prototype, "snapshot");
     for (let round = 0; round < 3; round++) {
-      const response = await setup.post(CHAT, { model: "best", messages: [{ role: "user", content: "hi" }] }, { headers: session("s") });
+      const response = await setup.post(CHAT, { model: "best", messages: [{ role: "user", content: "hi" }], tools: toolFor(CHAT) }, { headers: session("s") });
       assert.deepEqual([response.status, ((await response.json()) as Json).error?.code], [expected, expected === 200 ? undefined : "server_busy"]);
     }
     assert.deepEqual([read.mock.callCount(), setup.tried().length], expected === 200 ? [96, 3] : [0, 0]);
@@ -326,7 +336,7 @@ test("nothing that a rule makes of a request gets into errors, logs or records",
   await start([CHAT], { hooks: { request: (record) => void records.push(record) }, rules: [promptPack, ...Object.entries(made).map(([type, transform]): ModifierRule => ({ type, version: 1, description: "", validate: () => ({}), limit: ({ bytes, values }) => ({ bytes: bytes + 100, values }), transform }))] });
   for (const [type, expected] of [["named", [503, "context_modifier_failed"]], ["model", [503, "context_modifier_failed"]], ["messages", [400, "invalid_parameter"]]] as const) {
     setup.modifiers.update(profile, { rules: [{ type, version: 1 }] });
-    const response = await setup.post(CHAT, { model: "best", messages: [{ role: "user", content: "PRIVATE-MARKER" }] });
+    const response = await setup.post(CHAT, { model: "best", messages: [{ role: "user", content: "PRIVATE-MARKER" }], tools: toolFor(CHAT) }, { headers: session(`s-err-${type}`) });
     const answer = await response.text();
     assert.deepEqual([response.status, JSON.parse(answer).error.code], expected);
     assert.doesNotMatch(answer, /PRIVATE/);
@@ -336,6 +346,6 @@ test("nothing that a rule makes of a request gets into errors, logs or records",
   assert.doesNotMatch(JSON.stringify(records) + lines.join("\n"), /PRIVATE/);
 });
 
-test("the release has exactly this rule, and only the version with the released meaning", () => {
-  assert.deepEqual(AVAILABLE_RULES.map(({ type, version }) => [type, version]), [["prompt-pack", 1]]);
+test("the release has exactly these rules, and only the versions with their released meanings", () => {
+  assert.deepEqual(AVAILABLE_RULES.map(({ type, version }) => [type, version]), [["prompt-pack", 1], ["headroom-compress", 1]]);
 });

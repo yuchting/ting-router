@@ -62,7 +62,7 @@ test("context-stats shows sizes and counts, and neither content nor anything abo
   assert.ok(stdout.includes(config.context.path));
   assert.match(stdout, new RegExp(`${2 * (PLAIN.length + 37)} of ${64 * 1024 * 1024} bytes`));
   assert.match(stdout, /files.*bytes.*can be larger than the limit/i);
-  assert.match(stdout, /0 signatures, 2 response chains, 0 prefix snapshots, 0 prefix lineages; 1 of them expired/);
+  assert.match(stdout, /0 signatures, 2 response chains, 0 prefix snapshots, 0 prefix lineages, 0 CCR entries; 1 of them expired/);
   assert.match(stdout, /9 days/);
   assert.match(stdout, /Key file: ready/);
   const key = readFileSync(config.keyFile, "utf8").trim().split(":")[1]!;
@@ -118,4 +118,21 @@ test("the commands refuse files that are not a context store, and settings that 
     }
   }
   assert.deepEqual(["ting.db", "notes"].map((name) => [readFileSync(at(name), "base64"), statSync(at(name)).mtimeMs]), before);
+});
+
+test("context-stats counts CCR entries and purge-context removes them", () => {
+  const main = openDatabase(at("elsewhere/ting.db"));
+  try {
+    const store = new ContextStore(config, new SecretStore(main, config.keyFile), () => Date.now());
+    assert.equal(store.put("ccr_entries" as Parameters<ContextStore["put"]>[0], { key_id: "synthetic-key-id", ccr_hash: "a".repeat(64) } as Parameters<ContextStore["put"]>[1], { combo_id: "c", tool_name: "read_file", original_tokens: 10, original_item_count: 1, compressed_item_count: 1 } as Parameters<ContextStore["put"]>[2], Buffer.from(PLAIN)), true);
+    store.close();
+  } finally {
+    main.close();
+  }
+  const { status, stdout } = cli(["context-stats"]);
+  assert.equal(status, 0);
+  assert.match(stdout, /0 signatures, 0 response chains, 0 prefix snapshots, 0 prefix lineages, 1 CCR entries; 0 of them expired/);
+  const all = cli(["purge-context", "--all", "--accept-context-loss"]);
+  assert.equal(all.status, 0);
+  assert.match(all.stdout, /1 entries with/);
 });

@@ -3,16 +3,17 @@ import { bodyCost, type Reservation, type WorkBudget } from "./inference/budget.
 import type { CoreRequest } from "./inference/core.ts";
 import { busy, GatewayError, NO_RETRY, requestTooComplex, requestTooLarge } from "./inference/errors.ts";
 import { countValues, deepFreeze, isObject, type JsonLimits, type JsonObject } from "./inference/json.ts";
+import { headroomCompress, HEADROOM_COMPRESS_TYPE, isHeadroomCcrMode } from "./headroom-compress-rule.ts";
 import { applySystemInjection, estimateInjectionLimit, renderSystemInjection } from "./modifier-injection.ts";
 import { boundSkillEntry, packReference, promptPack } from "./prompt-pack-rule.ts";
-import { RuleFailure, type BodySize, type ModifierInput, type PackSource, type Rule, type RuleFailureReason } from "./rule-contract.ts";
+import { RuleFailure, type BodySize, type HeadroomDegradedReason, type ModifierInput, type PackSource, type Rule, type RuleFailureReason, type SidecarRuleMetrics, type SidecarRuntime } from "./rule-contract.ts";
 import { MODIFIER_LIMITS, type RuleDescriptor } from "../shared/combo-types.ts";
 import type { McpCheckStatus } from "../shared/usage-types.ts";
 
 export type { BodySize, ModifierInput, ModifierRule, Rule } from "./rule-contract.ts";
 
 /** The rules of this release. Tests add their own through createTingServer(). */
-export const AVAILABLE_RULES: readonly Rule[] = [promptPack];
+export const AVAILABLE_RULES: readonly Rule[] = [promptPack, headroomCompress];
 
 /** What one rule did, in sizes. Never contains content. */
 export interface RuleAudit {
@@ -23,6 +24,18 @@ export interface RuleAudit {
   bytesAfter: number;
   /** Number of unique prompt packs included in an aggregated prompt-pack injection. */
   packCount?: number;
+  /** Number of frozen prefix items replayed from the Prefix Ledger. */
+  frozenItems?: number;
+  /** Number of live-zone items processed on this turn. */
+  liveItems?: number;
+  /** True when a sidecar error or uncommitted ledger degraded to uncompressed live bytes. */
+  degraded?: boolean;
+  /** Reason recorded when `degraded` is true. */
+  degradedReason?: HeadroomDegradedReason;
+  /** Number of CCR originals fetched and persisted on this turn. */
+  ccrCapturedCount?: number;
+  /** Number of Live Zone MCP tool results exempted from re-compression. */
+  exemptToolResults?: number;
   /** Set when the resolved revision requires built-in MCP tools. */
   mcpCheck?: McpCheckStatus;
   /** Only for the rule that ended the request. */
@@ -51,6 +64,7 @@ export function readDescriptors(input: unknown): RuleDescriptor[] {
 /** Checks rules that an admin wants to store. */
 export function parseRules(input: unknown, available: readonly Rule[], packs: PackSource): RuleDescriptor[] {
   const seenPacks = new Set<string>();
+  let seenHeadroom = false;
   const rules = readDescriptors(input).map(({ type, version, options }) => {
     const rule = find(available, type, version);
     if (!rule) throw invalid(`This release has no rule "${type}" in version ${version}.`);
@@ -63,6 +77,12 @@ export function parseRules(input: unknown, available: readonly Rule[], packs: Pa
       }
       seenPacks.add(reference.pack);
     }
+    if (type === HEADROOM_COMPRESS_TYPE) {
+      if (seenHeadroom) {
+        throw invalid(`The rule "${HEADROOM_COMPRESS_TYPE}" can appear only once in a profile.`);
+      }
+      seenHeadroom = true;
+    }
     return descriptor;
   });
   // Options can grow while they are validated.
@@ -74,31 +94,110 @@ function find(available: readonly Rule[], type: string, version: number): Rule |
 }
 
 const SIDECARS = 8;
-const SIDECAR_TIMEOUT_MS = 30_000;
+const SIDECAR_TIMEOUT_MS = 45_000;
 
-/** The places for rules that wait for another process. There is no queue: without a free one the client is told to come back. */
+interface SidecarWaiter {
+  bytes: number;
+  memory: Reservation;
+  wake(): void;
+}
+
+/**
+ * The places for rules that wait for another process. Active concurrency stays
+ * capped at `places`; additional requests wait in a bounded FIFO queue holding
+ * zero extra sidecar bytes until a place and memory free up, or their deadline
+ * / client signal cancels them.
+ */
 export class Sidecars {
   private readonly work: WorkBudget;
   private readonly places: number;
+  private readonly maxWaiting: number;
   private running = 0;
+  private readonly waiters: SidecarWaiter[] = [];
 
-  constructor(work: WorkBudget, places = SIDECARS) {
+  constructor(work: WorkBudget, places = SIDECARS, maxWaiting = Math.max(places * 8, 64)) {
     this.work = work;
     this.places = places;
+    this.maxWaiting = maxWaiting;
+    this.work.onRelease(() => this.drain());
+  }
+
+  private drain(): void {
+    while (this.waiters.length > 0 && this.running < this.places) {
+      const next = this.waiters[0]!;
+      if (!next.memory.hold(next.bytes)) return;
+      this.waiters.shift();
+      this.running += 1;
+      next.wake();
+    }
   }
 
   /**
-   * Throws at once without a free place or memory. The promise waits no longer
-   * than the client and the time limit allow. The place and the memory stay
-   * taken until the rule has really ended, because until then it still has the
-   * request. So does the second reservation, which is for what it makes itself.
+   * Queues (bounded in count and time) when all places or memory are busy.
+   * The promise waits no longer than the client and the time limit allow. The
+   * place and the memory stay taken until the rule has really ended, because
+   * until then it still has the request. So does the second reservation, which
+   * is for what it makes itself.
    */
-  run(rule: (signal: AbortSignal, own: Reservation) => Promise<JsonObject>, timeoutMs: number, bytes: number, client: AbortSignal): Promise<JsonObject> {
+  async run(rule: (signal: AbortSignal, own: Reservation) => Promise<JsonObject>, timeoutMs: number, bytes: number, client: AbortSignal): Promise<JsonObject> {
+    client.throwIfAborted();
+    if (bytes > this.work.capacity) throw busy();
+    const deadline = Date.now() + timeoutMs;
     const memory = this.work.reservation();
+    const acquire = async (): Promise<void> => {
+      if (this.waiters.length === 0 && this.running < this.places && memory.hold(bytes)) {
+        this.running += 1;
+        return;
+      }
+      if (this.waiters.length >= this.maxWaiting) {
+        memory.release();
+        throw busy();
+      }
+      await new Promise<void>((resolve, reject) => {
+        const waiter: SidecarWaiter = {
+          bytes,
+          memory,
+          wake: () => {
+            cleanup();
+            resolve();
+          },
+        };
+        const remove = () => {
+          const at = this.waiters.indexOf(waiter);
+          if (at !== -1) this.waiters.splice(at, 1);
+        };
+        const onAbort = () => {
+          cleanup();
+          remove();
+          memory.release();
+          reject(client.reason);
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          remove();
+          memory.release();
+          reject(busy());
+        }, Math.max(0, deadline - Date.now()));
+        const cleanup = () => {
+          clearTimeout(timer);
+          client.removeEventListener("abort", onAbort);
+        };
+        client.addEventListener("abort", onAbort, { once: true });
+        this.waiters.push(waiter);
+      });
+    };
+    await acquire();
+    if (client.aborted) {
+      memory.release();
+      this.running -= 1;
+      this.drain();
+      throw client.reason;
+    }
     const own = this.work.reservation();
-    if (this.running >= this.places || !memory.hold(bytes)) throw busy();
-    this.running += 1;
-    const signal = AbortSignal.any([client, AbortSignal.timeout(timeoutMs)]);
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const timeoutController = new AbortController();
+    const timeoutTimer = setTimeout(() => timeoutController.abort(), remainingMs);
+    const signal = AbortSignal.any([client, timeoutController.signal]);
     const { promise: stopped, reject } = Promise.withResolvers<never>();
     const stop = () => reject(client.aborted ? client.reason : new RuleFailure("timed_out"));
     signal.addEventListener("abort", stop, { once: true });
@@ -106,10 +205,14 @@ export class Sidecars {
       memory.release();
       own.release();
       this.running -= 1;
+      this.drain();
     };
     const running = (async () => rule(signal, own))();
     running.then(ended, ended);
-    return Promise.race([running, stopped]).finally(() => signal.removeEventListener("abort", stop));
+    return Promise.race([running, stopped]).finally(() => {
+      clearTimeout(timeoutTimer);
+      signal.removeEventListener("abort", stop);
+    });
   }
 }
 
@@ -131,6 +234,8 @@ export interface RuleEnvironment {
   audit: RuleAudit[];
   /** Result of the MCP presence check when required by this revision. */
   mcpCheck?: McpCheckStatus | undefined;
+  /** Runtime handles supplied to async sidecar rules (Headroom, Prefix Ledger, CCR store). */
+  sidecarContext?: Omit<SidecarRuntime, "recordMetrics"> | undefined;
 }
 
 export interface RuleRun {
@@ -148,7 +253,7 @@ export interface RuleRun {
  * rules are bound to comes on top, from before it is read until the last one
  * has run.
  */
-export async function runRules(rules: readonly RuleDescriptor[], available: readonly Rule[], { protocol, body }: Pick<ModifierInput, "protocol" | "body">, { memory, limits, signal, packs, sidecars, form, audit, mcpCheck }: RuleEnvironment): Promise<RuleRun> {
+export async function runRules(rules: readonly RuleDescriptor[], available: readonly Rule[], { protocol, body }: Pick<ModifierInput, "protocol" | "body">, { memory, limits, signal, packs, sidecars, form, audit, mcpCheck, sidecarContext }: RuleEnvironment): Promise<RuleRun> {
   if (rules.length === 0) return { body, core: form(body) };
   const measure = (json: string): BodySize => {
     const bytes = Buffer.byteLength(json);
@@ -215,6 +320,8 @@ export async function runRules(rules: readonly RuleDescriptor[], available: read
   const packIndices = steps.flatMap((step, index) => (step.rule === promptPack ? [index] : []));
   const lastPackIndex = packIndices.length > 0 ? packIndices.at(-1)! : -1;
   const allPackEntries = packIndices.length > 0 ? packIndices.map((index) => boundSkillEntry(steps[index]!.options)) : [];
+  const hasHeadroomCcr = steps.some((step) => step.rule.type === HEADROOM_COMPRESS_TYPE && isHeadroomCcrMode(step.options));
+  let ccrGuideInjected = false;
 
   for (let stepIndex = 0; stepIndex < steps.length; stepIndex++) {
     const { rule, options, cost } = steps[stepIndex]!;
@@ -234,41 +341,62 @@ export async function runRules(rules: readonly RuleDescriptor[], available: read
     };
     let ended = false;
     /** For the turn of this rule only: afterwards nobody would give back the memory for a canonical form. */
-    const inputWith = (read: () => CoreRequest): ModifierInput => ({
-      protocol, body: input,
+    const inputWith = (read: () => CoreRequest, bodyForRule: JsonObject = input): ModifierInput => ({
+      protocol, body: bodyForRule,
       get request() {
         if (ended) throw new RuleFailure("failed");
         return uninvolved(read);
       },
     });
     const isAggregatedFinal = rule === promptPack && stepIndex === lastPackIndex;
+    const injectCcrWithRule = packIndices.length === 0 && !ccrGuideInjected && rule.type === HEADROOM_COMPRESS_TYPE && hasHeadroomCcr;
     let packCount: number | undefined;
+    let sidecarMetrics: SidecarRuleMetrics | null = null;
     let next: JsonObject;
     try {
-      const limit = announced(
-        isAggregatedFinal ? estimateInjectionLimit({ ...before }, allPackEntries) : rule.limit({ ...before }, options),
+      const baseLimit = announced(
+        isAggregatedFinal ? estimateInjectionLimit({ ...before }, allPackEntries, hasHeadroomCcr) : rule.limit({ ...before }, options),
       );
+      const limit = injectCcrWithRule ? estimateInjectionLimit(baseLimit, [], true) : baseLimit;
       if (!memory.hold(bound + held + costOf(limit))) uninvolved(() => { throw busy(); });
       if (isAggregatedFinal) {
         try {
-          const rendered = renderSystemInjection({ skills: allPackEntries });
+          const rendered = renderSystemInjection({ skills: allPackEntries, headroomCcr: hasHeadroomCcr });
           packCount = rendered.items.length;
+          ccrGuideInjected ||= hasHeadroomCcr;
           next = applySystemInjection(protocol, current, rendered);
         } finally {
           ended = true;
         }
       } else if (rule.execution === "async-sidecar") {
+        const bodyForRule = injectCcrWithRule
+          ? applySystemInjection(protocol, input, renderSystemInjection({ skills: [], headroomCcr: true }))
+          : input;
+        if (injectCcrWithRule) ccrGuideInjected = true;
         const timeoutMs = Math.min(rule.timeoutMs(options), SIDECAR_TIMEOUT_MS);
         if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new RuleFailure("failed");
+        const runtime: SidecarRuntime | undefined = sidecarContext
+          ? {
+              ...sidecarContext,
+              recordMetrics: (metrics) => {
+                sidecarMetrics = metrics;
+              },
+            }
+          : undefined;
         // It can outlive the request, so nothing that it has is covered by a reservation of the request alone.
         const transform = async (stopping: AbortSignal, own: Reservation) => {
           try {
-            return await rule.transform(inputWith(form(input, own)), options, stopping);
+            return await rule.transform(inputWith(form(bodyForRule, own), bodyForRule), options, stopping, runtime);
           } finally {
             ended = true;
           }
         };
-        next = await uninvolved(() => sidecars.run(transform, timeoutMs, costOf(before) + costOf(limit) + cost, signal));
+        next = await sidecars.run(transform, timeoutMs, costOf(before) + costOf(limit) + cost, signal).catch((error) => {
+          if (error instanceof GatewayError && error.code === "server_busy") {
+            interruption = { error };
+          }
+          throw error;
+        });
       } else {
         try {
           next = rule.transform(inputWith(core), options);
@@ -299,6 +427,8 @@ export async function runRules(rules: readonly RuleDescriptor[], available: read
     // The previous copy, or the room that was not needed, is free from here on.
     memory.hold(bound + held);
     const hasRecallable = isAggregatedFinal && allPackEntries.some((entry) => entry.mode === "recallable");
+    const isHeadroom = rule.type === HEADROOM_COMPRESS_TYPE;
+    const metrics = sidecarMetrics as SidecarRuleMetrics | null;
     audit.push({
       type: rule.type,
       version: rule.version,
@@ -306,7 +436,15 @@ export async function runRules(rules: readonly RuleDescriptor[], available: read
       bytesBefore: before.bytes,
       bytesAfter: size.bytes,
       ...(packCount === undefined ? {} : { packCount }),
-      ...(hasRecallable && mcpCheck !== undefined ? { mcpCheck } : {}),
+      ...(metrics === null ? {} : {
+        frozenItems: metrics.frozenItems,
+        liveItems: metrics.liveItems,
+        degraded: metrics.degraded,
+        ...(metrics.degradedReason ? { degradedReason: metrics.degradedReason } : {}),
+        ccrCapturedCount: metrics.ccrCapturedCount,
+        exemptToolResults: metrics.exemptToolResults,
+      }),
+      ...((hasRecallable || isHeadroom) && mcpCheck !== undefined ? { mcpCheck } : {}),
     });
   }
   memory.hold(held);

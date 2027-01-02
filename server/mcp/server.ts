@@ -106,6 +106,10 @@ export function createMcpHandler({
     }
     active += 1;
 
+    const canceled = new AbortController();
+    res.once("close", () => {
+      if (!res.writableFinished) canceled.abort();
+    });
     const reqReservation = work.reservation();
     const outReservation = work.reservation();
     try {
@@ -227,7 +231,7 @@ export function createMcpHandler({
           break;
         }
         case "tools/call": {
-          result = await handleToolCall(db, packs, contextBackend, activeKey.id, params ?? {}, version.modern, limits.retrieveMaxLimit, (bytes) => outReservation.hold(bytes));
+          result = await handleToolCall(db, packs, contextBackend, activeKey.id, params ?? {}, version.modern, limits.retrieveMaxLimit, (bytes) => outReservation.hold(bytes), canceled.signal);
           break;
         }
         default: {
@@ -268,6 +272,7 @@ async function handleToolCall(
   modern: boolean,
   retrieveMaxLimit: number,
   reserve: (bytes: number) => boolean,
+  signal: AbortSignal,
 ): Promise<Record<string, unknown>> {
   const { name, arguments: rawArgs } = params;
   if (typeof name !== "string") {
@@ -311,7 +316,7 @@ async function handleToolCall(
       query: query as string | undefined,
       offset: offset as number | undefined,
       limit: limit as number | undefined,
-    });
+    }, signal);
     if (!found.found) {
       return buildToolCallResult(modern, true, "Context entry not found.", { ok: false, error: "not_found" });
     }

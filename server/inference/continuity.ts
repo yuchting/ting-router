@@ -152,27 +152,36 @@ export class Continuity {
     let { call, final } = prepare(body);
     if (!final) return null;
     const issuer = issuerIdentity(this.services.secrets, call);
-    if (!issuer || !held[0]!.hold((call.request.body?.length ?? 0) * LINE_COST)) return null;
-    const scope: IssuerScope = { key_id: keyId, combo_id: comboId, session_digest: session.toString("hex"), provider_id: call.target.id, credential_fingerprint: issuer.credentialFingerprint, issued_endpoint_url: issuer.endpointUrl, upstream_model: upstreamModel, protocol };
+    if (!issuer && (conversation.store === false || !this.services.secrets.canCreateKey())) return null;
+    if (!held[0]!.hold((call.request.body?.length ?? 0) * LINE_COST)) return null;
+    const scope: IssuerScope | null = issuer
+      ? { key_id: keyId, combo_id: comboId, session_digest: session.toString("hex"), provider_id: call.target.id, credential_fingerprint: issuer.credentialFingerprint, issued_endpoint_url: issuer.endpointUrl, upstream_model: upstreamModel, protocol }
+      : null;
     const groups = groupsOf(protocol, final);
-    const records = groups.some(({ isAnswer }) => isAnswer) ? await this.records(conversation, scope, groups, held) : NOTHING;
+    const records = scope && groups.some(({ isAnswer }) => isAnswer) ? await this.records(conversation, scope, groups, held) : NOTHING;
     if (!records) return null;
     const { changes: rejections } = this.rejected;
-    let walked = await this.walk(protocol, scope, final, groups, { ...records, restore: isWithoutReasoning(protocol, final) ? null : records.restore });
+    const walkScope: IssuerScope = scope ?? { key_id: keyId, combo_id: comboId, session_digest: session.toString("hex"), provider_id: call.target.id, credential_fingerprint: "", issued_endpoint_url: "", upstream_model: upstreamModel, protocol };
+    let walked = await this.walk(protocol, walkScope, final, groups, { ...records, restore: isWithoutReasoning(protocol, final) ? null : records.restore });
     const changed = transfer(protocol, groups, body, walked.changes);
     const settled = changed && finish(changed);
     if (!settled) return null;
     if (settled !== body) {
       // From here on it is another call, so what was found out about the first one is not enough.
       ({ call, final } = prepare(settled));
-      const again = issuerIdentity(this.services.secrets, call);
-      if (!final || again?.credentialFingerprint !== issuer.credentialFingerprint || again.endpointUrl !== issuer.endpointUrl) return null;
-      walked = await this.walk(protocol, scope, final, groupsOf(protocol, final), { ...records, restore: null });
+      if (!final) return null;
+      if (issuer) {
+        const again = issuerIdentity(this.services.secrets, call);
+        if (again?.credentialFingerprint !== issuer.credentialFingerprint || again.endpointUrl !== issuer.endpointUrl) return null;
+      } else if (!this.services.secrets.canCreateKey()) {
+        return null;
+      }
+      walked = await this.walk(protocol, walkScope, final, groupsOf(protocol, final), { ...records, restore: null });
       if (walked.changes.size > 0) return null;
     }
     conversation.signal.throwIfAborted();
     // Another request can have learned of a rejection while this one was put together.
-    if (this.rejected.changes !== rejections && walked.sent.some(({ key, digest }) => this.rejected.has(markOf(key, digest)))) return null;
+    if (scope && this.rejected.changes !== rejections && walked.sent.some(({ key, digest }) => this.rejected.has(markOf(key, digest)))) return null;
     return { ...walked, call, scope, startsTurn: startsTurn(protocol, final) };
   }
 
@@ -368,7 +377,7 @@ function within(entries: readonly IssuedEntry[], digests: ReadonlySet<string>): 
 
 interface Proven extends Walked {
   call: PreparedCall;
-  scope: IssuerScope;
+  scope: IssuerScope | null;
   startsTurn: boolean;
 }
 
@@ -400,6 +409,7 @@ function transfer(protocol: OpaqueProtocol, final: readonly Group[], body: JsonO
 /** One request that was sent, from the answer to which later turns get their proofs. It cannot fail the answer. */
 export class Passage {
   private readonly continuity: Continuity;
+  private readonly services: ContinuityServices;
   private readonly conversation: Conversation;
   private readonly proven: Proven;
   private readonly memory: Reservation;
@@ -411,9 +421,11 @@ export class Passage {
   private bytes = 0;
   private isOver = false;
 
-  constructor(continuity: Continuity, { work }: ContinuityServices, conversation: Conversation, proven: Proven, giveBack: () => void) {
+  constructor(continuity: Continuity, services: ContinuityServices, conversation: Conversation, proven: Proven, giveBack: () => void) {
+    const { work } = services;
     const { protocol } = conversation;
     this.continuity = continuity;
+    this.services = services;
     this.conversation = conversation;
     this.proven = proven;
     this.giveBack = giveBack;
@@ -448,8 +460,17 @@ export class Passage {
     if (this.isOver) return;
     this.isOver = true;
     if (ending !== "completed" || !this.reader.isComplete || this.found.length === 0) return;
+    let scope = this.proven.scope;
+    if (scope === null) {
+      if (this.conversation.store === false) return;
+      const { keyId, comboId, session, upstreamModel, protocol } = this.conversation;
+      if (keyId === undefined || session === undefined) return;
+      const issuer = issuerIdentity(this.services.secrets, this.proven.call, { createIfUnused: true });
+      if (!issuer) return;
+      scope = { key_id: keyId, combo_id: comboId, session_digest: session.toString("hex"), provider_id: this.proven.call.target.id, credential_fingerprint: issuer.credentialFingerprint, issued_endpoint_url: issuer.endpointUrl, upstream_model: upstreamModel, protocol };
+    }
     const { turn, content } = this.mark.end();
-    const parts = this.found.map(({ position, prefix, digest }): IssuedPart => ({ key: { ...this.proven.scope, block_position: position, block_prefix_hash: prefix, turn_hash: turn }, digest }));
+    const parts = this.found.map(({ position, prefix, digest }): IssuedPart => ({ key: { ...scope, block_position: position, block_prefix_hash: prefix, turn_hash: turn }, digest }));
     this.continuity.record(parts, this.found.map(({ text }) => `{"content":"${content}","part":${text}}`), this.conversation.store);
   }
 

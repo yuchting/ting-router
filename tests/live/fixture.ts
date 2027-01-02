@@ -1,5 +1,7 @@
 // A stand-in for the providers on loopback. It reads its answers from the requests alone, as a model would, and can misbehave on demand.
 import type { ServerResponse } from "node:http";
+import { matchesMcpToolName } from "../../server/mcp/presence.ts";
+import { extractCcrMarkerHashes } from "../../server/sidecars/headroom-client.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
 import { chatChunk, data, json, named, sse, startUpstream, type FakeUpstream, type RecordedRequest } from "../support/fake-upstream.ts";
 import { FixtureCache, type CacheUsage } from "./cache-fixture.ts";
@@ -22,8 +24,10 @@ import { solveRoute } from "./puzzle.ts";
  * - cache-miss: a long-prefix continuation reuses only half the cached prefix.
  * - cache-unverified: a long-prefix continuation does not report how much it read from the cache.
  * - reject-continuation: a provider refuses the second request, after a demonstrated tool call.
+ * - headroom-skip-retrieve: answers without calling ting_router_retrieve_context on a compressed log.
+ * - headroom-wrong-answer: retrieves properly but alters the reported audit_code.
  */
-export type Fault = "wrong-file" | "wrong-left" | "wrapped-final" | "extra-final" | "empty-thinking" | "signature-only" | "wrong-final" | "reject-continuation" | "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | "cache-miss" | "cache-unverified" | { status: number };
+export type Fault = "wrong-file" | "wrong-left" | "wrapped-final" | "extra-final" | "empty-thinking" | "signature-only" | "wrong-final" | "reject-continuation" | "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | "cache-miss" | "cache-unverified" | "headroom-skip-retrieve" | "headroom-wrong-answer" | { status: number };
 
 export interface Fixture extends Pick<FakeUpstream, "origin" | "requests" | "close"> {
   fault: Fault | null;
@@ -33,6 +37,43 @@ type Step = { text: string } | { call: { name: string; input: Json } };
 
 const protocolOf = (url: string): Protocol | null => (/\/chat\/completions$/.test(url) ? "openai-chat" : /\/responses$/.test(url) ? "openai-responses" : /\/v1\/messages(?:\?beta=true)?$/.test(url) ? "anthropic-messages" : null);
 
+function findToolName(protocol: Protocol, tools: unknown, match: (name: string) => boolean): string | null {
+  if (!Array.isArray(tools)) return null;
+  for (const raw of tools as Json[]) {
+    const name: unknown = protocol === "openai-chat" ? raw?.function?.name : raw?.name;
+    if (typeof name === "string" && match(name)) return name;
+  }
+  return null;
+}
+
+function headroomStep(protocol: Protocol, body: Json, entries: Json[], last: Json | undefined, result: unknown, fault: Fault | null): Step {
+  const lastText = JSON.stringify(last ?? null);
+  const contMatch = /Reply with only the exact token (CONT-[0-9A-F]{10})\b/.exec(lastText);
+  if (contMatch) return { text: contMatch[1]! };
+  const shellTool = findToolName(protocol, body.tools, (name) => name === "Bash" || name === "shell");
+  if (result === undefined) {
+    if (shellTool && fault !== "no-tool") return { call: { name: shellTool, input: { command: "cat service.log" } } };
+    return { text: "No shell tool available." };
+  }
+  if (fault === "loop" && shellTool) return { call: { name: shellTool, input: { command: "cat service.log" } } };
+  const resultText = typeof result === "string" ? result : JSON.stringify(result);
+  const hashes = extractCcrMarkerHashes(result);
+  if (hashes.length > 0) {
+    if (fault === "headroom-skip-retrieve") return { text: "Unable to find req-0066." };
+    const retrieveTool = findToolName(protocol, body.tools, (name) => matchesMcpToolName(name, "ting_router_retrieve_context"));
+    if (retrieveTool) return { call: { name: retrieveTool, input: { hash: hashes[0]! } } };
+    return { text: "Unable to retrieve compressed output." };
+  }
+  const codeMatch = /audit_code=(HR-[0-9A-F]{10})/.exec(resultText);
+  if (!codeMatch) return { text: "HR-NOTFOUND" };
+  const code = codeMatch[1]!;
+  if (fault === "headroom-wrong-answer" || fault === "wrong-final") {
+    return { text: `${code.slice(0, -1)}${code.endsWith("0") ? "1" : "0"}` };
+  }
+  void entries;
+  return { text: code };
+}
+
 /** What the request asks for, by its last entry only. */
 function nextStep(protocol: Protocol, body: Json, fault: Fault | null): Step {
   if (fault === "wrong") return { text: "Something else." };
@@ -41,6 +82,9 @@ function nextStep(protocol: Protocol, body: Json, fault: Fault | null): Step {
   const route = Array.isArray(entries) ? entries.filter(({ role }) => role === "user").map((entry) => solveRoute(JSON.stringify(entry))).find((own) => own !== null) : null;
   const result: unknown = last?.role === "tool" ? last.content : last?.type === "function_call_output" ? last.output
     : last?.role === "user" && Array.isArray(last.content) ? (last.content as Json[]).find(({ type }) => type === "tool_result")?.content : undefined;
+  if (Array.isArray(entries) && entries.some((entry) => entry?.role === "user" && JSON.stringify(entry).includes("LIVE_SMOKE_HEADROOM "))) {
+    return headroomStep(protocol, body, entries, last, result, fault);
+  }
   const text = JSON.stringify(result ?? last ?? entries ?? null).replaceAll('\\"', '"');
   const tool = (body.tools as Json[] | undefined)?.[0];
   const path = result !== undefined

@@ -23,11 +23,44 @@ const CLAUDE_DEFERRED_HEADING = /^The following deferred tools are now available
 const TOOL_LINE = /^(?:-\s+)?([A-Za-z0-9_.-]+)$/;
 
 /**
+ * Determines whether an inbound request declares at least one tool in its own protocol.
+ * Includes standard/custom/function tools, provider built-in/server tools, Anthropic
+ * `mcp_servers[]` / `mcp_toolset` / `defer_loading`, OpenAI Chat legacy `functions[]`
+ * and `web_search_options`, and OpenAI Responses `input[]` `additional_tools` /
+ * `configuration_update` (`tools.add` / `tools.replace`).
+ *
+ * `tool_choice: "none"` with declared tools returns `true`. Tool call/result history
+ * without declared tools returns `false`.
+ */
+export function hasDeclaredTools(protocol: Protocol, body: JsonObject): boolean {
+  if (Array.isArray(body.tools) && body.tools.length > 0) return true;
+  if (protocol === "openai-chat") {
+    if (Array.isArray(body.functions) && body.functions.length > 0) return true;
+    if (isObject(body.web_search_options)) return true;
+    return false;
+  }
+  if (protocol === "anthropic-messages") {
+    return Array.isArray(body.mcp_servers) && body.mcp_servers.length > 0;
+  }
+  if (protocol === "openai-responses" && Array.isArray(body.input)) {
+    for (const item of body.input) {
+      if (!isObject(item)) continue;
+      if (item.type === "additional_tools" && Array.isArray(item.tools) && item.tools.length > 0) return true;
+      if (item.type === "configuration_update" && isObject(item.tools)) {
+        if (Array.isArray(item.tools.add) && item.tools.add.length > 0) return true;
+        if (Array.isArray(item.tools.replace) && item.tools.replace.length > 0) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * Computes required canonical MCP tools from a resolved revision's rules:
  * - `ting_router_read_skill`: when at least one effective `prompt-pack` rule has `mode: "recallable"`
  *   (respecting the renderer's duplicate-slug first-wins rule).
- * - `ting_router_retrieve_context`: when a `headroom-compress` rule uses `mode: "ccr"` (or omits `mode`,
- *   whose default is `"ccr"`). Marker-free modes (`default`, `lossless`, `lossy_inline`) require none.
+ * - `ting_router_retrieve_context`: whenever a `headroom-compress` rule is present (every compression
+ *   mode requires `ting-router-mcp`, subject to `strictMcpCheck`).
  */
 export function requiredMcpTools(rules: readonly RuleDescriptor[]): McpToolName[] {
   let needReadSkill = false;
@@ -36,10 +69,7 @@ export function requiredMcpTools(rules: readonly RuleDescriptor[]): McpToolName[
 
   for (const descriptor of rules) {
     if (descriptor.type === "headroom-compress") {
-      const mode = descriptor.options.mode;
-      if (mode === undefined || mode === "ccr") {
-        needRetrieveContext = true;
-      }
+      needRetrieveContext = true;
       continue;
     }
     let ref;

@@ -2,14 +2,14 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { connect, isIP, type Socket } from "node:net";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { checkServerIdentity } from "node:tls";
+import { checkServerIdentity, connect as tlsConnect } from "node:tls";
 import { SocksClient } from "socks";
 import { Agent, buildConnector, Pool, ProxyAgent, type Dispatcher } from "undici";
 import { transaction } from "./database.ts";
 import { AppError } from "./errors.ts";
 import { USER_AGENT } from "./outbound-headers.ts";
 import type { SecretStore } from "./secret-store.ts";
-import { assertReachable, parseProxyUrl, parseUpstreamUrl, publicLookup, requestTarget, type ProxyUrl, type ResolveAll, type UpstreamUrl } from "./upstream-url.ts";
+import { assertReachable, isPublicAddress, parseProxyUrl, parseUpstreamUrl, publicLookup, requestTarget, type ProxyUrl, type ResolveAll, type UpstreamUrl } from "./upstream-url.ts";
 import type { EgressState, EgressTestResult } from "../shared/provider-types.ts";
 
 export const DEFAULT_TEST_URL = "https://www.google.com";
@@ -173,6 +173,143 @@ export class Egress {
     } catch (error) {
       await closed(opened);
       throw toEgressError(error, viaProxy);
+    }
+  }
+
+  /**
+   * Opens a raw TCP stream to target through the configured egress policy.
+   * With a proxy enabled nothing is dialed directly; credentials never appear in errors.
+   */
+  async openTunnel(target: { host: string; port: number }, signal: AbortSignal): Promise<Socket> {
+    const host = typeof target.host === "string" ? target.host.trim() : "";
+    const port = target.port;
+    if (!host || /[\s/?#\\@]/.test(host) || /[\x00-\x1f\x7f]/.test(host) || !Number.isInteger(port) || port < 1 || port > 65_535) {
+      throw new EgressError("invalid_upstream_url", "Invalid tunnel destination.");
+    }
+    if (signal.aborted) throw new EgressError("aborted", ABORTED);
+
+    const privateAllowed = assertTunnelReachable(host, port, this.privateOrigins);
+    const row = this.row();
+    const timeout = this.connectTimeout;
+
+    if (row?.enabled === 1) {
+      if (row.credential_required === 1) throw new EgressError("proxy_credential_required", CREDENTIAL_REQUIRED);
+      let proxy: ProxyUrl;
+      let credential: Credential | null;
+      try {
+        proxy = parseProxyUrl(row.proxy_url);
+        credential = this.openCredential(row);
+      } catch (error) {
+        throw toEgressError(error, true);
+      }
+      if (proxy.kind === "socks5") {
+        return await this.openSocksTunnel(proxy, credential, host, port, timeout, signal);
+      }
+      return await this.openConnectTunnel(proxy, credential, host, port, timeout, signal);
+    }
+
+    const socket = privateAllowed
+      ? connect({ host, port })
+      : connect({ host, port, lookup: publicLookup(this.options.resolve) });
+    void this.track(socket);
+    try {
+      await waitForSocketEvent(socket, "connect", timeout, signal, false);
+      return socket.setNoDelay(true);
+    } catch (error) {
+      socket.destroy();
+      throw error;
+    }
+  }
+
+  private async openSocksTunnel(
+    proxy: ProxyUrl,
+    credential: Credential | null,
+    host: string,
+    port: number,
+    timeout: number,
+    signal: AbortSignal,
+  ): Promise<Socket> {
+    const socket = connect({ host: proxy.hostname, port: proxy.port });
+    void this.track(socket);
+    const onAbort = () => socket.destroy(new EgressError("aborted", ABORTED));
+    signal.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => socket.destroy(new EgressError("connect_timeout", "The connection could not be established in time.")), timeout);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", resolve);
+        socket.once("error", reject);
+        socket.once("close", () => reject(new EgressError("proxy_failed", PROXY_FAILED)));
+      });
+      await SocksClient.createConnection({
+        command: "connect",
+        proxy: {
+          host: proxy.hostname,
+          port: proxy.port,
+          type: 5,
+          ...(credential ? { userId: credential.username, password: credential.password } : {}),
+        },
+        destination: { host, port },
+        timeout,
+        existing_socket: socket,
+      });
+      if (signal.aborted) throw new EgressError("aborted", ABORTED);
+      return socket.setNoDelay(true);
+    } catch {
+      socket.destroy();
+      if (signal.aborted) throw new EgressError("aborted", ABORTED);
+      // Never forward the raw error object: it may carry the proxy credential.
+      throw new EgressError("proxy_failed", PROXY_FAILED);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private async openConnectTunnel(
+    proxy: ProxyUrl,
+    credential: Credential | null,
+    host: string,
+    port: number,
+    timeout: number,
+    signal: AbortSignal,
+  ): Promise<Socket> {
+    const socket = tlsConnect({
+      host: proxy.hostname,
+      port: proxy.port,
+      ...VERIFIED_TLS,
+      ...(isIP(proxy.hostname) ? {} : { servername: proxy.hostname }),
+    });
+    void this.track(socket);
+    const onAbort = () => socket.destroy(new EgressError("aborted", ABORTED));
+    signal.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => socket.destroy(new EgressError("connect_timeout", "The connection could not be established in time.")), timeout);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.once("secureConnect", resolve);
+        socket.once("error", reject);
+        socket.once("close", () => reject(new EgressError("proxy_failed", PROXY_FAILED)));
+      });
+      if (signal.aborted) throw new EgressError("aborted", ABORTED);
+      const authority = isIP(host) === 6 ? `[${host}]:${port}` : `${host}:${port}`;
+      const lines = [`CONNECT ${authority} HTTP/1.1`, `Host: ${authority}`];
+      if (credential) {
+        lines.push(`Proxy-Authorization: Basic ${Buffer.from(`${credential.username}:${credential.password}`).toString("base64")}`);
+      }
+      socket.write(`${lines.join("\r\n")}\r\n\r\n`);
+      const header = await readConnectResponse(socket);
+      const statusLine = header.slice(0, header.indexOf("\r\n") === -1 ? header.length : header.indexOf("\r\n"));
+      if (!/^HTTP\/1\.[01] 200(?:\s|$)/.test(statusLine)) {
+        throw new EgressError("proxy_failed", PROXY_FAILED);
+      }
+      if (signal.aborted) throw new EgressError("aborted", ABORTED);
+      return socket.setNoDelay(true);
+    } catch (error) {
+      socket.destroy();
+      if (signal.aborted) throw new EgressError("aborted", ABORTED);
+      throw toEgressError(error, true);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
     }
   }
 
@@ -373,6 +510,85 @@ async function closed(sockets: OpenedSockets): Promise<void> {
 
 function context(proxy: ProxyUrl): string {
   return `egress|${proxy.href}`;
+}
+
+function assertTunnelReachable(host: string, port: number, privateOrigins: ReadonlySet<string>): boolean {
+  const originHost = isIP(host) === 6 ? `[${host}]` : host.toLowerCase();
+  const httpsOrigin = port === 443 ? `https://${originHost}` : `https://${originHost}:${port}`;
+  const httpOrigin = port === 80 ? `http://${originHost}` : `http://${originHost}:${port}`;
+  if (privateOrigins.has(httpsOrigin) || privateOrigins.has(httpOrigin)) return true;
+  const internal = isIP(host)
+    ? !isPublicAddress(host)
+    : !host.includes(".") || /\.(?:localhost|local|internal|)$/.test(host.toLowerCase());
+  if (internal) {
+    throw new EgressError("upstream_not_allowed", "This address is not public. The server operator can allow its exact origin in TING_PRIVATE_UPSTREAMS.");
+  }
+  return false;
+}
+
+async function waitForSocketEvent(
+  socket: Socket,
+  event: "connect",
+  timeout: number,
+  signal: AbortSignal,
+  viaProxy: boolean,
+): Promise<void> {
+  const onAbort = () => socket.destroy(new EgressError("aborted", ABORTED));
+  signal.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => socket.destroy(new EgressError("connect_timeout", "The connection could not be established in time.")), timeout);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once(event, resolve);
+      socket.once("error", reject);
+      socket.once("close", () => reject(new EgressError(viaProxy ? "proxy_failed" : "connect_failed", viaProxy ? PROXY_FAILED : "The connection was refused or the host is unreachable.")));
+    });
+  } catch (error) {
+    if (signal.aborted) throw new EgressError("aborted", ABORTED);
+    throw toEgressError(error, viaProxy);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+const MAX_CONNECT_HEADER_BYTES = 16 * 1024;
+
+async function readConnectResponse(socket: Socket): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    let buffer = Buffer.alloc(0);
+    const cleanup = () => {
+      socket.off("data", onData);
+      socket.off("error", onError);
+      socket.off("close", onClose);
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new EgressError("proxy_failed", PROXY_FAILED));
+    };
+    const onData = (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      const end = buffer.indexOf("\r\n\r\n");
+      if (end >= 0) {
+        cleanup();
+        const header = buffer.subarray(0, end).toString("latin1");
+        const remainder = buffer.subarray(end + 4);
+        if (remainder.length > 0) socket.unshift(remainder);
+        resolve(header);
+        return;
+      }
+      if (buffer.length > MAX_CONNECT_HEADER_BYTES) {
+        cleanup();
+        reject(new EgressError("proxy_failed", PROXY_FAILED));
+      }
+    };
+    socket.on("data", onData);
+    socket.once("error", onError);
+    socket.once("close", onClose);
+  });
 }
 
 function parseCredential(input: unknown): Credential | null {

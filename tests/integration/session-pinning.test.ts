@@ -31,10 +31,13 @@ async function start(options: Parameters<typeof startCombo>[1] = {}, formats: Pa
   return profile;
 }
 
+const TOOL_CHAT = [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }];
+const TOOL_MESSAGES = [{ name: "ping", input_schema: { type: "object", properties: {} } }];
+
 /** What the rule of this request added, or null if nothing was changed. */
 async function marked(headers: Record<string, string> = {}, extra: object = {}): Promise<string | null> {
   setup.reset();
-  const response = await setup.ask(CHAT, extra, { headers });
+  const response = await setup.ask(CHAT, { tools: TOOL_CHAT, ...extra }, { headers });
   assert.equal(response.status, 200, await response.clone().text());
   const { messages } = setup.upstream.requests.at(-1)!.body;
   return messages.length === 1 ? null : messages.at(-1).content;
@@ -66,13 +69,28 @@ test("a session keeps its first revision through edits, renames, disabling, rebi
   assert.equal(bindings(), 5);
 });
 
-test("a request without a usable ID gets the current rules and stores nothing", async () => {
-  const profile = await start();
-  assert.equal(await marked(), "one");
-  setup.modifiers.update(profile.id, { rules: mark("two") });
-  assert.equal(await marked(), "two");
-  assert.equal(await marked({ "x-request-id": UUID, "x-session-affinity": "has space" }, { user: UUID, prompt_cache_key: UUID }), "two");
+test("a request without a usable ID skips the whole modifier pipeline, stores no binding, and records warning + reason", async () => {
+  await start();
+  assert.equal(await marked(), null);
+  assert.equal(await marked({ "x-request-id": UUID, "x-session-affinity": "has space", "user-agent": "CustomAgent/1.0 Bearer sk-secret-token-123 " + "x".repeat(200) }, { user: UUID, prompt_cache_key: UUID }), null);
   assert.equal(bindings(), 0);
+  await setup.ting.history.status();
+  const page = await setup.ting.history.requests({ from: 0, to: Date.now() + 10_000 }, null, 10);
+  const skipped = page.rows.filter((row) => row.modifier?.binding === "skipped");
+  assert.equal(skipped.length, 2);
+  assert.equal(skipped[0]!.modifierSkipReason, "no_session");
+  assert.equal(skipped[1]!.modifierSkipReason, "no_session");
+  const { events } = await setup.ting.history.events({ level: "warn" });
+  const skipEvents = events.filter((event) => event.event === "request.modifier_skipped");
+  assert.equal(skipEvents.length, 2);
+  assert.match(skipEvents[0]!.summary, /no_session/);
+  assert.match(skipEvents[0]!.summary, /openai-chat/);
+  assert.match(skipEvents[0]!.summary, /User-Agent: node/);
+  assert.match(skipEvents[1]!.summary, /no_session/);
+  assert.match(skipEvents[1]!.summary, /openai-chat/);
+  assert.match(skipEvents[1]!.summary, /CustomAgent\/1\.0 Bearer \[redacted\]/);
+  assert.doesNotMatch(skipEvents[1]!.summary, /sk-secret-token-123/);
+  assert.match(skipEvents[1]!.summary, /\.\.\./);
   const refused = await setup.ask(CHAT, {}, { headers: session("has space") });
   assert.deepEqual([refused.status, ((await refused.json()) as any).error.param], [400, "X-Ting-Session-Id"]);
   // A direct model has no sessions, so the header means nothing there.
@@ -115,11 +133,11 @@ test("the rules run once, and every candidate gets the same changed request", as
   const counting: ModifierRule = { ...markRule, transform: (input, options) => (runs++, markRule.transform(input, options)) };
   await start({ rules: [counting] }, [CHAT, "anthropic-messages", "openai-responses", CHAT]);
   Object.assign(setup.replies, { a: failing, b: failing, c: failing, d: json(TOOL_ANSWER[CHAT].body) });
-  assert.equal((await setup.ask(CHAT, { vendor: { a: [1] } }, { headers: session("s") })).status, 200);
+  assert.equal((await setup.ask(CHAT, { tools: TOOL_CHAT, vendor: { a: [1] } }, { headers: session("s") })).status, 200);
   assert.deepEqual([runs, setup.tried()], [1, ["a", "b", "c", "d"]]);
   assert.deepEqual(setup.upstream.requests.map(({ body }) => "vendor" in body), [true, false, false, true], "only the client's own protocol has a place for it");
   setup.reset();
-  assert.equal((await setup.ask(CHAT, {}, { headers: session("s") })).status, 200);
+  assert.equal((await setup.ask(CHAT, { tools: TOOL_CHAT }, { headers: session("s") })).status, 200);
   assert.deepEqual([runs, setup.tried()], [2, ["a", "b", "c", "d"]]);
   const [a, b, c, d] = setup.upstream.requests.map(({ body }) => body);
   assert.deepEqual({ ...a, model: "" }, { ...d, model: "" });
@@ -128,14 +146,14 @@ test("the rules run once, and every candidate gets the same changed request", as
 
 test("without a profile the request passes byte for byte apart from the model, and a profile without rules changes no value", async () => {
   await start();
-  const body = '{"model":"best","messages":[{"role":"user","content":"hi"}],"seed":9007199254740993,"p":0.1234567890123456789,"x":{"b":null,"a":[]}}';
+  const body = '{"model":"best","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"ping"}}],"seed":9007199254740993,"p":0.1234567890123456789,"x":{"b":null,"a":[]}}';
   setup.combos.update(setup.combo.id, { profileId: null });
   assert.equal((await setup.post(CHAT, body, { headers: session("none") })).status, 200);
   assert.equal(setup.upstream.requests[0]!.text, body.replace('"best"', '"real-a"'));
   setup.combos.update(setup.combo.id, { profileId: setup.modifiers.create({ name: "Empty" }).id });
   assert.equal((await setup.post(CHAT, body, { headers: session("empty") })).status, 200);
   // Only the keys of the protocol are put in order. The text shows that the numbers are exact.
-  assert.equal(setup.upstream.requests[1]!.text, '{"model":"real-a","messages":[{"role":"user","content":"hi"}],"p":0.1234567890123456789,"seed":9007199254740993,"x":{"b":null,"a":[]}}');
+  assert.equal(setup.upstream.requests[1]!.text, '{"model":"real-a","messages":[{"role":"user","content":"hi"}],"p":0.1234567890123456789,"seed":9007199254740993,"tools":[{"type":"function","function":{"name":"ping"}}],"x":{"b":null,"a":[]}}');
 });
 
 test("a rule that fails, cheats or is gone ends the request instead of being left out", async (t) => {
@@ -154,14 +172,14 @@ test("a rule that fails, cheats or is gone ends the request instead of being lef
   for (const { type } of rules) {
     const { id } = setup.modifiers.create({ name: type, rules: [{ type, version: 1 }] });
     setup.combos.update(setup.combo.id, { profileId: id });
-    const response = await setup.ask(CHAT);
+    const response = await setup.ask(CHAT, { tools: TOOL_CHAT }, { headers: session(`rule-${type}`) });
     assert.deepEqual([response.status, ((await response.json()) as any).error.code], expected[type] ?? [503, "context_modifier_failed"], type);
   }
   // A session that was pinned by a release with another rule.
   setup.ting.db.exec("INSERT INTO modifier_profiles (id, name, status, created_at, updated_at) VALUES ('gone', 'gone', 'active', 1, 1)");
   setup.ting.db.exec(`INSERT INTO modifier_revisions VALUES ('gone', 1, '[{"type":"gone","version":1,"options":{}}]', 1)`);
   setup.combos.update(setup.combo.id, { profileId: "gone" });
-  assert.equal((await setup.ask(CHAT)).status, 503);
+  assert.equal((await setup.ask(CHAT, { tools: TOOL_CHAT }, { headers: session("rule-gone") })).status, 503);
   assert.deepEqual(setup.tried(), []);
   assert.doesNotMatch(lines.join("\n"), /private text/);
 });
@@ -204,7 +222,7 @@ test("a request that finds no room for its copies pins nothing wrong and leaves 
   const twice = setup.modifiers.create({ name: "Twice", rules: [...mark("one"), ...mark("two")] });
   setup.combos.update(setup.combo.id, { profileId: twice.id });
   for (let round = 0; round < 3; round++) {
-    const refused = await setup.ask(CHAT, { pad: "x".repeat(2_500) }, { headers: session("s") });
+    const refused = await setup.ask(CHAT, { tools: TOOL_CHAT, pad: "x".repeat(2_500) }, { headers: session("s") });
     assert.deepEqual([refused.status, ((await refused.json()) as any).error.code], [503, "server_busy"]);
     assert.equal(await marked(session("s")), "two", `round ${round}`);
   }
@@ -223,7 +241,7 @@ test("a modified request holds its memory until the answer begins and returns it
 test("first requests at the same time agree, also between processes and while the profile changes", async () => {
   const profile = await start();
   const answers = await Promise.all(Array.from({ length: 20 }, async () => {
-    const response = await setup.ask(CHAT, {}, { headers: session("same") });
+    const response = await setup.ask(CHAT, { tools: TOOL_CHAT }, { headers: session("same") });
     return response.status;
   }));
   assert.deepEqual(new Set(answers), new Set([200]));
@@ -248,16 +266,16 @@ test("a full store refuses new sessions only, until the operator makes room", as
   await start({ sessionLimits: { perKey: 2, total: 3 } });
   const { keys, ting } = setup;
   assert.deepEqual([await marked(session("s1")), await marked(session("s2"))], ["one", "one"]);
-  const refused = await setup.ask(CHAT, {}, { headers: session("s3") });
+  const refused = await setup.ask(CHAT, { tools: TOOL_CHAT }, { headers: session("s3") });
   assert.deepEqual([refused.status, refused.headers.get("x-should-retry"), ((await refused.json()) as any).error.code], [503, "false", "session_storage_full"]);
-  assert.deepEqual([await marked(session("s1")), await marked(), bindings()], ["one", "one", 2]);
+  assert.deepEqual([await marked(session("s1")), await marked(), bindings()], ["one", null, 2]);
   const second = keys.create("second");
   const auth = { authorization: `Bearer ${second.secret}` };
   assert.equal(await marked({ ...session("s1"), ...auth }), "one");
-  assert.equal((await setup.ask(CHAT, {}, { headers: { ...session("s2"), ...auth } })).status, 503, "the total");
+  assert.equal((await setup.ask(CHAT, { tools: TOOL_CHAT }, { headers: { ...session("s2"), ...auth } })).status, 503, "the total");
   keys.revoke(second.key.id);
   assert.equal(bindings(), 2, "sessions of a revoked key can never be used again");
-  assert.equal((await setup.ask(CHAT, {}, { headers: { ...session("s1"), ...auth } })).status, 401);
+  assert.equal((await setup.ask(CHAT, { tools: TOOL_CHAT }, { headers: { ...session("s1"), ...auth } })).status, 401);
 
   // Nothing expires by itself; the operator chooses what was unused for long enough.
   const later = (days: number) => new SessionBindings(ting.db, undefined, () => Date.now() + days * 86_400_000);
@@ -299,23 +317,23 @@ test("a blank X-Ting-Session-Id is refused before anything is pinned or sent", a
   assert.deepEqual([setup.tried(), bindings()], [[], 0]);
 });
 
-test("ambiguous Claude metadata gets the current rules and is not pinned", async () => {
+test("ambiguous Claude metadata skips the modifier pipeline and is not pinned", async () => {
   const profile = await start({}, ["anthropic-messages"]);
   setup.replies.a = json(TOOL_ANSWER["anthropic-messages"].body);
   const ask = async (userId: string) => {
-    const response = await setup.ask("anthropic-messages", { metadata: { user_id: userId } });
+    const response = await setup.ask("anthropic-messages", { tools: TOOL_MESSAGES, metadata: { user_id: userId } });
     assert.equal(response.status, 200);
     return setup.upstream.requests.at(-1)!.body;
   };
   const clean = `{"device_id":"d","account_uuid":"","session_id":"${UUID}"}`;
   const hidden = String.raw`{"device_id":"d","account_uuid":"","session\u005fid":"7c9e6679-7425-40de-944b-e07fc1f90ae7","session_id":"${UUID}"}`;
-  assert.equal((await ask(hidden)).messages.at(-1).content, "one");
+  assert.equal((await ask(hidden)).messages.at(-1).content, "hi");
   assert.equal(bindings(), 0);
   await ask(clean);
   assert.equal(bindings(), 1);
   setup.modifiers.update(profile.id, { rules: mark("two") });
   const body = await ask(hidden);
-  assert.deepEqual([body.messages.at(-1).content, body.metadata.user_id], ["two", hidden], "it does not get the session of the ID it repeats");
+  assert.deepEqual([body.messages.at(-1).content, body.metadata.user_id], ["hi", hidden], "it skips the modifier pipeline and does not get the session of the ID it repeats");
   assert.equal((await ask(clean)).messages.at(-1).content, "one");
 });
 

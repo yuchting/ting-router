@@ -3,6 +3,7 @@ import { AppError } from "./errors.ts";
 import { bodyCost, type Reservation, type WorkBudget } from "./inference/budget.ts";
 import { MCP_TOOLS } from "./mcp/protocol.ts";
 import { requiredMcpTools } from "./mcp/presence.ts";
+import { HEADROOM_COMPRESS_TYPE, HEADROOM_COMPRESS_VERSION, isHeadroomCcrMode } from "./headroom-compress-rule.ts";
 import { estimateInjectionLimit, renderSystemInjection, type RenderedSystemInjection, type SkillInjectionEntry } from "./modifier-injection.ts";
 import { parseRules, readDescriptors, type Rule } from "./modifier-rules.ts";
 import type { Modifiers } from "./modifiers.ts";
@@ -80,13 +81,19 @@ export function renderModifierPreview(
       }
     }
 
-    const estimate = estimateInjectionLimit({ bytes: 0, values: 0 }, entries);
+    const headroomCcr = descriptors.some(
+      (descriptor) =>
+        descriptor.type === HEADROOM_COMPRESS_TYPE &&
+        descriptor.version === HEADROOM_COMPRESS_VERSION &&
+        isHeadroomCcrMode(descriptor.options),
+    );
+    const estimate = estimateInjectionLimit({ bytes: 0, values: 0 }, entries, headroomCcr);
     const totalCost = bindBytes + bodyCost(estimate.bytes, estimate.values);
     if (totalCost > 0 && !reservation.hold(totalCost)) {
       throw new AppError(503, "server_busy", "The server is busy. Try again shortly.");
     }
 
-    const rendered = renderSystemInjection({ skills: entries });
+    const rendered = renderSystemInjection({ skills: entries, headroomCcr });
     const combinedText = rendered.containers.join("\n\n");
     const textSha256 = createHash("sha256").update(combinedText).digest("hex");
     handedOff = true;

@@ -15,6 +15,7 @@ import { Worker } from "node:worker_threads";
 import { tempDir } from "../support/temp.ts";
 import { findClient, runClient, type Client } from "./clients.ts";
 import { startFixture, type Fault, type Fixture } from "./fixture.ts";
+import type { HeadroomFault } from "./headroom.ts";
 import { listeners, unsettledListeners } from "./listener-check.ts";
 import { contractOf, parseCommand, VENDORS, type CaseSpec, type ClientName, type Json, type Plan, type Vendor } from "./plan.ts";
 import type { RehearsalOutput, RehearsalWork } from "./rehearsal-worker.ts";
@@ -142,7 +143,7 @@ function runWorker(work: RehearsalWork): Promise<RehearsalOutput> {
   });
 }
 
-async function rehearse(ids: string[], { vendor = "deepseek" as Vendor["id"], fault = null as Fault | null, timeoutMs = 60_000 } = {}): Promise<Rehearsal> {
+async function rehearse(ids: string[], { vendor = "deepseek" as Vendor["id"], fault = null as Fault | null, headroomFault = null as HeadroomFault | null, headroomCache = process.env.TING_HEADROOM_CACHE ?? null, timeoutMs = 60_000 } = {}): Promise<Rehearsal> {
   return clientSlot(async () => {
     const home = tempDir();
     try {
@@ -150,7 +151,7 @@ async function rehearse(ids: string[], { vendor = "deepseek" as Vendor["id"], fa
       try {
         fixture.fault = fault;
         const file = join(home.path, "result.jsonl");
-        const { said, credential } = await runWorker({ vendor, ids, origin: fixture.origin, file, timeoutMs, clients });
+        const { said, credential } = await runWorker({ vendor, ids, origin: fixture.origin, file, timeoutMs, clients, headroomCache, headroomFault });
         const rows = rowsOf(file);
         return { rows, cases: rows.filter(({ type }) => type === "case"), text: readFileSync(file, "utf8"), said, fixture, credential };
       } finally {
@@ -164,8 +165,9 @@ async function rehearse(ids: string[], { vendor = "deepseek" as Vendor["id"], fa
 
 /** Runs a launcher as an operator does. */
 function launch(vendor: Vendor["id"], args: string[], env: Record<string, string>, cwd: string, launchers = import.meta.dirname): { child: ChildProcess; done: Promise<{ code: number | null; output: string }> } {
+  const cacheEnv = process.env.TING_HEADROOM_CACHE ? { TING_HEADROOM_CACHE: process.env.TING_HEADROOM_CACHE } : {};
   const child = spawn(join(launchers, `${vendor}-live-smoke.sh`), args, {
-    cwd, env: { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, TING_CLAUDE: clients.get("claude")!.path, TING_OPENCODE: clients.get("opencode")!.path, ...env } as unknown as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"],
+    cwd, env: { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, TING_CLAUDE: clients.get("claude")!.path, TING_OPENCODE: clients.get("opencode")!.path, ...cacheEnv, ...env } as unknown as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
   for (const stream of [child.stdout!, child.stderr!]) stream.setEncoding("utf8").on("data", (chunk) => (output += chunk));
@@ -188,10 +190,12 @@ const FIXTURE_NON_PASSES = new Map([
   ["deepseek:failover-opencode-messages", ["opaque_unverified", "opaque_unverified"]],
 ]);
 
+const expectedPosts = ({ task, maxPosts }: CaseSpec) => task === "headroom-compress" ? 4 : maxPosts;
+
 function assertLauncherOutcomes(plan: Plan, rows: Json[], code: number | null, output: string): void {
   const cases = rows.filter(({ type }) => type === "case");
   assert.deepEqual(cases.map((row) => [row.case, row.posts, row.blocked, row.clientOutsideAttempts, row.clientLeftovers, row.injectedFailures ?? 0]),
-    plan.cases.map(({ id, maxPosts, task }) => [id, maxPosts, 0, 0, 0, Number(task === "failover")]));
+    plan.cases.map((spec) => [spec.id, expectedPosts(spec), 0, 0, 0, Number(spec.task === "failover")]));
   for (const row of cases) {
     assert.deepEqual([row.outcome, row.category], row.outcome === "passed" ? ["passed", "none"] : FIXTURE_NON_PASSES.get(`${plan.vendor.id}:${row.case}`), row.case);
   }
@@ -200,12 +204,13 @@ function assertLauncherOutcomes(plan: Plan, rows: Json[], code: number | null, o
   const known = cases.filter(({ outcome }) => outcome === "known_client_limitation").length;
   const modelWrong = cases.filter(({ outcome }) => outcome === "model_wrong_answer").length;
   const summary = rows.at(-1)!;
-  const unverified = Number(summary.backlogUnverified?.reasoning_unverified ?? 0) + Number(summary.backlogUnverified?.opaque_unverified ?? 0);
+  const unverified = Number(summary.backlogUnverified?.reasoning_unverified ?? 0) + Number(summary.backlogUnverified?.opaque_unverified ?? 0) + Number(summary.headroom?.headroom_unverified ?? 0);
+  const totalPosts = plan.cases.reduce((sum, spec) => sum + expectedPosts(spec), 0);
   assert.equal(code, failed + unverified === 0 ? 0 : 1, output);
   assert.deepEqual([summary.passed, summary.failed, summary.nonBlocking], [passed, failed, { model_wrong_answer: modelWrong, known_client_limitation: known }]);
   const local = plan.maxInjections ? `; ${plan.maxInjections} of at most ${plan.maxInjections} local injected failures (not sent)` : "";
-  assert.ok(output.includes(`NOT a live result: ${passed} passed, ${failed} failed, 0 unsupported, 0 not run, ${plan.maxPosts} of at most ${plan.maxPosts} requests used${local}. Non-blocking (not passed): ${modelWrong} model wrong answer, ${known} known client limitation.`));
-  assert.equal(summary.usage.requests, plan.maxPosts);
+  assert.ok(output.includes(`NOT a live result: ${passed} passed, ${failed} failed, 0 unsupported, 0 not run, ${totalPosts} of at most ${plan.maxPosts} requests used${local}. Non-blocking (not passed): ${modelWrong} model wrong answer, ${known} known client limitation.`));
+  assert.equal(summary.usage.requests, totalPosts);
   assert.equal(summary.injectedFailures ?? 0, plan.maxInjections);
 }
 
@@ -248,8 +253,9 @@ function checkLaunchers(): void {
         assertLauncherOutcomes(plan, rows, code, output);
         for (const row of rows.filter(({ type }) => type === "case")) assert.equal(typeof row.usage.tokens.output.known, "number");
         const models = new Map<string, number>();
-        for (const { model, maxPosts, backupModel } of plan.cases) {
-          models.set(model, (models.get(model) ?? 0) + maxPosts - Number(!!backupModel));
+        for (const spec of plan.cases) {
+          const { model, backupModel } = spec;
+          models.set(model, (models.get(model) ?? 0) + expectedPosts(spec) - Number(!!backupModel));
           if (backupModel) models.set(backupModel, (models.get(backupModel) ?? 0) + 1);
         }
         assert.deepEqual(rows.filter(({ type }) => type === "model").map(({ model, usage }) => [model, usage.requests]), [...models]);
@@ -605,6 +611,60 @@ void describe("independent real-client fixture checks", { concurrency: true }, (
     assert.equal(row.checks?.marker, true);
     assert.equal(fixture.requests.length, 2);
     for (const payload of REASONING_PAYLOADS) assert.ok(!text.includes(payload) && !said.includes(payload));
+  });
+
+  test("Headroom tier passes all four tracks green against real Headroom 0.47.0 and real /mcp without leaking content", async () => {
+    await together(vendors, async (vendor) => {
+      const specs = parseCommand(vendor, ["--tier", "headroom"]).plan.cases;
+      const run = await rehearse(specs.map(({ id }) => id), { vendor, timeoutMs: 90_000 });
+      assert.equal(run.cases.length, 8);
+      for (const [index, row] of run.cases.entries()) {
+        const spec = specs[index]!;
+        assert.deepEqual([row.outcome, row.category], ["passed", "none"], `${vendor}:${spec.id} ${JSON.stringify(row.headroom)}`);
+        if (spec.task === "headroom-compress") {
+          assert.equal(row.posts, 4, spec.id);
+          assert.deepEqual([row.headroom.systemInjected, row.headroom.mcpInjected, row.headroom.compressed, row.headroom.secretRemovedBeforeUpstream, row.headroom.ccrMarkerObserved], [true, true, true, true, true], spec.id);
+          assert.deepEqual([row.headroom.retrieved, row.headroom.retrievedContentMatched, row.headroom.retrievedRecompressed, row.headroom.prefixPreserved], [true, true, false, true], spec.id);
+          assert.ok(row.headroom.continueCacheRead > 0, spec.id);
+        } else {
+          assert.equal(row.posts, 1, spec.id);
+          assert.deepEqual([row.headroom.untouched, row.headroom.modifierPipeline, row.headroom.modifierSkipReason, row.headroom.sessionBindings], [true, "no_tools", "no_tools", 0], spec.id);
+        }
+      }
+      for (const raw of run.fixture.requests) {
+        const secret = /audit_code=(HR-[0-9A-F]{10})/.exec(JSON.stringify(raw.body))?.[1];
+        if (secret) {
+          assert.ok(!run.text.includes(secret) && !run.said.includes(secret));
+        }
+      }
+    });
+  });
+
+  test("Headroom tier distinguishes every new non-pass and failure verdict with real clients and fixture faults", async () => {
+    await together([
+      ["headroom-claude-messages-compress", { fault: "headroom-skip-retrieve" as Fault }, "headroom_unverified", "headroom_unverified"],
+      ["headroom-claude-messages-compress", { fault: "headroom-wrong-answer" as Fault }, "model_wrong_answer", "model_wrong_answer"],
+      ["headroom-claude-messages-compress", { headroomFault: "headroom-no-compress" as HeadroomFault }, "failed", "headroom_compression_missing"],
+      ["headroom-claude-messages-compress", { headroomFault: "headroom-retrieve-corrupt" as HeadroomFault }, "failed", "headroom_retrieve_mismatch"],
+      ["headroom-claude-messages-compress", { headroomFault: "headroom-prefix-drift" as HeadroomFault }, "failed", "headroom_prefix_changed"],
+      ["headroom-opencode-chat-passthrough", { headroomFault: "headroom-passthrough-inject" as HeadroomFault }, "failed", "headroom_passthrough_modified"],
+      ["headroom-opencode-chat-compress", { fault: "reject-continuation" as Fault }, "failed", "provider_request_rejected"],
+    ] as const, async ([id, opts, expectedOutcome, expectedCategory]) => {
+      const { cases: [row] } = await rehearse([id], { ...opts, timeoutMs: 90_000 });
+      assert.deepEqual([row?.outcome, row?.category], [expectedOutcome, expectedCategory], `${id} ${JSON.stringify(opts)} -> ${JSON.stringify(row)}`);
+    });
+    const looped = await rehearse(["headroom-opencode-chat-compress"], { fault: "loop", timeoutMs: 90_000 });
+    assert.deepEqual([looped.cases[0]?.outcome, looped.cases[0]?.posts], ["failed", 5]);
+    assert.equal(looped.fixture.requests.length, 5);
+  });
+
+  test("Headroom rehearsal refuses cleanly when TING_HEADROOM_CACHE is missing", async (t) => {
+    const home = tempDir();
+    t.after(home.remove);
+    const { code, output } = await launch("deepseek", ["--rehearse", "--tier", "headroom", "--log", join(home.path, "result.jsonl")], { TING_HEADROOM_CACHE: join(home.path, "missing") }, home.path).done;
+    assert.equal(code, 2);
+    assert.match(output, /Refused: Headroom 0\.47\.0 cache is missing/);
+    assert.deepEqual(readdirSync(home.path), []);
   });
 
   test("a client that wants more requests than its case has is stopped before the provider gets them", async () => {

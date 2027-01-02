@@ -172,7 +172,9 @@ test("strictMcpCheck toggle applies immediately to pinned sessions and preserves
   const sw = page.getByRole("switch", { name: /Strict MCP check/i });
   assert.equal(await sw.getAttribute("aria-checked"), "true");
   await sw.click();
-  await page.getByText(/Applies immediately.*pinned sessions/i).first().waitFor();
+  await page.getByRole("status").filter({
+    hasText: "Strict MCP check is now off. Applies immediately to the next request, including already-pinned sessions.",
+  }).waitFor();
   assert.equal(await sw.getAttribute("aria-checked"), "false");
 
   // Unsaved draft rules were preserved!

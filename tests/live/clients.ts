@@ -9,7 +9,7 @@ import { listenLoopback } from "../support/proxy.ts";
 import { tempDir } from "../support/temp.ts";
 import { ALIAS, type Gateway } from "./gateway.ts";
 import { HEADROOM_LOG_COMMAND, HEADROOM_MCP_SERVER, HEADROOM_MCP_TOOLS, HEADROOM_SHELL_TOOL } from "./headroom.ts";
-import { chained, UsageError, type CaseSpec, type ClientName, type Contract, type Json } from "./plan.ts";
+import { chained, isHeadroomToolTask, UsageError, type CaseSpec, type ClientName, type Contract, type Json } from "./plan.ts";
 
 /** The first synthetic file. Cache cases add a second with an unpredictable name. */
 export const NOTE = "note.txt";
@@ -258,7 +258,7 @@ const claude: Setup = ({ spec, contract, gateway, directory, prompt, readable, r
     CLAUDE_CODE_MAX_RETRIES: "0", CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1", DISABLE_COMPACT: "1", CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1", CLAUDE_CODE_ATTRIBUTION_HEADER: "0",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_DISABLE_FEATURE_FLAGS: "1", CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1", DISABLE_UPDATES: "1",
   };
-  if (spec.task === "headroom-compress") {
+  if (isHeadroomToolTask(spec)) {
     const mcpConfig = join(directory, "mcp.json");
     const claudeSettings = join(directory, "settings.json");
     writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { [HEADROOM_MCP_SERVER]: { type: "http", url: `${gateway.origin}/mcp`, headers: { Authorization: `Bearer ${gateway.secret}` } } } }), { mode: 0o600 });
@@ -301,7 +301,7 @@ const PACKAGES = { "openai-chat": "@opencode/ai/providers/openai-compatible", "o
 const openCode: Setup = ({ spec, contract, gateway, directory, prompt, readable, resumeSession }) => {
   const config = join(directory, ".config", "opencode");
   mkdirSync(config, { recursive: true });
-  const isCompress = spec.task === "headroom-compress";
+  const isCompress = isHeadroomToolTask(spec);
   const provider = {
     package: PACKAGES[spec.protocol],
     settings: { baseURL: `${gateway.origin}/v1`, apiKey: gateway.secret, ...(spec.protocol === "openai-responses" ? { transport: "http" } : {}) },

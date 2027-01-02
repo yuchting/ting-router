@@ -7,7 +7,7 @@ import type { Protocol } from "../../shared/provider-types.ts";
 import { TOOL } from "./clients.ts";
 import { OpaqueTurnWitness, witnessFailover, type FailoverWitnessResult } from "./combo-witness.ts";
 import { HEADROOM_ALLOWED_TOOLS } from "./headroom.ts";
-import { CACHE_PAUSE_MS, needsReplay, outboundContract, upstreamOf, UsageError, type CaseSpec, type Contract, type Json, type Plan } from "./plan.ts";
+import { CACHE_PAUSE_MS, isHeadroomToolTask, needsReplay, outboundContract, upstreamOf, UsageError, type CaseSpec, type Contract, type Json, type Plan } from "./plan.ts";
 import { missingReasoning, ReasoningWitness, type ReasoningInspection, type ReasoningShape } from "./reasoning.ts";
 import { OpenRouterCostObserver } from "./reported-cost.ts";
 import { StreamWitness } from "./stream-witness.ts";
@@ -247,12 +247,12 @@ export class Gate {
       const type: unknown = tool.type;
       const name: unknown = toolName(tool);
       const validType = type === (protocol === "anthropic-messages" ? undefined : "function");
-      if (spec.task === "headroom-compress") {
+      if (isHeadroomToolTask(spec)) {
         return validType && typeof name === "string" && HEADROOM_ALLOWED_TOOLS[spec.client].includes(name);
       }
       return validType && name === TOOL[spec.client];
     };
-    const maxTools = spec.task === "short" || spec.task === "headroom-passthrough" ? 0 : spec.task === "headroom-compress" ? HEADROOM_ALLOWED_TOOLS[spec.client].length : 1;
+    const maxTools = spec.task === "short" || spec.task === "headroom-passthrough" ? 0 : isHeadroomToolTask(spec) ? HEADROOM_ALLOWED_TOOLS[spec.client].length : 1;
     const toolsUnique = !Array.isArray(tools) || new Set(tools.map(toolName)).size === tools.length;
     const isPlanned =
       Object.keys(body).every((name) => known.includes(name)) &&

@@ -190,7 +190,7 @@ const FIXTURE_NON_PASSES = new Map([
   ["deepseek:failover-opencode-messages", ["opaque_unverified", "opaque_unverified"]],
 ]);
 
-const expectedPosts = ({ task, maxPosts }: CaseSpec) => task === "headroom-compress" ? 4 : maxPosts;
+const expectedPosts = ({ task, maxPosts }: CaseSpec) => task === "headroom-compress" || task === "headroom-restart" ? 4 : maxPosts;
 
 function assertLauncherOutcomes(plan: Plan, rows: Json[], code: number | null, output: string): void {
   const cases = rows.filter(({ type }) => type === "case");
@@ -656,6 +656,70 @@ void describe("independent real-client fixture checks", { concurrency: true }, (
     const looped = await rehearse(["headroom-opencode-chat-compress"], { fault: "loop", timeoutMs: 90_000 });
     assert.deepEqual([looped.cases[0]?.outcome, looped.cases[0]?.posts], ["failed", 5]);
     assert.equal(looped.fixture.requests.length, 5);
+  });
+
+  test("Headroom-ext tier passes both tracks green against real Headroom 0.47.0 and real /mcp without leaking content", async () => {
+    await together(vendors, async (vendor) => {
+      const specs = parseCommand(vendor, ["--tier", "headroom-ext"]).plan.cases;
+      const run = await rehearse(specs.map(({ id }) => id), { vendor, timeoutMs: 90_000 });
+      assert.equal(run.cases.length, 8);
+      for (const [index, row] of run.cases.entries()) {
+        const spec = specs[index]!;
+        assert.deepEqual([row.outcome, row.category], ["passed", "none"], `${vendor}:${spec.id} ${JSON.stringify(row.headroom)}`);
+        if (spec.task === "headroom-lossless") {
+          assert.equal(row.posts, 3, spec.id);
+          assert.deepEqual([row.headroom.systemInjected, row.headroom.mcpCheckPassed, row.headroom.ruleRan, row.headroom.degraded, row.headroom.markerAbsent, row.headroom.prefixPreserved], [true, true, true, false, true, true], spec.id);
+          assert.equal(typeof row.headroom.inboundToolBytes, "number", spec.id);
+          assert.equal(typeof row.headroom.outboundToolBytes, "number", spec.id);
+        } else if (spec.task === "headroom-lossy") {
+          assert.equal(row.posts, 3, spec.id);
+          assert.deepEqual([row.headroom.systemInjected, row.headroom.mcpCheckPassed, row.headroom.compressed, row.headroom.surviveValueRetained, row.headroom.secretRemovedBeforeUpstream, row.headroom.markerAbsent, row.headroom.prefixPreserved], [true, true, true, true, true, true, true], spec.id);
+          assert.ok(row.headroom.outboundToolBytes < row.headroom.inboundToolBytes, spec.id);
+        } else if (spec.task === "headroom-restart") {
+          assert.equal(row.posts, 4, spec.id);
+          assert.deepEqual([row.headroom.systemInjected, row.headroom.mcpInjected, row.headroom.compressed, row.headroom.surviveValueRetained, row.headroom.secretRemovedBeforeUpstream, row.headroom.ccrMarkerObserved], [true, true, true, true, true, true], spec.id);
+          assert.deepEqual([row.headroom.sidecarRestarted, row.headroom.pidChanged, row.headroom.turn1Retrieved, row.headroom.turn2Retrieved, row.headroom.retrievedExactOriginal, row.headroom.retrievedRecompressed, row.headroom.prefixPreserved], [true, true, false, true, true, false, true], spec.id);
+        } else if (spec.task === "headroom-failopen") {
+          assert.equal(row.posts, 3, spec.id);
+          assert.deepEqual([row.headroom.systemInjected, row.headroom.mcpInjected, row.headroom.sidecarStoppedBeforeTurn1, row.headroom.sidecarRestoredBeforeTurn2, row.headroom.degradedMarked, row.headroom.turn1ForwardedUncompressed, row.headroom.markerAbsent, row.headroom.frozenHistoryCompressed, row.headroom.prefixPreserved], [true, true, true, true, true, true, true, false, true], spec.id);
+          assert.equal(row.headroom.turn2ToolBytes, row.headroom.inboundToolBytes, spec.id);
+        }
+      }
+      for (const raw of run.fixture.requests) {
+        const serialized = JSON.stringify(raw.body);
+        for (const match of serialized.matchAll(/(?:audit_code|error_code)=((?:HR|ERR)-[0-9A-F]{10})/g)) {
+          assert.ok(!run.text.includes(match[1]!) && !run.said.includes(match[1]!));
+        }
+        const cont = /Reply with only the exact token (CONT-[0-9A-F]{10})\b/.exec(serialized)?.[1];
+        if (cont) assert.ok(!run.text.includes(cont) && !run.said.includes(cont));
+      }
+    });
+  });
+
+  test("Headroom-ext tier distinguishes every new non-pass and failure verdict with real clients and fixture faults", async () => {
+    await together([
+      ["headroom-ext-claude-messages-lossless", { headroomFault: "headroom-inject-marker" as HeadroomFault }, "failed", "headroom_unexpected_marker"],
+      ["headroom-ext-claude-messages-lossless", { headroomFault: "headroom-force-degraded" as HeadroomFault }, "failed", "headroom_rule_not_applied"],
+      ["headroom-ext-claude-messages-lossless", { headroomFault: "headroom-prefix-drift" as HeadroomFault }, "failed", "headroom_prefix_changed"],
+      ["headroom-ext-claude-messages-lossless", { fault: "no-tool" as Fault }, "headroom_unverified", "headroom_unverified"],
+      ["headroom-ext-opencode-responses-lossy", { headroomFault: "headroom-no-compress" as HeadroomFault }, "failed", "headroom_compression_missing"],
+      ["headroom-ext-opencode-responses-lossy", { headroomFault: "headroom-inject-marker" as HeadroomFault }, "failed", "headroom_unexpected_marker"],
+      ["headroom-ext-opencode-responses-lossy", { fault: "headroom-wrong-answer" as Fault }, "model_wrong_answer", "model_wrong_answer"],
+      ["headroom-ext-opencode-responses-lossy", { fault: "reject-continuation" as Fault }, "failed", "provider_request_rejected"],
+      ["headroom-ext-claude-messages-restart", { fault: "headroom-early-retrieve" as Fault }, "headroom_unverified", "headroom_unverified"],
+      ["headroom-ext-claude-messages-restart", { fault: "headroom-skip-retrieve" as Fault }, "headroom_unverified", "headroom_unverified"],
+      ["headroom-ext-claude-messages-restart", { headroomFault: "headroom-lost-original" as HeadroomFault }, "failed", "headroom_retrieve_mismatch"],
+      ["headroom-ext-claude-messages-restart", { fault: "headroom-wrong-answer" as Fault }, "model_wrong_answer", "model_wrong_answer"],
+      ["headroom-ext-claude-messages-restart", { headroomFault: "headroom-prefix-drift" as HeadroomFault }, "failed", "headroom_prefix_changed"],
+      ["headroom-ext-opencode-responses-failopen", { headroomFault: "headroom-no-compress" as HeadroomFault }, "failed", "headroom_degraded_missing"],
+      ["headroom-ext-opencode-responses-failopen", { headroomFault: "headroom-compress-frozen" as HeadroomFault }, "failed", "headroom_frozen_history_compressed"],
+    ] as const, async ([id, opts, expectedOutcome, expectedCategory]) => {
+      const { cases: [row] } = await rehearse([id], { ...opts, timeoutMs: 90_000 });
+      assert.deepEqual([row?.outcome, row?.category], [expectedOutcome, expectedCategory], `${id} ${JSON.stringify(opts)} -> ${JSON.stringify(row)}`);
+    });
+    const looped = await rehearse(["headroom-ext-opencode-responses-lossless"], { fault: "loop", timeoutMs: 90_000 });
+    assert.deepEqual([looped.cases[0]?.outcome, looped.cases[0]?.posts], ["failed", 3]);
+    assert.equal(looped.fixture.requests.length, 3);
   });
 
   test("Headroom rehearsal refuses cleanly when TING_HEADROOM_CACHE is missing", async (t) => {

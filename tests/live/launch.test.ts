@@ -167,6 +167,11 @@ test("CI and a missing key without a terminal refuse, while keyless modes never 
   assert.match(headroomPlan.output, /CNY 0\.289152/);
   assert.match(headroomPlan.output, /1 GB/);
   assert.doesNotMatch(headroomPlan.output, /Using DEEPSEEK_API_KEY/);
+  const headroomExtPlan = launch("deepseek", ["--plan", "--tier", "headroom-ext"], { ...KEYS, CI: "true" });
+  assert.equal(headroomExtPlan.code, 0);
+  assert.match(headroomExtPlan.output, /CNY 0\.337344/);
+  assert.match(headroomExtPlan.output, /1 GB/);
+  assert.doesNotMatch(headroomExtPlan.output, /Using DEEPSEEK_API_KEY/);
   const ci = launch("deepseek", ["--execute"], { ...KEYS, CI: "true" });
   assert.equal(ci.code, 2);
   assert.match(ci.output, /A live run is not possible in CI/);

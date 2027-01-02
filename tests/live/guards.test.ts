@@ -50,7 +50,7 @@ function bodyFor({ vendor, cases }: Plan, protocol: Protocol, extra: Json = {}):
 // --- The command ---
 
 test("backlog tiers enumerate exact paid and injected counts", () => {
-  for (const [vendor, full, counts] of [["deepseek", 74, [8, 12, 6, 2, 24]], ["openrouter", 101, [8, 12, 9, 3, 24]]] as const) {
+  for (const [vendor, full, counts] of [["deepseek", 102, [8, 12, 6, 2, 24, 28]], ["openrouter", 129, [8, 12, 9, 3, 24, 28]]] as const) {
     const plan = (...argv: string[]) => parseCommand(vendor, argv).plan;
     assert.equal(plan().maxPosts, full);
     assert.equal(plan("--tier", "reasoning").maxPosts, counts[0]);
@@ -61,6 +61,10 @@ test("backlog tiers enumerate exact paid and injected counts", () => {
     assert.equal(plan("--tier", "headroom").cases.length, 8);
     assert.equal(plan("--tier", "headroom").maxInjections, 0);
     assert.ok(plan("--tier", "headroom").cases.every(({ reasoning, outputCap }) => reasoning === "off" && outputCap === 512));
+    assert.equal(plan("--tier", "headroom-ext").maxPosts, counts[5]);
+    assert.equal(plan("--tier", "headroom-ext").cases.length, 8);
+    assert.equal(plan("--tier", "headroom-ext").maxInjections, 0);
+    assert.ok(plan("--tier", "headroom-ext").cases.every(({ reasoning, outputCap }) => reasoning === "off" && outputCap === 512));
     assert.ok(plan("--tier", "reasoning").cases.every(({ outputCap }) => outputCap === 4096));
     assert.equal(new Set(plan("--tier", "cross").cases.map(({ protocol, upstreamProtocol }) => `${protocol}:${upstreamProtocol}`)).size, 6);
     assert.throws(() => planOf(VENDORS[vendor], [...plan().cases, plan().cases[0]!]), UsageError);
@@ -184,7 +188,7 @@ const KEYS = { DEEPSEEK_API_KEY: VENDORS.deepseek.syntheticKey(RANDOM), OPENROUT
 test("no arguments defaults to the full DeepSeek run in a terminal, with a new private log", async (t) => {
   const refused = await attempt(t, ["deepseek"], { env: KEYS, explicitLog: false });
   assert.deepEqual([refused.code, refused.reached, refused.hasData], [2, [], false]);
-  assert.match(refused.said, /at most 74 POST requests/);
+  assert.match(refused.said, /at most 102 POST requests/);
   assert.match(refused.said, /2 unsent local failures/);
   assert.match(refused.said, /Extra tiers list-price estimate.*typical.*full cap/);
   assert.match(refused.said, /Refused: A live run requires a terminal unless --execute is given/);
@@ -254,7 +258,7 @@ test("the plan is shown first, says what it does not limit, and needs neither ke
   assert.match(help.said, /non-blocking outcomes, never passed/i);
   assert.doesNotMatch(help.said, /Type "yes"|agrees to the plan/);
   assert.match(said, /Wrong computed answers.*non-blocking, never passed/);
-  for (const text of ["OpenRouter, for real and at your cost", "at most 101 POST requests", "3 unsent local failures", "8,000", "extra list-price estimate", "NOT a limit in USD", "1 GB", "Python 3.11+", "TING_HEADROOM_CACHE", ...parseCommand("openrouter", []).plan.cases.map(({ id }) => id)]) assert.ok(said.includes(text), text);
+  for (const text of ["OpenRouter, for real and at your cost", "at most 129 POST requests", "3 unsent local failures", "8,000", "extra list-price estimate", "NOT a limit in USD", "1 GB", "Python 3.11+", "TING_HEADROOM_CACHE", "Headroom-ext tier list-price estimate", ...parseCommand("openrouter", []).plan.cases.map(({ id }) => id)]) assert.ok(said.includes(text), text);
 });
 
 test("a terminal or explicitly non-terminal run starts once with the right provider", async (t) => {
@@ -676,8 +680,8 @@ test("the limit of the run holds over all cases, whatever a case may do", async 
   for (let count = 0; count < 3; count += 1) await post();
   assert.equal(await settled(fixture, 3), 3);
   assert.deepEqual([gate.posts, second.posts, second.refused], [3, 1, ["run_budget", "run_budget"]]);
-  assert.equal(VENDORS.deepseek.maxRunPosts, 74);
-  assert.equal(VENDORS.openrouter.maxRunPosts, 101);
+  assert.equal(VENDORS.deepseek.maxRunPosts, 102);
+  assert.equal(VENDORS.openrouter.maxRunPosts, 129);
 });
 
 test("the gate covers every way out of the server, and is gone afterwards", async (t) => {

@@ -43,12 +43,12 @@ test("with a modifier, native content reaches a provider of its own protocol exa
     const body = { model: "best", ...NATIVE[client] } as Record<string, any>;
     // What only the client's own provider can do is no newest turn for the others.
     if (client === MESSAGES) body.messages = [...body.messages, { role: "user", content: "last" }];
-    const first = await send(client, body);
+    const first = await send(client, body, session("s-native"));
     assert.deepEqual(setup.tried(), ["a", "b", "c"], `${client}: the others come first, and get their own translation`);
     assert.deepEqual(JSON.parse(first), { ...body, model: "real-c" }, client);
     assert.ok(first.indexOf('"zebra"') < first.indexOf('"apple"'), "the order inside a schema belongs to the client");
     // The same turn from a client that writes its keys in another order must not cost the provider's cache.
-    assert.equal(await send(client, reversed(body)), first, `${client}: one text for one value`);
+    assert.equal(await send(client, reversed(body), session("s-native")), first, `${client}: one text for one value`);
     await setup.stop();
   }
   setup = undefined as never;
@@ -82,7 +82,7 @@ test("a pinned profile takes the canonical form even without rules, and a sessio
   const { id } = setup.modifiers.create({ name: "Empty" });
   use(id);
   assert.equal(await send(CHAT, body, session("empty")), canonical, "a new session is pinned to the empty revision");
-  assert.equal(await send(CHAT, body), canonical, "without a session, the profile of the moment counts");
+  assert.equal(await send(CHAT, body), exact, "without a session, the modifier pipeline is skipped and the request passes unchanged");
   assert.equal(await send(CHAT, body, session("before")), exact, "opened before the profile was attached");
 
   use(null);
@@ -115,16 +115,21 @@ test("a request is decoded at most once, and only when an attempt needs the cano
   attach();
   assert.equal(await decoded("best", ["a", "b", "c", "d"]), 1);
   setup.replies.a = json(TOOL_ANSWER[CHAT].body);
-  assert.equal(await decoded("best", ["a"]), 1, "the same protocol, but with a modifier");
+  assert.equal(await decoded("best", ["a"]), 0, "without a session, the modifier pipeline is skipped");
+  setup.reset();
+  decode.mock.resetCalls();
+  await send(CHAT, { ...minimal(CHAT), model: "best", tools: [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }] }, session("s-prof"));
+  assert.deepEqual(setup.tried(), ["a"]);
+  assert.equal(decode.mock.callCount(), 1, "the same protocol, with a session and a modifier");
 });
 
 test("the canonical form is part of the shared memory allowance and is given back", async () => {
   // About 420,000 bytes for the request itself. Its 400 messages need room of their own in the canonical form.
   await start([CHAT, MESSAGES], { limits: { maxWorkBytes: 480_000 } });
   const messages = Array.from({ length: 400 }, () => ({ role: "user", content: "x" }));
-  const ask = async (model: string, extra: object = {}) => {
+  const ask = async (model: string, extra: object = {}, headers: Record<string, string> = {}) => {
     setup.reset();
-    const response = await setup.post(CHAT, { model, messages, ...extra });
+    const response = await setup.post(CHAT, { model, messages, ...extra }, { headers });
     return [response.status, response.status === 200 ? null : ((await response.json()) as any).error.code, setup.tried().length];
   };
   for (let round = 0; round < 3; round++) {
@@ -136,7 +141,7 @@ test("the canonical form is part of the shared memory allowance and is given bac
   setup.replies.a = down;
   assert.deepEqual(await ask("best"), [503, "server_busy", 1], "only when its turn has come, and no other candidate is asked");
   attach();
-  assert.deepEqual(await ask("best"), [503, "server_busy", 0]);
+  assert.deepEqual(await ask("best", { tools: [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }] }, session("s-mem")), [503, "server_busy", 0]);
 });
 
 test("without a modifier, a request of the same protocol is forwarded byte for byte apart from the model", async () => {
@@ -155,7 +160,7 @@ test("numbers beyond a double and unusual keys survive the canonical form", asyn
   await start([CHAT]);
   attach();
   const text = '{"model":"best","messages":[{"role":"user","content":"hi","__proto__":{"x":1}}],"seed":9007199254740993,"vendor":{"p":0.1234567890123456789,"__proto__":[1]},"__proto__":null}';
-  const sent = await send(CHAT, text);
+  const sent = await send(CHAT, text, session("s-num"));
   for (const part of ['"__proto__":{"x":1}', '"seed":9007199254740993', '"vendor":{"p":0.1234567890123456789,"__proto__":[1]}', '"__proto__":null', '"model":"real-a"']) assert.ok(sent.includes(part), `${part} in ${sent}`);
 });
 
@@ -165,7 +170,7 @@ test("no attempt changes what the next one gets, whatever protocols they speak",
   const tools = [{ name: "f", input_schema: { type: "object", properties: {} } }];
   const messages = [{ role: "user", content: "hi" }, { role: "assistant", content: [{ type: "thinking", thinking: "unsigned", signature: "" }, { type: "tool_use", id: "t", name: "f", input: { b: 1, a: 2 } }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] }];
   Object.assign(setup.replies, { a: down, b: down, c: down });
-  const last = await send(MESSAGES, { model: "best", max_tokens: 64, tools, messages });
+  const last = await send(MESSAGES, { model: "best", max_tokens: 64, tools, messages }, session("s-no-mutate"));
   assert.deepEqual(setup.tried(), ["a", "b", "c", "d"]);
   const [a, b, c] = setup.upstream.requests.map(({ text }) => text) as [string, string, string];
   assert.equal(a.replace("real-a", "real-d"), last);
@@ -255,7 +260,7 @@ test("a marker that a rule adds counts like one of the client", async (t) => {
   serve("a", "my-model");
   move(t, "a", OFFICIAL);
   attach("test-cache");
-  const ask = (...markers: (object | null)[]) => setup.ask(MESSAGES, { tools: [tool("f")], messages: user(...markers) });
+  const ask = (...markers: (object | null)[]) => setup.ask(MESSAGES, { tools: [tool("f")], messages: user(...markers) }, { headers: session("s-cache") });
   assert.equal((await ask(FIVE, FIVE, FIVE)).status, 200);
   assert.equal((await ask(FIVE, FIVE, FIVE, FIVE)).status, 400);
   assert.equal((await ask(HOUR)).status, 400);

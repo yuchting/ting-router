@@ -20,7 +20,7 @@ const CONFIRMED = { acceptContextLoss: true };
 const PLAIN = "synthetic private thinking";
 const DIGEST = "0123456789abcdef".repeat(4);
 const DAY = 24 * 60 * 60 * 1000;
-const EMPTY = { signature_sidecar: 0, response_chains: 0, prefix_snapshots: 0, prefix_lineages: 0 };
+const EMPTY = { signature_sidecar: 0, response_chains: 0, prefix_snapshots: 0, prefix_lineages: 0, ccr_entries: 0 };
 
 let ting: TestInstance;
 let admin: Client;
@@ -64,7 +64,7 @@ const fill = () => {
   db.close();
   put(Date.now(), (store) => store.put("prefix_snapshots", { lineage_id: "l", turn_seq: 1 }, { prefix_hash: "h", forwarded_count: 1 }, Buffer.from(PLAIN)));
 };
-const FILLED = { signature_sidecar: 2, response_chains: 1, prefix_snapshots: 1, prefix_lineages: 1 };
+const FILLED = { signature_sidecar: 2, response_chains: 1, prefix_snapshots: 1, prefix_lineages: 1, ccr_entries: 0 };
 const rows = () => contextStats(config)?.rows;
 const contextFiles = () => readdirSync(ting.dataDir).filter((name) => name.startsWith("context"));
 /** Holds the lock for writing until it is called. */
@@ -298,7 +298,7 @@ test("a large clear does not stop this thread, and a stop of the server in the m
   assert.ok(left() > 0, "it did not finish first");
   const after = raw();
   assert.equal(after.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
-  assert.equal(after.prepare("SELECT total_bytes - (SELECT sum(length(payload_enc)) FROM (SELECT payload_enc FROM response_chains UNION ALL SELECT payload_enc FROM signature_sidecar UNION ALL SELECT payload_enc FROM prefix_snapshots)) AS difference FROM context_meta").get()?.difference, 0);
+  assert.equal(after.prepare("SELECT total_bytes - (SELECT sum(length(payload_enc)) FROM (SELECT payload_enc FROM response_chains UNION ALL SELECT payload_enc FROM signature_sidecar UNION ALL SELECT payload_enc FROM prefix_snapshots UNION ALL SELECT payload_enc FROM ccr_entries)) AS difference FROM context_meta").get()?.difference, 0);
   after.close();
   assert.equal((await admin.send("POST", CLEAR, CONFIRMED)).status, 200, "another try finishes it");
   assert.deepEqual(rows(), EMPTY);

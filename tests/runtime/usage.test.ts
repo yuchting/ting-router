@@ -354,3 +354,80 @@ test("one build shows the new pages under every mount, and usage survives a rest
   assert.equal(buildId(), initialBuildId);
   assert.doesNotMatch(output, /sk-synthetic|tr_|private question/);
 });
+
+test("in the browser: usage explains skipped modifiers and degraded compression", async (t) => {
+  const admin = await signedIn();
+  const count = await total(admin);
+  const settings = (await admin.send("GET", "/api/history")).json.settings;
+  assert.equal(settings.detailEnabled, false);
+  t.after(async () => { await admin.send("PUT", "/api/history", settings); });
+  const { profile } = (await admin.send("POST", "/api/modifiers", {
+    name: "Compression",
+    rules: [{ type: "headroom-compress", version: 1, options: { allowFailOpenOnSidecarError: true } }],
+  })).json;
+  const { models } = (await admin.send("GET", "/api/combos")).json;
+  const alias = "compression-fixture";
+  assert.equal((await admin.send("POST", "/api/combos", { alias, candidates: models.map(({ id }: { id: string }) => id), profileId: profile.id })).status, 201);
+
+  const openai = new OpenAI({ apiKey: secret, baseURL: `${base()}/v1`, maxRetries: 0 });
+  await openai.chat.completions.create({ model: alias, messages });
+  await untilTotal(admin, count + 1);
+  await openai.chat.completions.create({ model: alias, messages }, { headers: { "X-Ting-Session-Id": "usage-no-tools" } });
+  await untilTotal(admin, count + 2);
+  assert.equal((await admin.send("PUT", "/api/history", { ...settings, detailEnabled: true })).status, 200);
+  // No sidecar is installed. Eligible tool output should be forwarded uncompressed with a degraded audit entry.
+  await openai.chat.completions.create({
+    model: alias,
+    tools: [{ type: "function", function: { name: "ting-router_ting_router_retrieve_context" } }],
+    messages: [
+      ...messages,
+      { role: "assistant", tool_calls: [{ id: "call_fixture", type: "function", function: { name: "read_logs", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call_fixture", content: "synthetic log entry\n".repeat(40) },
+    ],
+  }, { headers: { "X-Ting-Session-Id": "usage-fixture" } });
+  await untilTotal(admin, count + 3);
+  const { requests: [degraded, noTools, skipped] } = (await admin.send("GET", `/api/usage/requests?alias=${alias}`)).json;
+  assert.equal(skipped.modifierSkipReason, "no_session");
+  assert.equal(skipped.modifierPipeline, "no_session");
+  assert.equal(skipped.detail, "none");
+  assert.equal(noTools.modifierSkipReason, "no_tools");
+  assert.equal(noTools.modifierPipeline, "no_tools");
+  assert.equal(noTools.detail, "none");
+  assert.equal(degraded.modifierSkipReason, null);
+  assert.equal(degraded.modifierPipeline, "applied");
+  const audit = (await admin.send("GET", `/api/usage/requests/${degraded.traceId}`)).json.detail.modifier.rules[0];
+  assert.deepEqual([audit.degraded, audit.degradedReason], [true, "sidecar_error"]);
+
+  const { page, problems } = await openPage(`/usage?alias=${alias}`);
+  t.after(() => page.context().close());
+  const skipMarker = page.getByText("Modifier skipped", { exact: true });
+  const skipReason = page.getByText(/X-Ting-Session-Id or use a recognized harness session/);
+  const noToolsReason = page.getByText("No tools were declared in the request. Tool-less requests bypass the modifier pipeline.");
+  const appliedMarker = page.getByText("Modifier applied", { exact: true });
+  const appliedRevision = page.getByText(`revision 1 of ${profile.id}`);
+  const row = (traceId: string) => page.getByRole("row").filter({ has: page.locator(`a[href="./usage?request=${traceId}"]`) });
+  await row(skipped.traceId).getByText("Modifier skipped", { exact: true }).waitFor();
+  await row(skipped.traceId).getByText(/X-Ting-Session-Id or use a recognized harness session/).waitFor();
+  await row(noTools.traceId).getByText("Modifier skipped", { exact: true }).waitFor();
+  await row(noTools.traceId).getByText("No tools were declared in the request. Tool-less requests bypass the modifier pipeline.").waitFor();
+  await row(degraded.traceId).getByText("Modifier applied", { exact: true }).waitFor();
+  assert.equal(await row(degraded.traceId).getByText("Modifier skipped", { exact: true }).count(), 0);
+  await row(skipped.traceId).getByRole("link").click();
+  await skipMarker.waitFor();
+  await skipReason.waitFor();
+  await page.getByText("No detail was collected.").waitFor();
+
+  await page.goto(`${base()}/usage?request=${noTools.traceId}`);
+  await skipMarker.waitFor();
+  await noToolsReason.waitFor();
+  await page.getByText("No detail was collected.").waitFor();
+
+  await page.goto(`${base()}/usage?request=${degraded.traceId}`);
+  await appliedMarker.waitFor();
+  await appliedRevision.waitFor();
+  const rules = page.locator("section").filter({ has: page.getByRole("heading", { name: "Modifier rules" }) });
+  await rules.getByText("Compression degraded", { exact: true }).waitFor();
+  await rules.getByText(/Headroom was unavailable or timed out/).waitFor();
+  assert.equal(await skipMarker.count(), 0);
+  assert.deepEqual(problems, []);
+});

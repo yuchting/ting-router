@@ -25,7 +25,11 @@ function measure(protocol: Protocol, body: Json) {
   };
   const text = (value: string) => {
     const capsule = /^LIVE_SMOKE_CACHE ([0-9a-f]{24})\n([\s\S]*?)\nEND_LIVE_SMOKE_CACHE\n/.exec(value);
-    if (!capsule) return bytes(JSON.stringify(value));
+    if (!capsule) {
+      const hr = /LIVE_SMOKE_HEADROOM ([0-9a-f]{24})\b/.exec(value);
+      if (hr) nonce ??= hr[1]!;
+      return bytes(JSON.stringify(value));
+    }
     nonce ??= capsule[1]!;
     // Count one unit per synthetic word, not four-character chunks of the padded text.
     bytes(`"LIVE_SMOKE_CACHE ${capsule[1]}\n`);

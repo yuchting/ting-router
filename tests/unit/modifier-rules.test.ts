@@ -267,6 +267,7 @@ test("a sidecar that outlives its request holds what it was bound to, and the ca
   const messages = Array.from({ length: 200 }, () => ({ role: "user", content: "x" }));
   for (const early of [true, false]) {
     const leaving = new AbortController();
+    const { promise: startedRule, resolve: markStarted } = Promise.withResolvers<void>();
     const { promise: go, resolve: proceed } = Promise.withResolvers<void>();
     const { promise: gone, resolve: finished } = Promise.withResolvers<void>();
     let input: { request: unknown } | null = null;
@@ -275,6 +276,7 @@ test("a sidecar that outlives its request holds what it was bound to, and the ca
       transform: async (given, options) => {
         input = given;
         if (early) assert.ok(given.request);
+        markStarted();
         await go;
         // It does not listen to the signal.
         assert.ok(given.request && options.text === text);
@@ -284,6 +286,7 @@ test("a sidecar that outlives its request holds what it was bound to, and the ca
     };
     const started = setup([rule], { body: { model: "m", messages }, signal: leaving.signal, limit: 100_000_000 });
     const pending = started.run();
+    await startedRule;
     leaving.abort();
     await assert.rejects(pending, { name: "AbortError" });
     started.release();

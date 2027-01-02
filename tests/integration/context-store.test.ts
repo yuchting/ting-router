@@ -68,14 +68,17 @@ const readChain = (target: ContextStore, id: string, key: Partial<ContextKeys["r
 /** Lineages belong to the prefix ledger, which does not exist yet. */
 const addLineage = (db: DatabaseSync, id: string, key = "key-1") =>
   db.prepare("INSERT INTO prefix_lineages (lineage_id, key_id, combo_id, session_digest, modifier_revision, cache_affinity_hash, head_hash, item_count, created_at, last_used_at, expires_at) VALUES (?, ?, 'c', 's', 'p@1', 'a', 'h', 1, ?, ?, ?)").run(id, key, clock, clock, clock + DAY);
+const ccrKey = (ccr_hash: string, key_id = "key-1") => ({ key_id, ccr_hash });
+const putCcr = (target: ContextStore, hash: string, payload: Buffer | string = PLAIN, key_id = "key-1") => target.put("ccr_entries", ccrKey(hash, key_id), { combo_id: "combo-1", tool_name: "read_file", original_tokens: 10, original_item_count: 1, compressed_item_count: 1 }, Buffer.from(payload));
 const rows = (db: DatabaseSync) => ({
   signatures: db.prepare("SELECT block_position AS id FROM signature_sidecar ORDER BY id").all().map(({ id }) => id),
   chains: db.prepare("SELECT response_id AS id FROM response_chains ORDER BY id").all().map(({ id }) => id),
   snapshots: db.prepare("SELECT lineage_id || '/' || turn_seq AS id FROM prefix_snapshots ORDER BY id").all().map(({ id }) => id),
+  ccr: db.prepare("SELECT key_id || '/' || ccr_hash AS id FROM ccr_entries ORDER BY id").all().map(({ id }) => id),
 });
 /** Counted from the entries themselves. */
 const assertCounted = (db: DatabaseSync) => {
-  const sum = Number(db.prepare("SELECT (SELECT coalesce(sum(length(payload_enc)), 0) FROM signature_sidecar) + (SELECT coalesce(sum(length(payload_enc)), 0) FROM response_chains) + (SELECT coalesce(sum(length(payload_enc)), 0) FROM prefix_snapshots) AS total").get()?.total);
+  const sum = Number(db.prepare("SELECT (SELECT coalesce(sum(length(payload_enc)), 0) FROM signature_sidecar) + (SELECT coalesce(sum(length(payload_enc)), 0) FROM response_chains) + (SELECT coalesce(sum(length(payload_enc)), 0) FROM prefix_snapshots) + (SELECT coalesce(sum(length(payload_enc)), 0) FROM ccr_entries) AS total").get()?.total);
   assert.equal(totalOf(db), sum);
   assert.equal(db.prepare("SELECT count(*) AS n FROM prefix_lineages l WHERE size_bytes <> (SELECT coalesce(sum(size_bytes), 0) FROM prefix_snapshots s WHERE s.lineage_id = l.lineage_id)").get()?.n, 0);
 };
@@ -274,10 +277,10 @@ test("over the quota, the entries go in the order of their last use, whatever ta
   assert.ok(small.get("response_chains", chainKey("r1")), "a use makes it the newest");
   clock += 1;
   putChain(small, "r3", payload);
-  assert.deepEqual(rows(db), { signatures: [], chains: ["r1", "r2", "r3"], snapshots: ["l1/1", "l1/2"] });
+  assert.deepEqual(rows(db), { signatures: [], chains: ["r1", "r2", "r3"], snapshots: ["l1/1", "l1/2"], ccr: [] });
   clock += 1;
   putChain(small, "r4", bytes(150 - SEAL));
-  assert.deepEqual(rows(db), { signatures: [], chains: ["r1", "r2", "r3", "r4"], snapshots: [] }, "no more than needed, and whole entries only");
+  assert.deepEqual(rows(db), { signatures: [], chains: ["r1", "r2", "r3", "r4"], snapshots: [], ccr: [] }, "no more than needed, and whole entries only");
   assert.equal(db.prepare("SELECT count(*) AS n FROM prefix_lineages").get()?.n, 0, "a lineage without snapshots is of no use");
   assert.equal(totalOf(db), 450);
   assertCounted(db);
@@ -429,7 +432,7 @@ test("statistics count without decrypting, and change nothing", () => {
   putChain(store, "r1");
   const total = 4 * (PLAIN.length + SEAL);
   const stats = contextStats(config, clock)!;
-  assert.deepEqual({ ...stats, fileBytes: 0 }, { payloadBytes: total, fileBytes: 0, rows: { signature_sidecar: 1, response_chains: 1, prefix_snapshots: 2, prefix_lineages: 1 }, expired: 4, key: "ready" });
+  assert.deepEqual({ ...stats, fileBytes: 0 }, { payloadBytes: total, fileBytes: 0, rows: { signature_sidecar: 1, response_chains: 1, prefix_snapshots: 2, prefix_lineages: 1, ccr_entries: 0 }, expired: 4, key: "ready" });
   assert.ok(stats.fileBytes >= total);
   assert.deepEqual([totalOf(db), rows(db).signatures.length], [total, 1]);
 });
@@ -442,7 +445,7 @@ test("a look at an entry is no use of it: neither the entry nor its lineage chan
   putChain(store, "r1");
   putSignature(store, 1);
   putSnapshot(store, "l1", 1);
-  const everything = () => JSON.stringify(["response_chains", "signature_sidecar", "prefix_snapshots", "prefix_lineages", "context_meta"].map((table) => db.prepare(`SELECT * FROM ${table}`).all()));
+  const everything = () => JSON.stringify(["response_chains", "signature_sidecar", "prefix_snapshots", "prefix_lineages", "ccr_entries", "context_meta"].map((table) => db.prepare(`SELECT * FROM ${table}`).all()));
   const before = everything();
   clock += 3 * DAY;
   assert.deepEqual(store.peek("response_chains", chainKey("r1")), { fields: { parent_response_id: null, turn_count: 1 }, payload: Buffer.from(PLAIN) });
@@ -652,4 +655,178 @@ test("an entry that has another size than in the list is not verified, because n
   assert.equal(store.put("signature_sidecar", signatureKey(), { blob_digest: DIGEST, rejected: 0 }, bytes(1_000)), true);
   assert.deepEqual(store.verified(scopeOf(), list), []);
   assert.equal(store.verified(scopeOf(), store.issued(scopeOf(), 10)).length, 1);
+});
+
+test("ccr_entries round-trips encrypted, isolates by key_id, refreshes identical content, and refuses conflicting content", () => {
+  const hash = "c".repeat(64);
+  assert.equal(putCcr(store, hash, "original content A", "key-1"), true);
+  assert.equal(putCcr(store, hash, "original content B", "key-2"), true, "same hash under another API key is independent");
+  const db = raw();
+  assert.equal(rows(db).ccr.length, 2);
+  assertCounted(db);
+
+  // Restart recovery and zero plaintext on disk.
+  store.close();
+  for (const name of readdirSync(dir.path)) {
+    assert.equal(readFileSync(at(name)).includes("original content A"), false, name);
+    assert.equal(readFileSync(at(name)).includes("original content B"), false, name);
+  }
+  store = open();
+  assert.equal(store.get("ccr_entries", ccrKey(hash, "key-1"))?.payload.toString(), "original content A");
+  assert.equal(store.get("ccr_entries", ccrKey(hash, "key-2"))?.payload.toString(), "original content B");
+  assert.equal(store.get("ccr_entries", ccrKey(hash, "key-3")), null);
+
+  // Same content refreshes last_used_at and expires_at without duplicating or changing size.
+  const beforeRow = db.prepare("SELECT last_used_at, expires_at FROM ccr_entries WHERE key_id = 'key-1' AND ccr_hash = ?").get(hash)!;
+  clock += 2 * DAY;
+  assert.equal(putCcr(store, hash, "original content A", "key-1"), true);
+  const refreshedRow = db.prepare("SELECT last_used_at, expires_at FROM ccr_entries WHERE key_id = 'key-1' AND ccr_hash = ?").get(hash)!;
+  assert.equal(Number(refreshedRow.last_used_at), clock);
+  assert.ok(Number(refreshedRow.expires_at) > Number(beforeRow.expires_at));
+
+  // Different content under an existing live hash is refused without modifying or evicting anything.
+  const snapshotBefore = JSON.stringify(db.prepare("SELECT * FROM ccr_entries WHERE key_id = 'key-1'").all());
+  clock += 1;
+  assert.equal(putCcr(store, hash, "conflicting content", "key-1"), false);
+  assert.equal(JSON.stringify(db.prepare("SELECT * FROM ccr_entries WHERE key_id = 'key-1'").all()), snapshotBefore);
+  assert.equal(store.peek("ccr_entries", ccrKey(hash, "key-1"))?.payload.toString(), "original content A");
+
+  // Once expired, a new value can be stored under that hash.
+  clock += 8 * DAY;
+  assert.equal(store.peek("ccr_entries", ccrKey(hash, "key-1")), null);
+  assert.equal(putCcr(store, hash, "replacement after expiry", "key-1"), true);
+  assert.equal(store.get("ccr_entries", ccrKey(hash, "key-1"))?.payload.toString(), "replacement after expiry");
+  assertCounted(db);
+});
+
+test("ccr_entries rejects tampered rows and refuses overwriting a damaged live entry", () => {
+  const hash1 = "1".repeat(64);
+  const hash2 = "2".repeat(64);
+  const db = raw();
+  const reset = () => {
+    db.exec("DELETE FROM ccr_entries; DELETE FROM response_chains");
+    assert.equal(putCcr(store, hash1, "first", "key-1"), true);
+    assert.equal(putCcr(store, hash2, "second", "key-1"), true);
+    assert.equal(putChain(store, "r1", "chain"), true);
+  };
+  const cases: [string, string, () => unknown][] = [
+    ["swapped key_id", `UPDATE ccr_entries SET key_id = 'key-2' WHERE ccr_hash = '${hash1}'`, () => store.get("ccr_entries", ccrKey(hash1, "key-2"))],
+    ["swapped hash", `UPDATE ccr_entries SET ccr_hash = '${"3".repeat(64)}' WHERE ccr_hash = '${hash1}'`, () => store.get("ccr_entries", ccrKey("3".repeat(64), "key-1"))],
+    ["altered expiry", `UPDATE ccr_entries SET expires_at = expires_at + 1 WHERE ccr_hash = '${hash1}'`, () => store.get("ccr_entries", ccrKey(hash1, "key-1"))],
+    ["transplanted payload", `UPDATE ccr_entries SET payload_enc = (SELECT payload_enc FROM response_chains WHERE response_id = 'r1') WHERE ccr_hash = '${hash1}'`, () => store.get("ccr_entries", ccrKey(hash1, "key-1"))],
+  ];
+  for (const [name, sql, read] of cases) {
+    reset();
+    db.exec(sql);
+    assert.throws(read, code("context_unavailable"), name);
+  }
+  reset();
+  const sealed = Buffer.from(db.prepare("SELECT payload_enc FROM ccr_entries WHERE ccr_hash = ?").get(hash1)!.payload_enc as Uint8Array);
+  sealed[25]! ^= 1;
+  db.prepare("UPDATE ccr_entries SET payload_enc = ? WHERE ccr_hash = ?").run(sealed, hash1);
+  assert.throws(() => store.get("ccr_entries", ccrKey(hash1, "key-1")), code("context_unavailable"));
+  assert.equal(putCcr(store, hash1, "first", "key-1"), false, "damaged live row is never overwritten");
+  assert.equal(putCcr(store, hash1, "other", "key-1"), false, "damaged live row is never overwritten");
+  assert.equal(store.get("ccr_entries", ccrKey(hash2, "key-1"))?.payload.toString(), "second");
+});
+
+test("ccr_entries participates in quota eviction, key mismatch fail-closed, pruning, and refreshCcr", () => {
+  const hash1 = "a".repeat(64);
+  const hash2 = "b".repeat(64);
+  const db = raw();
+  // Quota eviction across tables.
+  const small = open(limited(300));
+  assert.equal(putCcr(small, hash1, bytes(100 - SEAL)), true);
+  clock += 1;
+  assert.equal(putChain(small, "r1", bytes(100 - SEAL)), true);
+  clock += 1;
+  assert.equal(putCcr(small, hash2, bytes(100 - SEAL)), true);
+  clock += 1;
+  assert.equal(putChain(small, "r2", bytes(100 - SEAL)), true);
+  assert.deepEqual(rows(db).ccr, [`key-1/${hash2}`]);
+  assert.equal(totalOf(db), 300);
+
+  // refreshCcr extends expiry cleanly and skips missing/expired hashes.
+  const beforeExp = Number(db.prepare("SELECT expires_at FROM ccr_entries WHERE ccr_hash = ?").get(hash2)!.expires_at);
+  clock += 4 * DAY;
+  const refreshed = small.refreshCcr("key-1", [hash1, hash2, hash2], beforeExp + 10 * DAY);
+  assert.equal(refreshed, 1);
+  const afterExp = Number(db.prepare("SELECT expires_at FROM ccr_entries WHERE ccr_hash = ?").get(hash2)!.expires_at);
+  assert.equal(afterExp, beforeExp + 10 * DAY);
+  assert.equal(small.peek("ccr_entries", ccrKey(hash2))?.payload.length, 100 - SEAL);
+
+  // Key mismatch fails closed on put and get.
+  const away = at("away.key");
+  renameSync(config.keyFile, away);
+  assert.throws(() => putCcr(small, "d".repeat(64), "x"), code("context_key_missing"));
+  assert.throws(() => small.get("ccr_entries", ccrKey(hash2)), code("context_unavailable"));
+  renameSync(away, config.keyFile);
+
+  // Stats include ccr_entries.
+  assert.equal(contextStats(config, clock)?.rows.ccr_entries, 1);
+  assertCounted(db);
+});
+
+test("commitPrefix probes key state without encrypting the payload redundantly", (t) => {
+  const sealSpy = t.mock.method(SecretStore.prototype, "seal");
+  const prefixScope = {
+    keyId: "key-1",
+    comboId: "combo-1",
+    sessionDigest: "a".repeat(64),
+    modifierRevision: "prof@1",
+    cacheAffinityHash: "b".repeat(64),
+  };
+  const prefixHash = "c".repeat(64);
+  const payload = Buffer.from(JSON.stringify({
+    v: 1,
+    protocol: "anthropic-messages",
+    scope: prefixScope,
+    prefixHash,
+    forwardedCount: 1,
+    items: ['{"role":"user","content":"hi"}'],
+    ccrHashes: [],
+  }));
+  const input = {
+    scope: prefixScope,
+    baseLineageId: null,
+    basePrefixHash: null,
+    prefixHash,
+    itemCount: 1,
+    forwardedCount: 1,
+    ccrHashes: [] as string[],
+    payload,
+    maxLineagesPerScope: 32,
+    maxSnapshotsPerLineage: 8,
+  };
+
+  // Fresh commit seals exactly once (no throwaway probe seal).
+  const first = store.commitPrefix(input);
+  assert.equal(first.committed, true);
+  assert.equal(sealSpy.mock.callCount(), 1, "fresh commitPrefix must seal payload exactly once");
+
+  // Deduplicated commit within REFRESH_MS seals zero times.
+  sealSpy.mock.resetCalls();
+  const dup = store.commitPrefix(input);
+  assert.equal(dup.committed, true);
+  assert.equal(dup.deduplicated, true);
+  assert.equal(sealSpy.mock.callCount(), 0, "deduplicated commitPrefix within refresh window must not seal");
+
+  // Missing key fails closed without calling seal().
+  const away = at("away.key");
+  renameSync(config.keyFile, away);
+  sealSpy.mock.resetCalls();
+  assert.throws(() => store.commitPrefix({ ...input, prefixHash: "d".repeat(64) }), code("context_key_missing"));
+  assert.equal(sealSpy.mock.callCount(), 0);
+  renameSync(away, config.keyFile);
+
+  // Mismatched key fails closed without calling seal().
+  const otherDb = openDatabase(at("other.db"));
+  const origKey = readFileSync(config.keyFile);
+  rmSync(config.keyFile);
+  new SecretStore(otherDb, config.keyFile).seal("x", "c");
+  otherDb.close();
+  sealSpy.mock.resetCalls();
+  assert.throws(() => store.commitPrefix({ ...input, prefixHash: "e".repeat(64) }), code("context_key_mismatch"));
+  assert.equal(sealSpy.mock.callCount(), 0);
+  writeFileSync(config.keyFile, origKey, { mode: 0o600 });
 });

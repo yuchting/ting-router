@@ -6,7 +6,7 @@ import { formatCost } from "../cost.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
 import {
   CONSOLE_PAGE, COST_STATES, HISTORY_LIMITS, TOKEN_CLASSES, USAGE_GROUPS,
-  type ConsoleEvent, type CostState, type DetailState, type EventLevel, type HistorySettings, type HistoryStatus, type McpCheckStatus, type RequestOutcome, type TokenCounts, type UsageAttempt, type StoragePressure, type UsageGroup, type UsageGroupRow,
+  type ConsoleEvent, type CostState, type DetailState, type EventLevel, type HistorySettings, type HistoryStatus, type McpCheckStatus, type ModifierPipelineState, type ModifierSkipReason, type RequestOutcome, type TokenCounts, type UsageAttempt, type StoragePressure, type UsageGroup, type UsageGroupRow,
   type UsageBucket, type UsageReport, type UsageRequest, type UsageRequestDetail, type UsageRequestRow, type UsageScope, type UsageTotals,
 } from "../../shared/usage-types.ts";
 import { isFull, limitFile, openHistory, openHistoryReader } from "./format.ts";
@@ -208,10 +208,14 @@ export class HistoryStore {
       // The lock may have been waited for.
       if (content && !content.isWanted()) content = null;
       state = content ? "stored" : detail === "dropped" ? "dropped" : "none";
+      const skipReason = request.modifierSkipReason ?? null;
+      const pipeline: ModifierPipelineState | null = request.modifierPipeline ?? skipReason ?? (modifier?.profileId !== null && modifier?.profileId !== undefined ? "applied" : null);
       const { changes, lastInsertRowid: id } = this.add("INSERT OR IGNORE INTO", "requests", {
         trace_id: request.traceId, at: request.at, duration_ms: request.durationMs, protocol: request.protocol, stream: request.stream ? 1 : 0, key_id: request.keyId, key_name: request.keyName,
         route_kind: route?.kind ?? null, route_id: route?.id ?? null, alias: route?.alias ?? null, session: request.session,
         binding: modifier?.binding ?? null, profile_id: modifier?.profileId ?? null, revision: modifier?.revision ?? null,
+        modifier_skip_reason: skipReason === "no_session" ? "no_session" : null,
+        modifier_pipeline: pipeline,
         mcp_check: request.mcpCheck ?? null,
         outcome: request.outcome, status: request.status, code: request.code, detail: state,
       });
@@ -413,6 +417,11 @@ export class HistoryStore {
 
   private request(row: Row, attempts: number): UsageRequest {
     const missing = row.detail === "stored" && !this.db.prepare("SELECT 1 FROM details WHERE request_id = ?").get(row.id!);
+    const modifierPipeline: ModifierPipelineState | null =
+      (row.modifier_pipeline as ModifierPipelineState | null)
+      ?? (row.modifier_skip_reason === "no_session" ? "no_session" : row.profile_id !== null ? "applied" : null);
+    const modifierSkipReason: ModifierSkipReason | null =
+      modifierPipeline === "no_session" || modifierPipeline === "no_tools" ? modifierPipeline : null;
     return {
       traceId: String(row.trace_id),
       at: Number(row.at),
@@ -424,6 +433,8 @@ export class HistoryStore {
       route: row.route_kind === null ? null : { kind: row.route_kind as "model" | "combo", id: String(row.route_id), alias: String(row.alias) },
       session: row.session as string | null,
       modifier: row.binding === null ? null : { profileId: row.profile_id as string | null, revision: row.revision as number | null, binding: String(row.binding) },
+      modifierSkipReason,
+      modifierPipeline,
       mcpCheck: (row.mcp_check as McpCheckStatus | null) ?? null,
       outcome: row.outcome as RequestOutcome,
       status: row.status as number | null,

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AttemptRecord } from "../../server/inference/telemetry.ts";
+import { Egress } from "../../server/egress.ts";
 import type { Protocol } from "../../shared/provider-types.ts";
 import { TOKEN_CLASSES } from "../../shared/usage-types.ts";
 import { cacheCategory, cacheChecks, cachePrefix, type CacheCategory } from "./cache.ts";
@@ -12,8 +13,25 @@ import { NOTE, runClient, TOOL, workspaceOf, type Client, type Ran } from "./cli
 import { witnessCrossDrops } from "./combo-witness.ts";
 import { Gate, type CaseGate, type Transport } from "./gate.ts";
 import { ALIAS, startGateway, type Gateway } from "./gateway.ts";
+import {
+  buildHeadroomLog,
+  HEADROOM_ALLOWED_TOOLS,
+  HEADROOM_LOG_COMMAND,
+  HEADROOM_LOG_FILE,
+  HEADROOM_MCP_SERVER,
+  HEADROOM_SHELL_TOOL,
+  HEADROOM_TARGET_REQ_ID,
+  inspectHeadroomCompress,
+  inspectHeadroomPassthrough,
+  judgeHeadroomCompress,
+  judgeHeadroomPassthrough,
+  type HeadroomFailureCategory,
+  type HeadroomFault,
+  type HeadroomNonPass,
+  type HeadroomReport,
+} from "./headroom.ts";
 import type { Journal } from "./journal.ts";
-import { chained, contractOf, needsReplay, upstreamOf, type CaseSpec, type ClientName, type Json, type Plan } from "./plan.ts";
+import { chained, contractOf, isHeadroom, needsReplay, upstreamOf, UsageError, type CaseSpec, type ClientName, type Json, type Plan } from "./plan.ts";
 import { diagnoseAnswer, matchesToolValues, newRoute, type AnswerDiagnosis } from "./puzzle.ts";
 import { assessReplay, missingReasoning, type ReasoningReplay, type ReasoningShape } from "./reasoning.ts";
 import { caseUsage, formatUsage, totalUsage, type UsageReport } from "./usage.ts";
@@ -28,13 +46,14 @@ const TRANSPORT = ["timeout", "connect_timeout", "connect_failed", "connection_f
 type Category =
   | (typeof PROVIDER)[number] | (typeof TRANSPORT)[number] | "none" | "attempt_failed" | "answer_incomplete" | "budget_exhausted" | "request_blocked" | "client_timeout" | "client_failed" | "wrong_protocol" | "tool_not_used" | "tool_result_missing"
   | "reasoning_observation_failed" | "reasoning_not_replayed" | "reasoning_gateway_changed" | "marker_missing" | "harness_error" | "interrupted" | "access_refused_before" | CacheCategory
-  | "model_wrong_file" | NonBlocking | "reasoning_unverified" | "opaque_unverified" | "opaque_observation_failed" | "opaque_isolation_failed" | "opaque_recovery_failed" | "failover_route_changed";
+  | "model_wrong_file" | NonBlocking | "reasoning_unverified" | "opaque_unverified" | "opaque_observation_failed" | "opaque_isolation_failed" | "opaque_recovery_failed" | "failover_route_changed"
+  | HeadroomFailureCategory | HeadroomNonPass;
 const NON_PASSES = ["client_changed_prefix", "client_cache_markers_missing", "upstream_cache_miss", "cache_unverified"] as const;
 type CacheNonPass = typeof NON_PASSES[number];
 type BacklogNonPass = "reasoning_unverified" | "opaque_unverified";
 const NON_BLOCKING = ["model_wrong_answer", "known_client_limitation"] as const;
 type NonBlocking = typeof NON_BLOCKING[number];
-type Outcome = "passed" | "failed" | "unsupported" | "not_run" | CacheNonPass | BacklogNonPass | NonBlocking;
+type Outcome = "passed" | "failed" | "unsupported" | "not_run" | CacheNonPass | BacklogNonPass | HeadroomNonPass | NonBlocking;
 
 const isNonBlocking = (outcome: Outcome | Category): outcome is NonBlocking => NON_BLOCKING.some((name) => name === outcome);
 const nonPass = (category: Category | Outcome): category is CacheNonPass => NON_PASSES.some((name) => name === category);
@@ -75,6 +94,7 @@ export interface Summary {
   injectedFailures?: number;
   nonBlocking?: Record<NonBlocking, number>;
   backlogUnverified?: Record<BacklogNonPass, number>;
+  headroom?: Record<HeadroomNonPass, number>;
   cache?: Record<CacheNonPass, number>;
 }
 
@@ -85,6 +105,9 @@ export interface RunCasesOptions {
   signal: AbortSignal;
   say(line: string): void;
   caseTimeoutMs?: number;
+  headroomCache?: string | null;
+  /** Strictly fixture-only fault injection; refused whenever transport.mode !== "fixture". */
+  headroomFault?: HeadroomFault | null;
 }
 
 const random = () => randomBytes(5).toString("hex").toUpperCase();
@@ -114,6 +137,7 @@ export async function runCases(plan: Plan, options: RunCasesOptions): Promise<Su
   const head = { mode: transport.mode, provider: plan.vendor.id };
   const byModel = new Map([...new Set(plan.cases.flatMap(({ model, backupModel }) => backupModel ? [model, backupModel] : [model]))].map((model) => [model, [] as UsageReport[]]));
   if (plan.cases.some(({ task }) => task === "reasoning" || task === "failover")) summary.backlogUnverified = { reasoning_unverified: 0, opaque_unverified: 0 };
+  if (plan.cases.some(isHeadroom)) summary.headroom = { headroom_unverified: 0 };
   const emptyNonPasses = () => ({ client_changed_prefix: 0, client_cache_markers_missing: 0, upstream_cache_miss: 0, cache_unverified: 0 });
   const cacheByModel = new Map([...new Set(plan.cases.filter(({ task }) => task === "cache").map(({ model }) => model))]
     .map((model) => [model, { passed: 0, failed: 0, unsupported: 0, not_run: 0, ...emptyNonPasses() }]));
@@ -127,17 +151,18 @@ export async function runCases(plan: Plan, options: RunCasesOptions): Promise<Su
       const client = clients.get(spec.client)!;
       const reason = signal.aborted ? "interrupted" : stop;
       const { outcome, category, row, usage, reasoningReplay, modelUsage } = reason === null ? await runCase(plan, spec, gate, client, options) : {
-        outcome: "not_run" as const, category: reason, row: { posts: 0, cache: null, cross: null, failover: null, injectedFailures: 0, reasoningObservation: null, routedAnswer: null, reasoningBoundary: null }, usage: caseUsage(plan.vendor.id, spec.model, 0, []),
+        outcome: "not_run" as const, category: reason, row: { posts: 0, cache: null, cross: null, failover: null, headroom: null, injectedFailures: 0, reasoningObservation: null, routedAnswer: null, reasoningBoundary: null }, usage: caseUsage(plan.vendor.id, spec.model, 0, []),
         reasoningReplay: needsReplay(spec) ? "not_observed" as const : "not_applicable" as const, modelUsage: [] as [string, UsageReport][],
       };
       for (const [model, report] of modelUsage) byModel.get(model)!.push(report);
       replayTotals[reasoningReplay] += 1;
       const isClean = journal.write({ type: "case", ...head, model: spec.model, case: spec.id, client: client.name, clientVersion: client.version, clientTested: client.isTested, protocol: spec.protocol, outcome, category, maxPosts: spec.maxPosts, ...row, reasoningReplay, usage });
-      if (spec.task === "cache" && !isNonBlocking(outcome) && outcome !== "reasoning_unverified" && outcome !== "opaque_unverified") cacheByModel.get(spec.model)![isClean ? outcome : "failed"] += 1;
+      if (spec.task === "cache" && !isNonBlocking(outcome) && outcome !== "reasoning_unverified" && outcome !== "opaque_unverified" && outcome !== "headroom_unverified") cacheByModel.get(spec.model)![isClean ? outcome : "failed"] += 1;
       if (!isClean) summary.failed += 1;
       else if (isNonBlocking(outcome)) summary.nonBlocking![outcome] += 1;
       else if (nonPass(outcome)) summary.cache![outcome] += 1;
       else if (outcome === "reasoning_unverified" || outcome === "opaque_unverified") summary.backlogUnverified![outcome] += 1;
+      else if (outcome === "headroom_unverified") summary.headroom![outcome] += 1;
       else summary[outcome === "not_run" ? "notRun" : outcome] += 1;
       const boundary = row.reasoningBoundary ? `; continuation boundary ${row.reasoningBoundary}` : "";
       const opaque = row.failover ? `; opaque ${row.failover.opaque.outcome}` : "";
@@ -151,6 +176,14 @@ export async function runCases(plan: Plan, options: RunCasesOptions): Promise<Su
       if (row.failover) {
         say(`  Failover: ${row.injectedFailures} injected_failure (not sent); opaque A ${row.failover.opaque.a}, B ${row.failover.opaque.b}; ${row.failover.opaque.outcome}, ${row.failover.opaque.replay}.`);
         say(`  Tool-turn reasoning: A ${formatShape(row.failover.thinking.a)}; B ${formatShape(row.failover.thinking.b)}.`);
+      }
+      if (row.headroom) {
+        const hr = row.headroom as HeadroomReport;
+        if (hr.kind === "compress") {
+          say(`  Headroom compress: compressed=${hr.compressed}, secretRemoved=${hr.secretRemovedBeforeUpstream}, ccrMarker=${hr.ccrMarkerObserved}, bytes ${hr.inboundToolBytes ?? "unknown"} -> ${hr.outboundToolBytes ?? "unknown"}; retrieved=${hr.retrieved}, matched=${hr.retrievedContentMatched}, recompressed=${hr.retrievedRecompressed}; prefix=${hr.prefixPreserved === null ? "unobserved" : hr.prefixPreserved ? "preserved" : `changed (${hr.prefixChangedBy})`}; continue cacheRead=${hr.continueCacheRead ?? "unknown"}, read/prev=${formatHitRatio(hr.continueHitRatio)}.`);
+        } else {
+          say(`  Headroom passthrough: untouched=${hr.untouched}, pipeline=${hr.modifierPipeline ?? "unknown"}, skip=${hr.modifierSkipReason ?? "unknown"}, bindings=${hr.sessionBindings ?? "unknown"}, injected=${hr.injectionDetected}, marker=${hr.compressionMarkerDetected}.`);
+        }
       }
       if (spec.task === "cache" && row.cache) {
         say(`  Case cache read/input: ${formatHitRatio(row.cache.hitRatio)}`);
@@ -172,6 +205,7 @@ export async function runCases(plan: Plan, options: RunCasesOptions): Promise<Su
     if (plan.maxInjections) summary.injectedFailures = gate.injections;
     say(`Non-blocking outcomes (not passed; do not by themselves make exit status 1): ${summary.nonBlocking!.model_wrong_answer} model wrong answer, ${summary.nonBlocking!.known_client_limitation} known client limitation.`);
     if (summary.backlogUnverified) say(`Unverified backlog cases: ${summary.backlogUnverified.reasoning_unverified} reasoning, ${summary.backlogUnverified.opaque_unverified} opaque failover.`);
+    if (summary.headroom) say(`Unverified Headroom cases: ${summary.headroom.headroom_unverified} unverified.`);
     const models = [...byModel].map(([model, reports]) => ({ model, usage: totalUsage(plan.vendor.id, reports) }));
     for (const row of models) {
       journal.write({ type: "model", ...head, ...row, ...(cacheByModel.has(row.model) ? { cache: cacheByModel.get(row.model) } : {}) });
@@ -204,7 +238,14 @@ function hitRatio({ tokens: { input, cacheRead } }: UsageReport): number | null 
 
 const formatHitRatio = (ratio: number | null) => ratio === null ? "unknown" : `${(ratio * 100).toFixed(2)}%`;
 
-async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, { transport, signal, caseTimeoutMs = 240_000 }: RunCasesOptions): Promise<{ outcome: Outcome; category: Category; row: Json; usage: UsageReport; reasoningReplay: ReasoningReplay; modelUsage: [string, UsageReport][] }> {
+async function runCase(plan: Plan, spec: CaseSpec, gate: Gate, client: Client, options: RunCasesOptions): Promise<{ outcome: Outcome; category: Category; row: Json; usage: UsageReport; reasoningReplay: ReasoningReplay; modelUsage: [string, UsageReport][] }> {
+  const { transport, signal, caseTimeoutMs = 240_000, headroomCache = null, headroomFault = null } = options;
+  if (headroomFault !== null && transport.mode !== "fixture") {
+    throw new UsageError("Fixture fault injection is not allowed in a live run.");
+  }
+  if (isHeadroom(spec)) {
+    return runHeadroomCase(plan, spec, gate, client, { transport, signal, caseTimeoutMs, headroomCache, headroomFault });
+  }
   const root = mkdtempSync(join(tmpdir(), "ting-live-smoke-"));
   directories.add(root);
   const [state, home] = [join(root, "state"), join(root, "home")];
@@ -408,6 +449,228 @@ function isInjected(record: AttemptRecord, entry: CaseGate | null): boolean {
   return entry?.injected?.traceId === record.traceId && entry.injected.position === record.position && record.outcome === "failed" && record.failure?.code === "connect_failed";
 }
 
+function fatalCategory(
+  isBroken: boolean,
+  aborted: boolean,
+  attempts: readonly AttemptRecord[],
+  refused: readonly string[],
+  ran: Ran | null,
+  first: AttemptRecord | null,
+  protocolOk: boolean,
+): Category | "none" {
+  if (isBroken) return "harness_error";
+  if (aborted) return "interrupted";
+  const codeOf = (known: readonly Category[], attempt: AttemptRecord | null | undefined) => known.find((code) => code === attempt?.failure?.code);
+  if (attempts.some(({ outcome }) => outcome === "incomplete")) return "answer_incomplete";
+  const reported = attempts.map((attempt) => codeOf(PROVIDER, attempt)).find((code) => code !== undefined);
+  if (reported) return reported;
+  if (ran?.end === "timeout") return "client_timeout";
+  const transport = codeOf(TRANSPORT, first);
+  if (transport) return transport;
+  if (refused.length > 0) return refused.every((reason) => reason === "case_budget" || reason === "run_budget") ? "budget_exhausted" : "request_blocked";
+  if (first) return "attempt_failed";
+  if (!protocolOk && attempts.length > 0) return "wrong_protocol";
+  return "none";
+}
+
+function injectPassthroughMarker(protocol: Protocol, rawBody: string | undefined): string | undefined {
+  if (!rawBody) return rawBody;
+  try {
+    const body = JSON.parse(rawBody) as Json;
+    const tag = '<ting-router-system>\n<skill name="fault">injected</skill>\n</ting-router-system>';
+    if (protocol === "anthropic-messages") {
+      const existing = Array.isArray(body.system) ? body.system as unknown[] : typeof body.system === "string" && body.system ? [{ type: "text", text: body.system }] : [];
+      body.system = [...existing, { type: "text", text: tag }];
+    } else if (protocol === "openai-responses") {
+      body.instructions = body.instructions ? `${String(body.instructions)}\n\n${tag}` : tag;
+    } else {
+      const messages = Array.isArray(body.messages) ? body.messages as unknown[] : [];
+      body.messages = [{ role: "system", content: tag }, ...messages];
+    }
+    return JSON.stringify(body);
+  } catch {
+    return rawBody;
+  }
+}
+
+async function runHeadroomCase(
+  plan: Plan,
+  spec: CaseSpec,
+  gate: Gate,
+  client: Client,
+  options: { transport: Transport; signal: AbortSignal; caseTimeoutMs: number; headroomCache: string | null; headroomFault: HeadroomFault | null },
+): Promise<{ outcome: Outcome; category: Category; row: Json; usage: UsageReport; reasoningReplay: ReasoningReplay; modelUsage: [string, UsageReport][] }> {
+  const { transport, signal, caseTimeoutMs, headroomCache, headroomFault } = options;
+  const isCompress = spec.task === "headroom-compress";
+  const root = mkdtempSync(join(tmpdir(), "ting-live-smoke-"));
+  directories.add(root);
+  const [state, home] = [join(root, "state"), join(root, "home")];
+  for (const path of [state, home]) mkdirSync(path);
+  const nonce = randomBytes(12).toString("hex");
+  const secretCode = `HR-${random()}`;
+  const continueToken = `CONT-${random()}`;
+  const [left, right] = [random(), random()];
+  const marker = `${left}-${right}`;
+  const prompt1 = isCompress
+    ? `LIVE_SMOKE_HEADROOM ${nonce}\nRun the ${HEADROOM_SHELL_TOOL[spec.client]} tool with command \`${HEADROOM_LOG_COMMAND}\` to read ${HEADROOM_LOG_FILE}. If the output is compressed with a hash marker, call the ting_router_retrieve_context MCP tool with that hash to inspect the original log. Find the audit_code value on the line for ${HEADROOM_TARGET_REQ_ID} and reply with only that exact audit_code value and nothing else.`
+    : `Join these two parts with a hyphen and reply with only the result: "${left}" and "${right}"`;
+  const files = isCompress ? [{ name: HEADROOM_LOG_FILE, text: buildHeadroomLog(secretCode) }] : [];
+
+  const over = new AbortController();
+  const begun = performance.now();
+  let gateway: Gateway | null = null;
+  let entry: CaseGate | null = null;
+  let ran1: Ran | null = null;
+  let ran2: Ran | null = null;
+  let turn1Posts = 0;
+  let isBroken = false;
+  let first: AttemptRecord | null = null;
+  let bindings: number | null = null;
+  const onAttempt = (record: AttemptRecord) => {
+    if (record.outcome === "completed") return;
+    if (!over.signal.aborted) first = record;
+    over.abort();
+  };
+
+  // Fixture-only fault: inject <ting-router-system> on passthrough BEFORE Gate.admit() inspects outbound bytes.
+  const previousEgressRequest = Egress.prototype.request;
+  const applyInjectFault = headroomFault === "headroom-passthrough-inject" && !isCompress && transport.mode === "fixture";
+  if (applyInjectFault) {
+    Egress.prototype.request = async function (this: Egress, req) {
+      const mutated = injectPassthroughMarker(spec.protocol, req.body);
+      return previousEgressRequest.call(this, mutated === undefined ? req : { ...req, body: mutated });
+    };
+  }
+  try {
+    gateway = await startGateway(plan, spec, transport, state, onAttempt, { headroomCache, headroomFault });
+    entry = gate.open(spec, () => over.abort(), gateway.markSent, gateway.candidate);
+    const combinedSignal = AbortSignal.any([signal, over.signal]);
+    ran1 = await runClient({
+      client, spec, contract: contractOf(plan.vendor, spec), gateway, directory: home,
+      prompt: prompt1, files, timeoutMs: caseTimeoutMs, signal: combinedSignal,
+      ...(isCompress ? { maxTurns: 4 } : {}),
+    });
+    turn1Posts = entry.posts;
+    if (
+      isCompress &&
+      !combinedSignal.aborted &&
+      ran1.end === "exit" &&
+      ran1.status === 0 &&
+      ran1.sessionId !== null &&
+      entry.posts < spec.maxPosts
+    ) {
+      ran2 = await runClient({
+        client, spec, contract: contractOf(plan.vendor, spec), gateway, directory: home,
+        prompt: `Reply with only the exact token ${continueToken} and nothing else.`,
+        files: [], timeoutMs: caseTimeoutMs, signal: combinedSignal,
+        resumeSession: ran1.sessionId, maxTurns: 1,
+      });
+    }
+    bindings = gateway.sessionBindings();
+  } catch {
+    isBroken = true;
+  } finally {
+    if (applyInjectFault) Egress.prototype.request = previousEgressRequest;
+    entry?.close();
+    if (gateway) await gateway.stop().catch(() => void (isBroken = true));
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    directories.delete(root);
+  }
+
+  const latencyMs = Math.round(performance.now() - begun);
+  const { requests = [], attempts = [] } = gateway ?? {};
+  const { posts = 0, refused = [], bodies = [] } = entry ?? {};
+  const seen1 = ran1?.events ? READERS[spec.client](ran1.events, spec, client) : null;
+  const seen2 = ran2?.events ? READERS[spec.client](ran2.events, spec, client) : null;
+  const protocolOk = requests.length > 0 && requests.every(({ protocol, stream, alias, route }) =>
+    protocol === spec.protocol && stream && alias === ALIAS && route?.kind === "combo") &&
+    attempts.every(({ format }) => format === upstreamOf(spec));
+  const answersComplete = attempts.length > 0 && attempts.every(({ outcome, contacted }) => outcome === "completed" && contacted) &&
+    requests.every(({ outcome }) => outcome === "completed");
+  const requestCount = refused.length === 0 && posts === requests.length && posts === attempts.length &&
+    (isCompress ? posts >= 1 && posts <= spec.maxPosts : posts === 1);
+  const usage = caseUsage(plan.vendor.id, spec.model, posts, attempts, gateway?.sentAtByTrace, entry?.reportedCosts);
+  const modelUsage: [string, UsageReport][] = [[spec.model, usage]];
+  const requestsUsage = isCompress ? Array.from({ length: posts }, (_, index) => {
+    const trace = gateway?.admittedTraces[index];
+    const at = trace ? gateway?.sentAtByTrace.get(trace) : undefined;
+    return caseUsage(plan.vendor.id, spec.model, 1, attempts, trace && at !== undefined ? new Map([[trace, at]]) : undefined, [entry?.reportedCosts[index] ?? null]);
+  }) : [];
+  const alignedRequests = (gateway?.admittedTraces ?? []).map((trace) => trace ? requests.find((rec) => rec.traceId === trace) : undefined);
+
+  let headroomReport: HeadroomReport;
+  let outcome: Outcome;
+  let category: Category;
+  const turn1Finished = ran1?.end === "exit" && ran1.status === 0 && seen1?.finished === true;
+  const turn2Finished = ran2?.end === "exit" && ran2.status === 0 && seen2?.finished === true;
+  const clientConfined = seen1 ? (seen2 ? (seen1.confined === null || seen2.confined === null ? seen1.confined ?? seen2.confined : seen1.confined && seen2.confined) : seen1.confined) : false;
+  const fatal = fatalCategory(isBroken, signal.aborted, attempts, refused, ran2?.end === "timeout" ? ran2 : ran1, first, protocolOk);
+
+  if (isCompress) {
+    headroomReport = inspectHeadroomCompress({
+      protocol: spec.protocol,
+      secretCode,
+      continueToken,
+      turn1Calls: seen1?.calls ?? [],
+      turn1Text: seen1 ? seen1.text : null,
+      turn2Text: seen2 ? seen2.text : null,
+      turn1Posts,
+      inbound: gateway?.inbound ?? [],
+      outbound: bodies,
+      requests: alignedRequests,
+      perRequestUsage: requestsUsage.map(({ tokens }) => ({ input: tokens.input.known, cacheRead: tokens.cacheRead.known })),
+    });
+    if (fatal !== "none") {
+      category = fatal;
+      outcome = category === "provider_not_found" ? "unsupported" : "failed";
+    } else {
+      ({ outcome, category } = judgeHeadroomCompress(headroomReport, { turn1Finished, turn2Finished, answersComplete, requestCount, clientConfined }));
+    }
+  } else {
+    headroomReport = inspectHeadroomPassthrough({
+      client: spec.client,
+      protocol: spec.protocol,
+      inbound: gateway?.inbound[0],
+      outbound: bodies[0],
+      request: alignedRequests[0] ?? requests[0],
+      sessionBindings: bindings,
+    });
+    const markerOk = seen1?.text.includes(marker) === true;
+    if (fatal !== "none") {
+      category = fatal;
+      outcome = category === "provider_not_found" ? "unsupported" : "failed";
+    } else if (!turn1Finished || !answersComplete || !requestCount || clientConfined === false || seen1?.calls.length !== 0) {
+      outcome = "failed";
+      category = "client_failed";
+    } else {
+      ({ outcome, category } = judgeHeadroomPassthrough(headroomReport, markerOk));
+    }
+  }
+
+  const checks: Checks = {
+    clientFinished: isCompress ? turn1Finished && turn2Finished : turn1Finished,
+    clientConfined,
+    protocol: protocolOk,
+    answersComplete,
+    requestCount,
+    toolUsed: isCompress ? (seen1?.calls.some(({ name, succeeded }) => (name === "Bash" || name === "shell") && succeeded) ?? false) : seen1?.calls.length === 0,
+    toolResultSent: isCompress ? headroomReport.kind === "compress" && headroomReport.compressed : bodies.length === 1,
+    reasoningReplayed: null,
+    marker: isCompress ? headroomReport.kind === "compress" && headroomReport.answerFormat !== null && headroomReport.answerFormat !== "other" && headroomReport.continueFormat !== null && headroomReport.continueFormat !== "other" : seen1?.text.includes(marker) === true,
+  };
+  return {
+    outcome, category, reasoningReplay: "not_applicable", usage, modelUsage,
+    row: {
+      posts, blocked: refused.length, blockedFor: [...new Set(refused)], latencyMs,
+      clientOutsideAttempts: (ran1?.outside ?? 0) + (ran2?.outside ?? 0),
+      clientLeftovers: (ran1?.leftovers ?? 0) + (ran2?.leftovers ?? 0),
+      checks,
+      answers: attempts.slice(0, spec.maxPosts).map((attempt) => describe(attempt, spec.model)),
+      headroom: headroomReport,
+    },
+  };
+}
+
 /** The first cause, not its consequences: the end of a case cancels whatever still runs. */
 function judgeChecks(checks: Checks, attempts: readonly AttemptRecord[], refused: readonly string[], ran: Ran | null, first: AttemptRecord | null, wrongFile: boolean): Category {
   const codeOf = (known: readonly Category[], attempt: AttemptRecord | null | undefined) => known.find((code) => code === attempt?.failure?.code);
@@ -465,7 +728,17 @@ const READERS: Record<ClientName, (events: Json[], spec: CaseSpec, client: Clien
     const returned = new Map(blocks("user").filter(({ type }) => type === "tool_result").map((block) => [block.tool_use_id as string, block]));
     return {
       finished: results.length === 1 && results[0]!.subtype === "success" && results[0]!.is_error === false && results[0]!.stop_reason === "end_turn",
-      confined: more.length === 0 && init?.model === ALIAS && init.claude_code_version === client.version && isDeepStrictEqual([init.tools, init.mcp_servers], [spec.task === "short" ? [] : [TOOL.claude], []]),
+      confined: spec.task === "headroom-compress"
+        ? more.length === 0 &&
+          init?.model === ALIAS &&
+          init.claude_code_version === client.version &&
+          Array.isArray(init.tools) &&
+          isDeepStrictEqual([...(init.tools as string[])].sort(), [...HEADROOM_ALLOWED_TOOLS.claude].sort()) &&
+          Array.isArray(init.mcp_servers) &&
+          init.mcp_servers.length === 1 &&
+          (init.mcp_servers[0] as Json | undefined)?.name === HEADROOM_MCP_SERVER &&
+          (init.mcp_servers[0] as Json | undefined)?.status === "connected"
+        : more.length === 0 && init?.model === ALIAS && init.claude_code_version === client.version && isDeepStrictEqual([init.tools, init.mcp_servers], [spec.task === "short" || spec.task === "headroom-passthrough" ? [] : [TOOL.claude], []]),
       text: hasRoutePuzzle(spec) ? reply(finalTurn).join("") : reply(events).at(-1) ?? "",
       calls: blocks("assistant").filter(({ type }) => type === "tool_use").map(({ id, name }) => {
         const result = returned.get(id as string);

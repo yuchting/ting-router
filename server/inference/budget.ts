@@ -36,13 +36,34 @@ const MAX_ID_CHARS = 8_192;
 export class WorkBudget {
   private readonly limit: number;
   private used = 0;
+  private readonly listeners = new Set<() => void>();
 
   constructor(limit: number) {
     this.limit = limit;
   }
 
+  get capacity(): number {
+    return this.limit;
+  }
+
+  get available(): number {
+    return Math.max(0, this.limit - this.used);
+  }
+
   get reserved(): number {
     return this.used;
+  }
+
+  /** Called whenever memory is released or a reservation shrinks. Returns an unsubscribe callback. */
+  onRelease(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify(): void {
+    for (const listener of [...this.listeners]) listener();
   }
 
   reservation(): Reservation {
@@ -50,13 +71,17 @@ export class WorkBudget {
     return {
       hold: (bytes) => {
         if (bytes > held && this.used - held + bytes > this.limit) return false;
-        this.used += bytes - held;
+        const delta = bytes - held;
+        this.used += delta;
         held = bytes;
+        if (delta < 0) this.notify();
         return true;
       },
       release: () => {
+        if (held === 0) return;
         this.used -= held;
         held = 0;
+        this.notify();
       },
     };
   }

@@ -36,7 +36,7 @@ export async function startCombo(formats: Protocol[], options: Parameters<typeof
   for (const [index, format] of formats.entries()) {
     const name = names[index]!;
     const baseUrl = `${upstream.origin}/${name}${format === "anthropic-messages" ? "" : "/v1"}`;
-    const { id } = providers.create({ name, format, baseUrl, apiKey: keyOf(name) });
+    const { id } = providers.create({ name, format, baseUrl, ...(options.keyless ? {} : { apiKey: keyOf(name) }) });
     providers.setModels(id, [{ upstreamModel: `real-${name}`, alias: `direct-${name}` }]);
     ids.set(name, id);
   }

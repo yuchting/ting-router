@@ -23,6 +23,7 @@ import { main, type Surroundings } from "./run.ts";
 // Keep the check:live entry point under tests/live. Rehearsal uses real clients and remains separate.
 import "./cache.test.ts";
 import "./combo-witness.test.ts";
+import "./headroom.test.ts";
 import "./listener-check.test.ts";
 import "./puzzle.test.ts";
 import "./launch.test.ts";
@@ -49,13 +50,17 @@ function bodyFor({ vendor, cases }: Plan, protocol: Protocol, extra: Json = {}):
 // --- The command ---
 
 test("backlog tiers enumerate exact paid and injected counts", () => {
-  for (const [vendor, full, counts] of [["deepseek", 50, [8, 12, 6, 2]], ["openrouter", 77, [8, 12, 9, 3]]] as const) {
+  for (const [vendor, full, counts] of [["deepseek", 74, [8, 12, 6, 2, 24]], ["openrouter", 101, [8, 12, 9, 3, 24]]] as const) {
     const plan = (...argv: string[]) => parseCommand(vendor, argv).plan;
     assert.equal(plan().maxPosts, full);
     assert.equal(plan("--tier", "reasoning").maxPosts, counts[0]);
     assert.equal(plan("--tier", "cross").maxPosts, counts[1]);
     assert.equal(plan("--tier", "failover").maxPosts, counts[2]);
     assert.equal(plan("--tier", "failover").maxInjections, counts[3]);
+    assert.equal(plan("--tier", "headroom").maxPosts, counts[4]);
+    assert.equal(plan("--tier", "headroom").cases.length, 8);
+    assert.equal(plan("--tier", "headroom").maxInjections, 0);
+    assert.ok(plan("--tier", "headroom").cases.every(({ reasoning, outputCap }) => reasoning === "off" && outputCap === 512));
     assert.ok(plan("--tier", "reasoning").cases.every(({ outputCap }) => outputCap === 4096));
     assert.equal(new Set(plan("--tier", "cross").cases.map(({ protocol, upstreamProtocol }) => `${protocol}:${upstreamProtocol}`)).size, 6);
     assert.throws(() => planOf(VENDORS[vendor], [...plan().cases, plan().cases[0]!]), UsageError);
@@ -142,7 +147,7 @@ test("wrong arguments are refused without repeating them", () => {
 });
 
 /** Runs main() with programs that only know their version, and records whether it came as far as the first case. */
-async function attempt(t: TestContext, argv: string[], { env = {}, terminal = false, clients = true, explicitLog = true, summary }: { env?: object; terminal?: boolean; clients?: boolean; explicitLog?: boolean; summary?: Summary } = {}) {
+async function attempt(t: TestContext, argv: string[], { env = {}, terminal = false, clients = true, explicitLog = true, summary, realHeadroom = false }: { env?: object; terminal?: boolean; clients?: boolean; explicitLog?: boolean; summary?: Summary; realHeadroom?: boolean } = {}) {
   const home = tempDir();
   t.after(home.remove);
   const programs = { claude: "2.1.358 (Claude Code)", opencode: "opencode v2.6.7" };
@@ -162,6 +167,7 @@ async function attempt(t: TestContext, argv: string[], { env = {}, terminal = fa
     say: (text) => void (said += `${text}\n`),
     terminal,
     signal: new AbortController().signal,
+    ...(realHeadroom ? {} : { prepareHeadroom: async () => join(home.path, "headroom-cache") }),
     run: async (plan, { transport }) => {
       reached.push(transport.mode);
       selectedKey = transport.credential === surroundings.key;
@@ -178,7 +184,7 @@ const KEYS = { DEEPSEEK_API_KEY: VENDORS.deepseek.syntheticKey(RANDOM), OPENROUT
 test("no arguments defaults to the full DeepSeek run in a terminal, with a new private log", async (t) => {
   const refused = await attempt(t, ["deepseek"], { env: KEYS, explicitLog: false });
   assert.deepEqual([refused.code, refused.reached, refused.hasData], [2, [], false]);
-  assert.match(refused.said, /at most 50 POST requests/);
+  assert.match(refused.said, /at most 74 POST requests/);
   assert.match(refused.said, /2 unsent local failures/);
   assert.match(refused.said, /Extra tiers list-price estimate.*typical.*full cap/);
   assert.match(refused.said, /Refused: A live run requires a terminal unless --execute is given/);
@@ -248,7 +254,7 @@ test("the plan is shown first, says what it does not limit, and needs neither ke
   assert.match(help.said, /non-blocking outcomes, never passed/i);
   assert.doesNotMatch(help.said, /Type "yes"|agrees to the plan/);
   assert.match(said, /Wrong computed answers.*non-blocking, never passed/);
-  for (const text of ["OpenRouter, for real and at your cost", "at most 77 POST requests", "3 unsent local failures", "8,000", "extra list-price estimate", "NOT a limit in USD", ...parseCommand("openrouter", []).plan.cases.map(({ id }) => id)]) assert.ok(said.includes(text), text);
+  for (const text of ["OpenRouter, for real and at your cost", "at most 101 POST requests", "3 unsent local failures", "8,000", "extra list-price estimate", "NOT a limit in USD", "1 GB", "Python 3.11+", "TING_HEADROOM_CACHE", ...parseCommand("openrouter", []).plan.cases.map(({ id }) => id)]) assert.ok(said.includes(text), text);
 });
 
 test("a terminal or explicitly non-terminal run starts once with the right provider", async (t) => {
@@ -441,6 +447,53 @@ test("only the planned request to the official address with its own key gets thr
   }
 });
 
+test("Headroom plan prints estimate and install details; missing offline rehearsal cache refuses without opening a journal", async (t) => {
+  const dsPlan = await attempt(t, ["deepseek", "--plan", "--tier", "headroom"], { clients: false, explicitLog: false });
+  assert.equal(dsPlan.code, 0);
+  for (const part of ["CNY 0.289152", "1 GB", "Python 3.11+", "TING_HEADROOM_CACHE", "at most 24 POST requests"]) {
+    assert.ok(dsPlan.said.includes(part), part);
+  }
+  const orPlan = await attempt(t, ["openrouter", "--plan", "--tier", "headroom"], { clients: false, explicitLog: false });
+  assert.equal(orPlan.code, 0);
+  for (const part of ["USD 0.030144", "1 GB", "Python 3.11+", "TING_HEADROOM_CACHE", "at most 24 POST requests"]) {
+    assert.ok(orPlan.said.includes(part), part);
+  }
+  const missingCache = tempDir();
+  t.after(missingCache.remove);
+  const refused = await attempt(t, ["deepseek", "--rehearse", "--tier", "headroom"], { env: { TING_HEADROOM_CACHE: join(missingCache.path, "absent") }, realHeadroom: true });
+  assert.deepEqual([refused.code, refused.reached, refused.hasLog, refused.hasData], [2, [], false, false]);
+  assert.match(refused.said, /Refused: Headroom 0\.47\.0 cache is missing/);
+  assert.match(refused.said, /offline/i);
+});
+
+test("gate enforces exact tool allow-lists and request caps for Headroom compression and passthrough", () => {
+  const compressPlan = parseCommand("deepseek", ["--case", "headroom-claude-messages-compress"]).plan;
+  const compressKey = compressPlan.vendor.syntheticKey(RANDOM);
+  const compressGate = new Gate(compressPlan, liveTransport(compressPlan, compressKey));
+  const compressEntry = compressGate.open(compressPlan.cases[0]!);
+  const allowedTools = [
+    { name: "Bash" },
+    { name: "mcp__ting-router__ting_router_retrieve_context" },
+    { name: "mcp__ting-router__ting_router_read_skill" },
+  ];
+  const makeCompress = (extra: Json = {}) => outbound(compressPlan, "anthropic-messages", compressKey, { body: bodyFor(compressPlan, "anthropic-messages", { tools: allowedTools, ...extra }) });
+  assert.throws(() => compressGate.admit(makeCompress({ tools: [...allowedTools, { name: "Write" }] })));
+  assert.throws(() => compressGate.admit(makeCompress({ tools: [{ name: "Read" }] })));
+  assert.throws(() => compressGate.admit(makeCompress({ max_tokens: 513 })));
+  for (let i = 0; i < 5; i += 1) compressGate.admit(makeCompress());
+  assert.throws(() => compressGate.admit(makeCompress()));
+  assert.deepEqual([compressEntry.posts, compressEntry.refused.at(-1)], [5, "case_budget"]);
+
+  const passPlan = parseCommand("deepseek", ["--case", "headroom-opencode-chat-passthrough"]).plan;
+  const passKey = passPlan.vendor.syntheticKey(RANDOM);
+  const passGate = new Gate(passPlan, liveTransport(passPlan, passKey));
+  const passEntry = passGate.open(passPlan.cases[0]!);
+  assert.throws(() => passGate.admit(outbound(passPlan, "openai-chat", passKey, { body: bodyFor(passPlan, "openai-chat", { tools: [{ type: "function", function: { name: "shell" } }] }) })));
+  passGate.admit(outbound(passPlan, "openai-chat", passKey, { body: bodyFor(passPlan, "openai-chat") }));
+  assert.throws(() => passGate.admit(outbound(passPlan, "openai-chat", passKey, { body: bodyFor(passPlan, "openai-chat") })));
+  assert.deepEqual([passEntry.posts, passEntry.refused], [1, ["unplanned_request", "case_budget"]]);
+});
+
 test("the tools of a short case are none, and without an open case nothing passes", () => {
   const plan = planFor("deepseek", "opencode-chat-short");
   const key = plan.vendor.syntheticKey(RANDOM);
@@ -623,8 +676,8 @@ test("the limit of the run holds over all cases, whatever a case may do", async 
   for (let count = 0; count < 3; count += 1) await post();
   assert.equal(await settled(fixture, 3), 3);
   assert.deepEqual([gate.posts, second.posts, second.refused], [3, 1, ["run_budget", "run_budget"]]);
-  assert.equal(VENDORS.deepseek.maxRunPosts, 50);
-  assert.equal(VENDORS.openrouter.maxRunPosts, 77);
+  assert.equal(VENDORS.deepseek.maxRunPosts, 74);
+  assert.equal(VENDORS.openrouter.maxRunPosts, 101);
 });
 
 test("the gate covers every way out of the server, and is gone afterwards", async (t) => {

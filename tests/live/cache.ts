@@ -22,7 +22,7 @@ const record = (value: unknown): value is Json => value !== null && typeof value
 const list = (value: unknown): unknown[] | null => Array.isArray(value) ? value : null;
 
 /** Remove only actual marker positions, not a key of that name in tool arguments or schema. */
-function promptShape(protocol: Protocol, body: Json, ignorePositions: boolean) {
+export function promptShape(protocol: Protocol, body: Json, ignorePositions: boolean) {
   let markers = false;
   const holder = (value: unknown): unknown => {
     if (protocol !== "anthropic-messages" || !record(value)) return value;

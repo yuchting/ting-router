@@ -37,6 +37,15 @@ export class SessionBindings {
     this.now = now;
   }
 
+  /** Read-only lookup of the session's pinned or current Combo profile without inserting or touching a binding. */
+  peek(keyId: string, comboId: string, session: DownstreamSession | null): ModifierSnapshot {
+    if (session !== null) {
+      const known = this.find(keyId, comboId, session);
+      if (known) return snapshot(known, "existing");
+    }
+    return snapshot(this.current(comboId), "request");
+  }
+
   resolve(keyId: string, comboId: string, alias: string, session: DownstreamSession | null): ModifierSnapshot {
     if (session === null) return snapshot(this.current(comboId), "request");
     try {

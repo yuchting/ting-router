@@ -8,6 +8,8 @@ const FIELDS = {
   area: /^[a-z-]{1,32}$/,
   method: /^[A-Z]{1,8}$/,
   number: /^\d{1,16}$/,
+  protocol: /^(?:openai-chat|openai-responses|anthropic-messages)$/,
+  ua: /^[\x20-\x7e]{1,128}$/,
 };
 
 type Fields = Record<string, string | number | null>;
@@ -27,6 +29,9 @@ const EVENTS = {
   "request.problem": { level: "warn", source: "inference", text: "Request {outcome:outcome} after {ms:number} ms and {attempts:number} attempts: {code:code}, status {status:number}." },
   "request.denied": { level: "warn", source: "inference", text: "Request refused: {code:code}, status {status:number}." },
   "request.mcp_warned": { level: "warn", source: "inference", text: "Request proceeded without required MCP tools ({outcome:outcome}, {missing:number} missing)." },
+  "request.modifier_skipped": { level: "warn", source: "inference", text: "Context modifier pipeline skipped ({reason:code}) for {protocol:protocol} request (User-Agent: {ua:ua})." },
+  "request.modifier_applied": { level: "info", source: "inference", text: "Context modifier pipeline ran for {protocol:protocol} request (revision {revision:number}, {binding:outcome})." },
+  "request.headroom_degraded": { level: "warn", source: "inference", text: "Headroom compression degraded ({reason:code}) for {protocol:protocol} request; uncompressed live turn forwarded." },
   "attempt.failed": { level: "warn", source: "inference", text: "Attempt {position:number} {outcome:outcome}: {code:code}, status {status:number}." },
   "admin.signed_in": { level: "info", source: "admin", text: "An admin signed in." },
   "admin.refused": { level: "warn", source: "admin", text: "{method:method} {area:area} was refused: {code:code}." },

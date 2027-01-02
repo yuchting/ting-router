@@ -15,6 +15,7 @@ import type { TokenizerService } from "./tokenizers/service.ts";
 import type { Combos } from "./combos.ts";
 import type { ContextAdmin } from "./context-admin.ts";
 import { routeContextStore } from "./context-api.ts";
+import { HeadroomOperations, routeHeadroomSidecar } from "./sidecar-api.ts";
 import type { DraftTests } from "./draft-tests.ts";
 import type { Egress } from "./egress.ts";
 import { AppError } from "./errors.ts";
@@ -34,6 +35,7 @@ import type { SessionBindings } from "./session-bindings.ts";
 import { clearedCookies, presentedSessions, sessionCookie } from "./session-cookie.ts";
 import { allowsAdmin, LOOPBACK_HOSTNAMES, type Transport } from "./transport.ts";
 import { routeUsage } from "./usage-api.ts";
+import type { HeadroomSidecarService } from "../shared/sidecar-types.ts";
 import type { PublicUrlState } from "../shared/api-types.ts";
 import type { PublicBaseUrl } from "../shared/mount.ts";
 
@@ -62,6 +64,8 @@ export interface Services {
   accounts: Accounts;
   authorizations: Authorizations;
   quotas: Quotas;
+  headroom: HeadroomSidecarService;
+  headroomOps: HeadroomOperations;
   oauthLog?: OAuthLogger | undefined;
 }
 
@@ -231,6 +235,7 @@ async function route(services: Services, limiter: AttemptLimiter, context: Reque
   if (await routeCombos(services, context, recheck)) return;
   if (await routePromptPacks(services, context, recheck)) return;
   if (await routeContextStore(services, context, recheck)) return;
+  if (await routeHeadroomSidecar(services, context, recheck)) return;
   if (await routeUsage(services, context, recheck)) return;
   throw notFound();
 }

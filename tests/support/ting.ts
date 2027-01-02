@@ -12,7 +12,8 @@ import type { DraftLimits } from "../../server/draft-tests.ts";
 import type { RequestContext } from "../../server/http-boundary.ts";
 import type { InferenceLimits } from "../../server/inference/gateway.ts";
 import type { InferenceHooks } from "../../server/inference/telemetry.ts";
-import type { ModifierRule } from "../../server/modifier-rules.ts";
+import type { Rule } from "../../server/modifier-rules.ts";
+import type { HeadroomSidecarManagerOptions } from "../../server/sidecars/headroom-manager.ts";
 import { PublicUrlSetting } from "../../server/public-url.ts";
 import { createTingServer, type Renderer } from "../../server/ting-server.ts";
 import { listenLoopback } from "./proxy.ts";
@@ -59,7 +60,7 @@ export interface StartOptions {
   privateUpstreams?: ReadonlySet<string>;
   limits?: Partial<InferenceLimits>;
   hooks?: InferenceHooks;
-  rules?: readonly ModifierRule[];
+  rules?: readonly Rule[];
   sessionLimits?: { perKey: number; total: number };
   history?: HistoryConfig;
   /** Without them the server is as in production, which has none. */
@@ -70,6 +71,10 @@ export interface StartOptions {
   peerAddress?: string;
   /** Overrides OAuth diagnostic log sink (silent by default in tests). */
   oauthLogSink?: OAuthLogSink;
+  /** Optional overrides for the managed Headroom sidecar. */
+  headroomOptions?: Partial<HeadroomSidecarManagerOptions>;
+  /** Optional override for `context.maxBytes` (for testing size-cap behavior). */
+  contextMaxBytes?: number;
 }
 
 export async function startTing(options: StartOptions = {}): Promise<TestInstance> {
@@ -85,8 +90,8 @@ export async function startTing(options: StartOptions = {}): Promise<TestInstanc
     asset: async (_req, res) => void res.end("asset"),
   };
   const servers = createTingServer({
-    config: { host: "127.0.0.1", port, tlsProxyPort: null, dataDir: dir.path, historyDir: dir.path, keyFile: join(dir.path, "provider.key"), privateUpstreams: options.privateUpstreams ?? new Set(), context: { path: join(dir.path, "context.db"), maxBytes: 512 * 1024 * 1024, ttlMs: 7 * 24 * 60 * 60 * 1000 } }, db, renderer, extraRoutes: options.extraRoutes, inferenceLimits: options.limits,
-    inferenceHooks: options.hooks, modifierRules: options.rules, sessionLimits: options.sessionLimits, historyConfig: options.history, vendorAdapters: options.vendors, authorizationOptions: options.authorization, draftLimits: options.draftLimits, oauthLogSink: options.oauthLogSink ?? (() => undefined),
+    config: { host: "127.0.0.1", port, tlsProxyPort: null, dataDir: dir.path, historyDir: dir.path, keyFile: join(dir.path, "provider.key"), privateUpstreams: options.privateUpstreams ?? new Set(), context: { path: join(dir.path, "context.db"), maxBytes: options.contextMaxBytes ?? 512 * 1024 * 1024, ttlMs: 7 * 24 * 60 * 60 * 1000 } }, db, renderer, extraRoutes: options.extraRoutes, inferenceLimits: options.limits,
+    inferenceHooks: options.hooks, modifierRules: options.rules, sessionLimits: options.sessionLimits, historyConfig: options.history, vendorAdapters: options.vendors, authorizationOptions: options.authorization, draftLimits: options.draftLimits, oauthLogSink: options.oauthLogSink ?? (() => undefined), headroomOptions: options.headroomOptions,
   });
   if (options.peerAddress) {
     for (const server of [servers.direct, servers.tlsProxy]) {

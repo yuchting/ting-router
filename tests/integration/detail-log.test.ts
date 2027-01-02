@@ -56,7 +56,8 @@ test("a detail shows the original, the modified request, each attempt and the an
   setup.replies.a = json({ error: { type: "overloaded_error", message: `busy, key ${keyOf("a")}, see https://x.example/?token=abcd` } }, 529);
   const session = "private-session-0123456789";
   const messages = [{ role: "user", content: `Hello. My key is ${setup.secret}, password: hunter2, session ${session}` }];
-  assert.equal((await setup.ask(CHAT, { messages, metadata: undefined }, { headers: { "x-ting-session-id": session } })).status, 200);
+  const tools = [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }];
+  assert.equal((await setup.ask(CHAT, { messages, tools, metadata: undefined }, { headers: { "x-ting-session-id": session } })).status, 200);
   const { request, detail } = await newest(setup.ting, 1);
   const text = JSON.stringify(detail);
   assert.doesNotMatch(text, /tr_|sk-synthetic|hunter2|private-session|abcd/);

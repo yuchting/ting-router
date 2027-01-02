@@ -34,6 +34,10 @@ export type RequestOutcome = (typeof REQUEST_OUTCOMES)[number];
 export const ATTEMPT_OUTCOMES = ["completed", "incomplete", "failed", "canceled", "unknown", "skipped"] as const;
 export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
 export type McpCheckStatus = "passed" | "warned" | "not_required";
+export const MODIFIER_SKIP_REASONS = ["no_session", "no_tools"] as const;
+export type ModifierSkipReason = (typeof MODIFIER_SKIP_REASONS)[number];
+export const MODIFIER_PIPELINE_STATES = ["applied", "no_session", "no_tools"] as const;
+export type ModifierPipelineState = (typeof MODIFIER_PIPELINE_STATES)[number];
 
 /** Sums can exceed what a number holds exactly, so they are decimal strings. */
 export interface UsageTotals {
@@ -101,6 +105,8 @@ export interface UsageRequest {
   /** Kind of the client's session ID, never the ID. */
   session: string | null;
   modifier: { profileId: string | null; revision: number | null; binding: string } | null;
+  modifierSkipReason?: ModifierSkipReason | null;
+  modifierPipeline?: ModifierPipelineState | null;
   mcpCheck?: McpCheckStatus | null;
   outcome: RequestOutcome;
   /** Of an error response of this server. */

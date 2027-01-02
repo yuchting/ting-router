@@ -118,7 +118,8 @@ export function planCost(vendor: Vendor["id"], cases: readonly CaseSpec[], prefi
     };
     const [input, output, read, write] = rates(model);
     const tokens = BigInt(typical ? Math.min(outputCap, reasoning === "off" ? 256 : 1024) : outputCap);
-    const baseline = BigInt(maxPosts - Number(!!backupModel)) * (2_500n * input + tokens * output);
+    const inputTokens = task === "headroom-compress" || task === "headroom-passthrough" ? 10_000n : 2_500n;
+    const baseline = BigInt(maxPosts - Number(!!backupModel)) * (inputTokens * input + tokens * output);
     const [backupInput, backupOutput] = backupModel ? rates(backupModel) : [0n, 0n];
     return sum + baseline + 2_500n * backupInput + tokens * backupOutput + (task === "cache" ? BigInt(prefix) * (hits ? write + 2n * read : 3n * write) : 0n);
   }, 0n));

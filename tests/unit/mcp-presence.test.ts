@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { detectMcpTools, matchesMcpToolName, requiredMcpTools } from "../../server/mcp/presence.ts";
+import { detectMcpTools, hasDeclaredTools, matchesMcpToolName, requiredMcpTools } from "../../server/mcp/presence.ts";
 import type { JsonObject } from "../../server/inference/json.ts";
 
 const loadFixture = (name: string) =>
@@ -29,19 +29,15 @@ test("requiredMcpTools derives exact tool requirements from revision rules", () 
     ]),
     [],
   );
-  // headroom-compress detector: ccr (or omitted mode) requires ting_router_retrieve_context; marker-free modes do not.
+  // headroom-compress detector: EVERY mode (ccr, lossless, lossy_inline, or omitted) requires ting_router_retrieve_context.
   assert.deepEqual(
     requiredMcpTools([{ type: "headroom-compress", version: 1, options: {} }]),
     ["ting_router_retrieve_context"],
   );
-  assert.deepEqual(
-    requiredMcpTools([{ type: "headroom-compress", version: 1, options: { mode: "ccr" } }]),
-    ["ting_router_retrieve_context"],
-  );
-  for (const mode of ["default", "lossless", "lossy_inline"]) {
+  for (const mode of ["ccr", "lossless", "lossy_inline"]) {
     assert.deepEqual(
       requiredMcpTools([{ type: "headroom-compress", version: 1, options: { mode } }]),
-      [],
+      ["ting_router_retrieve_context"],
       mode,
     );
   }
@@ -220,4 +216,79 @@ test("detectMcpTools matches captured real-client fixtures accurately", () => {
   // OpenCode v2.7.0 with `"codemode": false` declares direct `<normalized-server>_<tool>` functions -> strict check passes.
   const opencodeDirect = loadFixture("opencode-direct.json");
   assert.deepEqual(detectMcpTools("openai-chat", opencodeDirect.request, both), { found: [...both], missing: [] });
+});
+
+test("hasDeclaredTools checks protocol-specific tool declarations including built-ins and input items", () => {
+  // OpenAI Chat
+  assert.equal(hasDeclaredTools("openai-chat", { messages: [{ role: "user", content: "hi" }] }), false);
+  assert.equal(hasDeclaredTools("openai-chat", { messages: [], tools: [] }), false);
+  assert.equal(hasDeclaredTools("openai-chat", { messages: [], tools: [{ type: "function", function: { name: "f" } }] }), true);
+  assert.equal(hasDeclaredTools("openai-chat", { messages: [], tools: [{ type: "function", function: { name: "f" } }], tool_choice: "none" }), true);
+  assert.equal(hasDeclaredTools("openai-chat", { messages: [], functions: [{ name: "legacy" }] }), true);
+  assert.equal(hasDeclaredTools("openai-chat", { messages: [], functions: [] }), false);
+  assert.equal(hasDeclaredTools("openai-chat", { messages: [], web_search_options: {} }), true);
+  assert.equal(hasDeclaredTools("openai-chat", { messages: [], web_search_options: null }), false);
+  // Tool history without declared tools -> false
+  assert.equal(
+    hasDeclaredTools("openai-chat", {
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c1", content: "ok" },
+      ],
+    }),
+    false,
+  );
+  // Cross-protocol fields do not count on Chat
+  assert.equal(hasDeclaredTools("openai-chat", { messages: [], mcp_servers: [{ type: "url", name: "m", url: "https://example.com" }] }), false);
+
+  // Anthropic Messages
+  assert.equal(hasDeclaredTools("anthropic-messages", { max_tokens: 64, messages: [{ role: "user", content: "hi" }] }), false);
+  assert.equal(hasDeclaredTools("anthropic-messages", { max_tokens: 64, messages: [], tools: [] }), false);
+  assert.equal(hasDeclaredTools("anthropic-messages", { max_tokens: 64, messages: [], tools: [{ name: "Bash", input_schema: { type: "object" } }] }), true);
+  assert.equal(hasDeclaredTools("anthropic-messages", { max_tokens: 64, messages: [], tools: [{ type: "web_search_20250305", name: "web_search" }] }), true);
+  assert.equal(hasDeclaredTools("anthropic-messages", { max_tokens: 64, messages: [], tools: [{ type: "mcp_toolset", mcp_server_name: "s" }] }), true);
+  assert.equal(hasDeclaredTools("anthropic-messages", { max_tokens: 64, messages: [], tools: [{ name: "deferred", defer_loading: true }] }), true);
+  assert.equal(hasDeclaredTools("anthropic-messages", { max_tokens: 64, messages: [], tools: [{ name: "f" }], tool_choice: { type: "none" } }), true);
+  assert.equal(hasDeclaredTools("anthropic-messages", { max_tokens: 64, messages: [], mcp_servers: [{ type: "url", name: "m", url: "https://example.com" }] }), true);
+  assert.equal(hasDeclaredTools("anthropic-messages", { max_tokens: 64, messages: [], mcp_servers: [] }), false);
+  assert.equal(
+    hasDeclaredTools("anthropic-messages", {
+      max_tokens: 64,
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "f", input: {} }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+      ],
+    }),
+    false,
+  );
+
+  // OpenAI Responses
+  assert.equal(hasDeclaredTools("openai-responses", { input: [{ role: "user", content: "hi" }] }), false);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [], tools: [] }), false);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [], tools: [{ type: "function", name: "f" }] }), true);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [], tools: [{ type: "web_search" }] }), true);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [], tools: [{ type: "local_shell" }] }), true);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [], tools: [{ type: "namespace", name: "ns", tools: [] }] }), true);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [], tools: [{ type: "mcp", server_label: "s", server_url: "https://example.com" }] }), true);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [], tools: [{ type: "function", name: "f" }], tool_choice: "none" }), true);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "f" }] }] }), true);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [{ type: "additional_tools", role: "developer", tools: [] }] }), false);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [{ type: "configuration_update", tools: { add: [{ definition: { type: "function", name: "f" } }] } }] }), true);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [{ type: "configuration_update", tools: { replace: [{ definition: { type: "function", name: "f" } }] } }] }), true);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [{ type: "configuration_update", tools: { replace: [] } }] }), false);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [{ type: "configuration_update", tools: { remove: [{ name: "f" }] } }] }), false);
+  assert.equal(
+    hasDeclaredTools("openai-responses", {
+      input: [
+        { type: "function_call", call_id: "c1", name: "f", arguments: "{}" },
+        { type: "function_call_output", call_id: "c1", output: "ok" },
+      ],
+    }),
+    false,
+  );
+  // Cross-protocol fields do not count on Responses
+  assert.equal(hasDeclaredTools("openai-responses", { input: [], web_search_options: {} }), false);
+  assert.equal(hasDeclaredTools("openai-responses", { input: [], functions: [{ name: "f" }] }), false);
 });

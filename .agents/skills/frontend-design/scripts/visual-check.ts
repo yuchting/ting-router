@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,6 +8,7 @@ import { Accounts } from "../../../../server/accounts/accounts.ts";
 import { OAuthClient } from "../../../../server/accounts/oauth-client.ts";
 import { openaiCodex, PRODUCTION_VENDORS } from "../../../../server/accounts/providers.ts";
 import { ApiKeys } from "../../../../server/api-keys.ts";
+import { PersistentCcrStore } from "../../../../server/ccr-store.ts";
 import { Combos } from "../../../../server/combos.ts";
 import { ContextStore } from "../../../../server/context-store.ts";
 import { Egress } from "../../../../server/egress.ts";
@@ -17,10 +19,16 @@ import { PromptPacks } from "../../../../server/prompt-packs.ts";
 import { Providers } from "../../../../server/providers.ts";
 import { SecretStore } from "../../../../server/secret-store.ts";
 import { PAGES } from "../../../../shared/pages.ts";
+import { HEADROOM_MODE_DESCRIPTIONS } from "../../../../shared/sidecar-types.ts";
 import { launchOptions } from "../../../../tests/support/browser.ts";
 import { configIn } from "../../../../tests/support/context.ts";
 import { json, startUpstream } from "../../../../tests/support/fake-upstream.ts";
 import { PASSWORD, startTing } from "../../../../tests/support/ting.ts";
+import { HEADROOM_FIXTURES, RUNNING_HEADROOM } from "./headroom-fixtures.ts";
+
+const CCR_ROWS = 7;
+const HEADROOM_COMBO = "compressed-logs";
+const VISIBLE = { timeout: 5_000 };
 
 interface ViewportSpec {
   name: "desktop" | "tablet" | "mobile";
@@ -240,9 +248,9 @@ function seedAccounts(ting: Awaited<ReturnType<typeof startTing>>, secrets: Secr
   }
 }
 
-async function seedInstance(ting: Awaited<ReturnType<typeof startTing>>, upstream: Awaited<ReturnType<typeof startUpstream>>): Promise<void> {
+async function seedInstance(ting: Awaited<ReturnType<typeof startTing>>, upstream: Awaited<ReturnType<typeof startUpstream>>) {
   const keys = new ApiKeys(ting.db);
-  const { secret } = keys.create("demo-client");
+  const { key, secret } = keys.create("demo-client");
   const { key: oldKey } = keys.create("ci-runner");
   keys.update(oldKey.id, { enabled: false });
 
@@ -278,13 +286,28 @@ async function seedInstance(ting: Awaited<ReturnType<typeof startTing>>, upstrea
   packs.update(pack.id, { content: "Answer in short sentences.\nName the file before you change it.\nRun the tests afterwards.", description: "Short house rules for concise answers." });
 
   // Synthetic entries of conversations that never took place.
-  const store = new ContextStore(configIn(ting.dataDir), secrets);
-  for (const id of ["one", "two", "three"]) store.put("response_chains", { key_id: "k", route_id: "r", response_id: id }, { parent_response_id: null, turn_count: 1 }, Buffer.alloc(40_000, "synthetic "));
-  store.close();
-
   const combos = new Combos(ting.db, providers);
   const primaryModelIds = combos.selectable().filter((m) => m.provider === "primary-openai").map((m) => m.id);
   combos.create({ alias: "default-combo", candidates: primaryModelIds, profileId: profile.id });
+  const headroomProfile = modifiers.create({
+    name: "Archived tool output",
+    rules: [{ type: "headroom-compress", version: 1, options: { allowFailOpenOnSidecarError: true } }],
+  });
+  const headroomCombo = combos.create({ alias: HEADROOM_COMBO, candidates: primaryModelIds, profileId: headroomProfile.id });
+
+  const store = new ContextStore(configIn(ting.dataDir), secrets);
+  try {
+    for (const id of ["one", "two", "three"]) store.put("response_chains", { key_id: "k", route_id: "r", response_id: id }, { parent_response_id: null, turn_count: 1 }, Buffer.alloc(40_000, "synthetic "));
+    const ccr = new PersistentCcrStore(store);
+    for (let i = 0; i < CCR_ROWS; i += 1) {
+      assert(await ccr.put({
+        keyId: key.id, comboId: headroomCombo.id, hash: `visualfixture${i}`, toolName: "read_logs",
+        payload: Buffer.from(`Synthetic log archive ${i + 1}\n`.repeat(50)),
+      }), "expected to seed an encrypted CCR entry");
+    }
+  } finally {
+    store.close();
+  }
 
   const pricing = new Pricing(ting.db);
   pricing.create({
@@ -304,11 +327,36 @@ async function seedInstance(ting: Awaited<ReturnType<typeof startTing>>, upstrea
   });
 
   const client = new OpenAI({ apiKey: secret, baseURL: `${ting.origin}/v1`, maxRetries: 0 });
+  await ting.history.ready;
   await client.chat.completions.create({ model: "assistant-fast", messages: [{ role: "user", content: "hello" }] });
   await client.chat.completions.create({ model: "default-combo", messages: [{ role: "user", content: "hi" }] });
 
-  // Wait briefly for the history worker to flush usage records and console events.
-  await new Promise((done) => setTimeout(done, 400));
+  // Use the real inference and opt-in history paths for both examples. There is no sidecar process
+  // in the isolated instance; a tool result above the threshold naturally exercises fail-open.
+  await ting.history.saveSettings({ detailEnabled: true, detailDays: 7, consoleDays: 7 });
+  await client.chat.completions.create({ model: HEADROOM_COMBO, messages: [{ role: "user", content: "Check today's logs." }] });
+  await client.chat.completions.create({ model: HEADROOM_COMBO, messages: [{ role: "user", content: "Summarize status." }] }, { headers: { "X-Ting-Session-Id": "visual-check-no-tools" } });
+  await client.chat.completions.create({
+    model: HEADROOM_COMBO,
+    tools: [{ type: "function", function: { name: "ting-router_ting_router_retrieve_context", parameters: { type: "object", properties: {} } } }],
+    messages: [
+      { role: "user", content: "Check today's logs." },
+      { role: "assistant", content: null, tool_calls: [{ id: "call_logs", type: "function", function: { name: "read_logs", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call_logs", content: "INFO Synthetic worker completed the batch.\n".repeat(24) },
+    ],
+  }, { headers: { "X-Ting-Session-Id": "visual-check-session" } });
+
+  // A control call on the writer acts as a barrier before reading back the recorded requests.
+  await ting.history.status();
+  const { rows } = await ting.history.requests({ from: 0, to: Date.now() + 1, alias: HEADROOM_COMBO }, null, 10);
+  const skipped = rows.find((row) => row.modifierSkipReason === "no_session");
+  const noTools = rows.find((row) => row.modifierSkipReason === "no_tools");
+  const degraded = rows.find((row) => row.modifierPipeline === "applied");
+  assert(skipped && noTools && degraded, "expected all three visual usage requests in history");
+  const detail = await ting.history.find(degraded.traceId);
+  assert.equal(detail?.request.detail, "stored");
+  assert.match(JSON.stringify(detail?.detail), /"degradedReason":"sidecar_error"/);
+  return { terseProfileId: terse.id, headroomProfileId: headroomProfile.id, skippedTraceId: skipped.traceId, noToolsTraceId: noTools.traceId, degradedTraceId: degraded.traceId };
 }
 
 async function main(): Promise<void> {
@@ -327,7 +375,7 @@ async function main(): Promise<void> {
   const results: CheckResult[] = [];
 
   try {
-    await seedInstance(seeded, upstream);
+    const fixtureIds = await seedInstance(seeded, upstream);
 
     const shouldVisit = (path: string) => pageFilter === null || pageFilter.has(path);
 
@@ -356,15 +404,21 @@ async function main(): Promise<void> {
           }
         });
 
-        const capture = async (path: string, url: string, shell: boolean, nameOverride?: string) => {
+        const capture = async (path: string, url: string, shell: boolean, nameOverride?: string, verify?: () => Promise<void>) => {
           problems.length = 0;
           await page.goto(url, { waitUntil: "networkidle" });
           await waitForPageReady(page);
+          const fixtureIssues: string[] = [];
+          try {
+            await verify?.();
+          } catch (error) {
+            fixtureIssues.push(`fixture ${nameOverride ?? path}: ${error instanceof Error ? error.message : String(error)}`);
+          }
           const domIssues = await auditDom(page, vp, theme, path, shell);
           const filename = `${theme}-${vp.name}-${nameOverride ?? slug(path)}.png`;
           const screenshot = join(outDir, filename);
           await page.screenshot({ path: screenshot, fullPage: true });
-          results.push({ theme, page: path, viewport: vp.name, screenshot, issues: [...problems, ...domIssues] });
+          results.push({ theme, page: path, viewport: vp.name, screenshot, issues: [...problems, ...domIssues, ...fixtureIssues] });
         };
 
         // Unauthenticated standalone pages.
@@ -381,12 +435,129 @@ async function main(): Promise<void> {
           await page.getByRole("button", { name: "Sign in" }).click();
           await page.waitForURL(`${seeded.origin}/management`);
 
+          let headroom = RUNNING_HEADROOM;
+          if (shouldVisit("/modifiers")) {
+            await page.route(`${seeded.origin}/api/sidecars/headroom`, (route) => {
+              const { sidecar, operation, modes } = headroom;
+              return route.fulfill({ json: { sidecar, operation, modes } });
+            });
+            await page.route(`${seeded.origin}/api/sidecars/headroom/health`, (route) => {
+              const { sidecar, operation } = headroom;
+              return route.fulfill({ json: { health: sidecar.health, sidecar, operation } });
+            });
+          }
+
           for (const entry of targetPages) {
-            await capture(entry.path, `${seeded.origin}${entry.path}`, true);
+            const verify = entry.path === "/usage" ? async () => {
+              const skipped = page.getByRole("row").filter({ has: page.locator(`a[href="./usage?request=${fixtureIds.skippedTraceId}"]`) });
+              const badge = skipped.getByText("Modifier skipped", { exact: true });
+              await badge.waitFor(VISIBLE);
+              if (vp.name === "mobile") {
+                const badgeFits = await badge.evaluate((element) => {
+                  const { left, right } = element.getBoundingClientRect();
+                  for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+                    if (getComputedStyle(parent).overflowX === "visible") continue;
+                    const bounds = parent.getBoundingClientRect();
+                    if (left < bounds.left - 1 || right > bounds.right + 1) return false;
+                  }
+                  return left >= 0 && right <= window.innerWidth + 1;
+                });
+                assert(badgeFits, "skip badge is clipped at the initial horizontal scroll position");
+              }
+              await skipped.getByText(/X-Ting-Session-Id/i).waitFor(VISIBLE);
+              const noTools = page.getByRole("row").filter({ has: page.locator(`a[href="./usage?request=${fixtureIds.noToolsTraceId}"]`) });
+              await noTools.getByText("Modifier skipped", { exact: true }).waitFor(VISIBLE);
+              await noTools.getByText(/No tools were declared/i).waitFor(VISIBLE);
+              const applied = page.getByRole("row").filter({ has: page.locator(`a[href="./usage?request=${fixtureIds.degradedTraceId}"]`) });
+              await applied.getByText("Modifier applied", { exact: true }).waitFor(VISIBLE);
+              await page.locator(`a[href="./usage?request=${fixtureIds.degradedTraceId}"]`).waitFor(VISIBLE);
+            } : undefined;
+            await capture(entry.path, `${seeded.origin}${entry.path}`, true, undefined, verify);
+          }
+
+          if (shouldVisit("/modifiers")) {
+            for (const fixture of HEADROOM_FIXTURES) {
+              headroom = fixture;
+              await capture("/modifiers", `${seeded.origin}/modifiers`, true, `headroom-${fixture.name}`, async () => {
+                const card = page.getByRole("heading", { name: "Headroom sidecar" }).locator("xpath=ancestor::section[1]");
+                await card.getByText(fixture.label, { exact: true }).first().waitFor(VISIBLE);
+                const { pid, pinnedVersion, installedVersion, health } = fixture.sidecar;
+                const fact = (name: string) => card.locator("dt").filter({ hasText: name }).locator("xpath=following-sibling::dd[1]");
+                assert.equal(await fact("Pinned version").innerText(VISIBLE), pinnedVersion);
+                if (installedVersion) assert.equal(await fact("Installed version").innerText(VISIBLE), installedVersion);
+                if (pid !== null) assert.equal(await fact("PID").innerText(VISIBLE), String(pid));
+                if (health?.healthy) await fact("Health").getByText("Healthy", { exact: true }).waitFor(VISIBLE);
+                if (fixture.visibleError) await card.getByText(fixture.visibleError, { exact: false }).first().waitFor(VISIBLE);
+                if (installedVersion === pinnedVersion) {
+                  const reinstall = card.getByRole("button", { name: "Reinstall", exact: true });
+                  await reinstall.waitFor(VISIBLE);
+                  assert.equal(await reinstall.evaluate((button) => button.classList.contains("bg-brand")), false);
+                  await card.getByText(/already on the pinned version.*downloads the same version again/i).waitFor(VISIBLE);
+                } else {
+                  await card.getByRole("button", { name: `Upgrade to ${pinnedVersion}`, exact: true }).waitFor(VISIBLE);
+                }
+                if (fixture.operation?.status === "running") {
+                  await card.getByRole("status").filter({ hasText: /in progress/i }).waitFor(VISIBLE);
+                  const actions = await card.getByRole("button").all();
+                  assert.equal(actions.length, 5);
+                  for (const action of actions) assert(await action.isDisabled(), `conflicting action is enabled: ${await action.innerText()}`);
+                }
+                const ccrCount = page.getByTestId("context-store").locator("dt").filter({ hasText: /CCR entries/i }).locator("xpath=following-sibling::dd[1]");
+                await ccrCount.waitFor(VISIBLE);
+                assert.equal((await ccrCount.innerText()).trim(), String(CCR_ROWS));
+              });
+            }
+            headroom = RUNNING_HEADROOM;
+            const path = `/modifiers?id=${fixtureIds.headroomProfileId}`;
+            for (const info of HEADROOM_MODE_DESCRIPTIONS) {
+              await capture(path, `${seeded.origin}${path}`, true, `headroom-rule-editor-${info.mode.replaceAll("_", "-")}`, async () => {
+                const mode = page.getByLabel("Compression mode");
+                await mode.waitFor(VISIBLE);
+                assert.equal(await mode.inputValue(), "ccr");
+                if (info.mode !== "ccr") await mode.selectOption(info.mode);
+                assert.equal(await mode.inputValue(), info.mode);
+                await page.getByText(/is the recommended default/).waitFor(VISIBLE);
+                for (const line of [info.keeps, info.loses, info.saves]) {
+                  await page.getByText(line, { exact: true }).waitFor(VISIBLE);
+                }
+                const guide = page.getByTestId("preview-mcp");
+                const counted = page.getByTestId("preview-tokens").getByRole("row").filter({ hasText: /CCR retrieval guide/i });
+                if (info.injectsRetrievalGuide) {
+                  await guide.waitFor(VISIBLE);
+                  assert.match(await guide.innerText(), /ting_router_retrieve_context/);
+                  await counted.waitFor(VISIBLE);
+                  const cells = await counted.getByRole("cell").allTextContents();
+                  assert(cells.length >= 3 && cells.slice(1, 3).every((value) => /[1-9]/.test(value)), "expected nonzero bytes and OpenAI tokens for the CCR guide");
+                } else {
+                  await page.getByText("No system instructions injected.").waitFor(VISIBLE);
+                  assert.equal(await guide.count(), 0);
+                  assert.equal(await counted.count(), 0);
+                }
+                await page.getByRole("heading", { name: "Connect ting-router MCP" }).waitFor(VISIBLE);
+              });
+            }
+          }
+
+          if (shouldVisit("/usage")) {
+            const skipped = `/usage?request=${fixtureIds.skippedTraceId}`;
+            await capture(skipped, `${seeded.origin}${skipped}`, true, "usage-modifier-skipped", async () => {
+              await page.getByText(/X-Ting-Session-Id/i).first().waitFor(VISIBLE);
+            });
+            const noTools = `/usage?request=${fixtureIds.noToolsTraceId}`;
+            await capture(noTools, `${seeded.origin}${noTools}`, true, "usage-modifier-no-tools", async () => {
+              await page.getByText(/No tools were declared/i).first().waitFor(VISIBLE);
+            });
+            const degraded = `/usage?request=${fixtureIds.degradedTraceId}`;
+            await capture(degraded, `${seeded.origin}${degraded}`, true, "usage-headroom-degraded", async () => {
+              await page.getByText("Modifier applied", { exact: true }).first().waitFor(VISIBLE);
+              await page.getByText("Compression degraded", { exact: true }).waitFor(VISIBLE);
+              await page.getByText(/Headroom was unavailable or timed out/i).waitFor(VISIBLE);
+            });
           }
 
           for (const { name, path, newest, open } of STATES.filter(({ page: owner }) => shouldVisit(owner))) {
-            const id = newest ? String(seeded.db.prepare(`SELECT id FROM ${newest} ORDER BY created_at DESC, id LIMIT 1`).get()!.id) : "";
+            const id = newest === "modifier_profiles" ? fixtureIds.terseProfileId
+              : newest ? String(seeded.db.prepare(`SELECT id FROM ${newest} ORDER BY created_at DESC, id LIMIT 1`).get()!.id) : "";
             await capture(path, `${seeded.origin}${path}${id}`, true, name);
             if (!open) continue;
             await page.getByRole("button", { name: open }).click();
@@ -454,4 +625,7 @@ async function main(): Promise<void> {
   }
 }
 
-await main();
+await main().catch((error: unknown) => {
+  console.error(error);
+  process.exitCode = 1;
+});

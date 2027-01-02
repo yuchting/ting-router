@@ -16,6 +16,7 @@ import { readAccessState, type AccessState } from "./access-state.ts";
 import { createAdminApi, publicUrlState, type Services } from "./admin-api.ts";
 import { AdminAuth } from "./admin-auth.ts";
 import { ApiKeys } from "./api-keys.ts";
+import { CcrEntryStore, PersistentCcrStore, VolatileCcrStore } from "./ccr-store.ts";
 import { Combos } from "./combos.ts";
 import type { Config } from "./config.ts";
 import { ContextAccess } from "./context-access.ts";
@@ -31,10 +32,11 @@ import { createBoundary, sendError, type RequestContext } from "./http-boundary.
 import { WorkBudget } from "./inference/budget.ts";
 import { createInference, DEFAULT_LIMITS, type InferenceLimits } from "./inference/gateway.ts";
 import { combineHooks, type InferenceHooks } from "./inference/telemetry.ts";
-import type { RetrieveContextBackend } from "./mcp/context.ts";
+import { CcrRetrieveContextBackend, type RetrieveContextBackend } from "./mcp/context.ts";
 import { createMcpHandler } from "./mcp/server.ts";
 import { AVAILABLE_RULES, type Rule } from "./modifier-rules.ts";
 import { Modifiers } from "./modifiers.ts";
+import { PersistentPrefixLedger, PrefixLedger, VolatilePrefixLedger } from "./prefix-ledger.ts";
 import { Pricing } from "./pricing.ts";
 import { PromptPacks } from "./prompt-packs.ts";
 import { Providers } from "./providers.ts";
@@ -42,6 +44,8 @@ import { PublicUrlSetting } from "./public-url.ts";
 import { sendRecoveryPage } from "./recovery-page.ts";
 import { SecretStore } from "./secret-store.ts";
 import { SessionBindings } from "./session-bindings.ts";
+import { HeadroomOperations } from "./sidecar-api.ts";
+import { HeadroomSidecarManager, type HeadroomSidecarManagerOptions } from "./sidecars/headroom-manager.ts";
 import { TokenVerifier } from "./token-verifier.ts";
 import { TokenizerService } from "./tokenizers/service.ts";
 import { presentedSessions } from "./session-cookie.ts";
@@ -74,6 +78,8 @@ export interface TingServerOptions {
   oauthLogSink?: OAuthLogSink | undefined;
   /** Optional override for the built-in MCP `ting_router_retrieve_context` backend (returns `not_found` until Phase 2). */
   mcpContextBackend?: RetrieveContextBackend | undefined;
+  /** Optional overrides for the managed Headroom sidecar (used in tests). */
+  headroomOptions?: Partial<HeadroomSidecarManagerOptions> | undefined;
 }
 
 const PAGE_PATHS = new Set(["/", LOGIN_PATH, ...MOVED_PATHS, ...PAGES.map((page) => page.path)]);
@@ -88,7 +94,7 @@ export interface TingServers {
   close(): Promise<void>;
 }
 
-export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig, vendorAdapters = PRODUCTION_VENDORS, authorizationOptions, draftLimits, oauthLogSink, mcpContextBackend }: TingServerOptions): TingServers {
+export function createTingServer({ config, db, renderer, extraRoutes, inferenceLimits, inferenceHooks, modifierRules = AVAILABLE_RULES, sessionLimits, historyConfig, vendorAdapters = PRODUCTION_VENDORS, authorizationOptions, draftLimits, oauthLogSink, mcpContextBackend, headroomOptions }: TingServerOptions): TingServers {
   const secrets = new SecretStore(db, config.keyFile, () => holdsContext(config));
   const pruner = new ContextPruner(config);
   const context = new ContextAccess(config);
@@ -102,6 +108,13 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
   const accounts = new Accounts(db, secrets, providers, oauth, vendors, { logger: oauthLog });
   const authorizations = new Authorizations(accounts, oauth, () => hostId(config.dataDir), { ...authorizationOptions, logger: oauthLog });
   const work = new WorkBudget(inferenceLimits?.maxWorkBytes ?? DEFAULT_LIMITS.maxWorkBytes);
+  const volatileMaxBytes = Math.min(config.context.maxBytes, 64 * 1024 * 1024);
+  const volatileTtlMs = Math.min(config.context.ttlMs, 24 * 60 * 60 * 1000);
+  const volatileCcr = new VolatileCcrStore({ maxBytes: volatileMaxBytes, ttlMs: volatileTtlMs, work });
+  const ccrStore = new CcrEntryStore(new PersistentCcrStore(context, work), volatileCcr);
+  const volatileLedger = new VolatilePrefixLedger({ maxBytes: volatileMaxBytes, ttlMs: volatileTtlMs, work, ccr: volatileCcr });
+  const prefixLedger = new PrefixLedger(new PersistentPrefixLedger(context, { work }), volatileLedger);
+  const headroomOps = new HeadroomOperations(config.dataDir);
   const tokenizers = new TokenizerService();
   const tokenVerifier = new TokenVerifier(egress, providers);
   const services: Services = {
@@ -128,11 +141,29 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
     accounts,
     authorizations,
     quotas: new Quotas(egress, accounts, vendors, Date.now, oauthLog),
+    headroom: new HeadroomSidecarManager({
+      dataDir: config.dataDir,
+      egress,
+      onLog: (name, fields) => {
+        if (name.endsWith("_failed") || name === "headroom.crashed" || name === "headroom.restart_exhausted") {
+          console.warn(`[${name}]`, fields ?? {});
+        }
+      },
+      ...headroomOptions,
+    }),
+    headroomOps,
     oauthLog,
   };
   const api = createAdminApi(services);
-  const mcp = createMcpHandler({ db, keys: services.keys, packs: services.packs, work, contextBackend: mcpContextBackend });
-  const inference = createInference({ ...services, context, mcpUrl: () => `${publicUrlState(services).effective}/mcp` }, { limits: inferenceLimits, rules: modifierRules, hooks: combineHooks(createRecorder(db, pricing, history), inferenceHooks ?? {}), work });
+  services.headroom.boot();
+  const mcp = createMcpHandler({
+    db,
+    keys: services.keys,
+    packs: services.packs,
+    work,
+    contextBackend: mcpContextBackend ?? new CcrRetrieveContextBackend(ccrStore),
+  });
+  const inference = createInference({ ...services, context, headroom: services.headroom, prefixLedger, ccrStore, mcpUrl: () => `${publicUrlState(services).effective}/mcp` }, { limits: inferenceLimits, rules: modifierRules, hooks: combineHooks(createRecorder(db, pricing, history), inferenceHooks ?? {}), work });
   /** Requests for a model that have not ended here, whether or not their connection is still open. */
   const running = new Set<Promise<void>>();
   const transportOf = (req: IncomingMessage, ingress: Ingress, { publicUrl, initialized }: AccessState) =>
@@ -223,7 +254,9 @@ export function createTingServer({ config, db, renderer, extraRoutes, inferenceL
       await services.egress.close();
       // Their connections are closed, but each is recorded only when it has ended.
       await Promise.race([Promise.allSettled(running), delay(5_000, undefined, { ref: false })]);
-      await Promise.all([history.close(), pruner.close(), context.close(), services.contextAdmin.close(), tokenizers.close()]);
+      await Promise.all([history.close(), pruner.close(), context.close(), services.contextAdmin.close(), tokenizers.close(), services.headroom.close()]);
+      volatileLedger.close();
+      volatileCcr.close();
     },
   };
 }

@@ -2,7 +2,7 @@
 // fake provider has recorded: it answers 200 to everything, so a success alone
 // never shows that a part was allowed to be there.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import type http from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test, type TestContext } from "node:test";
@@ -206,16 +206,17 @@ test("a session with a context modifier has the same proof in the canonical form
   const { id } = setup.modifiers.create({ name: "P", rules: [{ type: "test-system", version: 1, options: { text: "one" } }] });
   setup.combos.update(setup.combo.id, { profileId: id });
   const answer = [thought("one"), said("Hello")];
+  const tools = [{ name: "ping", input_schema: { type: "object", properties: {} } }];
   setup.replies.a = json(message(answer));
-  await ok(anthropic([user("hi")]));
+  await ok(anthropic([user("hi")], { extra: { tools } }));
   const messages = [user("hi"), assistant(answer), user("more")];
-  await ok(anthropic(messages));
+  await ok(anthropic(messages, { extra: { tools } }));
   assert.deepEqual([received().messages, received().system], [messages, "one"]);
   // The prompt of another revision is another prefix, although the client has sent the same.
   setup.modifiers.update(id, { rules: [{ type: "test-system", version: 1, options: { text: "two" } }] });
-  await ok(anthropic([user("hi")], { headers: session("later") }));
+  await ok(anthropic([user("hi")], { headers: session("later"), extra: { tools } }));
   setup.ting.db.exec("UPDATE session_bindings SET revision = 2");
-  await ok(anthropic(messages));
+  await ok(anthropic(messages, { extra: { tools } }));
   assert.deepEqual([contentAt(1), received().system], [[said("Hello")], "two"]);
 });
 
@@ -1057,6 +1058,44 @@ test("the last requests of a server are stored before it ends", async () => {
   await second.stop();
   second = null;
   assert.equal(rows().length, 1);
+});
+
+test("without a provider key file, signed thinking creates the key on first capture and survives the next turn, while plain turns and store:false create nothing", async () => {
+  setup = await startCombo([MESSAGES], { keyless: true });
+  const keyFile = configIn(setup.ting.dataDir).keyFile;
+
+  // Plain answer with no signed thinking creates no key and no context.db.
+  setup.replies.a = json(message([said("plain")]));
+  await ok(anthropic([user("plain")]));
+  assert.deepEqual([existsSync(keyFile), existsSync(file())], [false, false]);
+
+  // First signed thinking block creates provider.key (0600), stores the sidecar entry, and survives turn 2.
+  const answer = [thought("first"), said("Hello")];
+  setup.replies.a = json(message(answer));
+  await ok(anthropic([user("hi")]));
+  await stored(1);
+  assert.deepEqual([existsSync(keyFile), statSync(keyFile).mode & 0o777], [true, 0o600]);
+  const createdKey = readFileSync(keyFile, "utf8");
+
+  setup.replies.a = json(message([said("next")]));
+  const turn2 = [user("hi"), assistant(answer), user("more")];
+  await ok(anthropic(turn2));
+  assert.deepEqual(types(contentAt(1)), ["thinking", "text"]);
+  assert.equal(readFileSync(keyFile, "utf8"), createdKey);
+
+  // If the key is lost while context.db ciphertext exists, never replace it and fail closed (strip unproven blocks).
+  rmSync(keyFile);
+  await ok(anthropic(turn2));
+  assert.equal(existsSync(keyFile), false);
+  assert.deepEqual(types(contentAt(1)), ["text"]);
+  await setup.stop();
+
+  // store: false on a fresh keyless directory creates nothing (no key, no context.db).
+  setup = await startCombo([RESPONSES], { keyless: true });
+  const respKeyFile = configIn(setup.ting.dataDir).keyFile;
+  setup.replies.a = json(response([reasoning("v1"), output("Hello")]));
+  await ok(responses([user("hi")], { extra: { store: false } }));
+  assert.deepEqual([existsSync(respKeyFile), existsSync(file())], [false, false]);
 });
 
 // --- A text, and a list with this one text ---

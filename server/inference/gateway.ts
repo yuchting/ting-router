@@ -3,14 +3,17 @@ import { once } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Accounts } from "../accounts/accounts.ts";
 import type { ApiKeys } from "../api-keys.ts";
+import type { CcrStore } from "../ccr-store.ts";
 import type { ComboRoute, Combos } from "../combos.ts";
 import type { ContextAccess } from "../context-access.ts";
+import type { PrefixLedgerBackend } from "../prefix-ledger.ts";
+import type { HeadroomSidecarService } from "../../shared/sidecar-types.ts";
 import { CredentialGuard } from "../credential-guard.ts";
 import { toEgressError, EgressError, type Egress } from "../egress.ts";
 import { AppError } from "../errors.ts";
 import type { RequestContext } from "../http-boundary.ts";
 import { AVAILABLE_RULES, runRules, Sidecars, type Rule, type RuleAudit } from "../modifier-rules.ts";
-import { detectMcpTools, requiredMcpTools } from "../mcp/presence.ts";
+import { detectMcpTools, hasDeclaredTools, requiredMcpTools } from "../mcp/presence.ts";
 import { answerHeaders, assertPlainEncoding, callProvider, failureOf, mediaType, prepareCall, providerFailure, readBounded, sendCall, visibleError, type PreparedCall, type ProviderResponse } from "../provider-client.ts";
 import type { Providers, ResolvedModel } from "../providers.ts";
 import type { PackSource } from "../rule-contract.ts";
@@ -98,6 +101,12 @@ export interface InferenceServices {
   context: ContextAccess;
   /** Current runtime `<PublicUrl>/mcp` endpoint for actionable strict-mode error messages. */
   mcpUrl?: (() => string) | undefined;
+  /** Managed local Headroom sidecar for `headroom-compress@1`. */
+  headroom?: HeadroomSidecarService | undefined;
+  /** Dual-backed Prefix Ledger for `headroom-compress@1`. */
+  prefixLedger?: PrefixLedgerBackend | undefined;
+  /** Dual-backed CCR entry store for `headroom-compress@1`. */
+  ccrStore?: CcrStore | undefined;
 }
 
 export interface InferenceOptions {
@@ -182,6 +191,22 @@ function translate(request: ClientRequest, target: Target, json: JsonWork, encod
   }
 }
 
+function sanitizeUserAgent(raw: string | string[] | undefined): string | null {
+  const joined = Array.isArray(raw) ? raw.join(" ") : raw;
+  if (typeof joined !== "string") return null;
+  let cleaned = joined
+    .replace(/[^\x20-\x7e]+/g, " ")
+    .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/\b(?:sk|tr)_[A-Za-z0-9._-]+/g, "[redacted]")
+    .replace(/\bsk-[A-Za-z0-9._-]+/g, "[redacted]")
+    .replace(/:\/\/[^/\s]+@/g, "://[redacted]@")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length === 0) return null;
+  if (cleaned.length > 120) cleaned = `${cleaned.slice(0, 120)}...`;
+  return cleaned;
+}
+
 function tryFindSession(rawHeaders: readonly string[], protocol: Protocol, body: JsonObject): DownstreamSession | null {
   try {
     return findSession(rawHeaders, protocol, body);
@@ -261,7 +286,7 @@ interface Running {
  * Serves /v1. Clients choose a public model name; the provider, its URL and
  * its credentials come only from the stored configuration.
  */
-export function createInference({ keys, providers, egress, combos, sessions, accounts, secrets, packs, context, mcpUrl = () => "/mcp" }: InferenceServices, { limits: overrides = {}, rules = AVAILABLE_RULES, hooks = {}, work: sharedWork }: InferenceOptions = {}) {
+export function createInference({ keys, providers, egress, combos, sessions, accounts, secrets, packs, context, mcpUrl = () => "/mcp", headroom, prefixLedger, ccrStore }: InferenceServices, { limits: overrides = {}, rules = AVAILABLE_RULES, hooks = {}, work: sharedWork }: InferenceOptions = {}) {
   const limits = { ...DEFAULT_LIMITS, ...overrides };
   const work = sharedWork ?? new WorkBudget(limits.maxWorkBytes);
   const continuity = new Continuity({ context, secrets, work });
@@ -318,10 +343,47 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
     const { dialect, model, signal } = original;
     assertPortable(dialect, original.body);
     const session = findSession(req.rawHeaders, dialect.protocol, original.body);
-    const { rules: pinned, strictMcpCheck, ...binding } = sessions.resolve(key.id, route.id, model, session);
     record.session = session?.source ?? null;
     const audit: RuleAudit[] = [];
+
+    // SPEC §4.0: peek without writing so paths (a) no_session and (b) no_tools
+    // forward untouched with zero session_bindings, ledger, or CCR writes.
+    const preview = sessions.peek(key.id, route.id, session);
+    const skipReason = preview.profileId !== null
+      ? (session === null ? "no_session" : !hasDeclaredTools(dialect.protocol, original.body) ? "no_tools" : null)
+      : null;
+
+    if (skipReason !== null || session === null) {
+      if (skipReason !== null) {
+        record.modifier = { profileId: null, revision: null, binding: "skipped", rules: audit };
+        record.modifierSkipReason = skipReason;
+        record.modifierPipeline = skipReason;
+        record.skippedUserAgent = sanitizeUserAgent(req.headers["user-agent"]);
+      } else {
+        record.modifier = { profileId: null, revision: null, binding: "request", rules: audit };
+        record.modifierSkipReason = null;
+        record.modifierPipeline = null;
+      }
+      const core = memoize(() => (decoded.release(), dialect.decodeRequest(original.body, decoded)));
+      const portable = dialect.protocol === "openai-responses" ? withoutOpaque(dialect.protocol, original.body) : original.body;
+      const readable = portable === original.body ? core : memoize(() => dialect.decodeRequest(portable, translated));
+      const request: ClientRequest = { ...original, body: original.body, session, core, combo: { id: route.id, profiled: false, continuity, store: original.body.store, readable } };
+      return tryInOrder(route, model, limits, signal, {
+        attempt: ({ modelId, providerId, open: openModel }, position, limited) => run(record, { position, modelId, providerId }, openModel, { ...request, signal: limited }, signal, capture),
+        skipped: ({ modelId, providerId }, position, error) =>
+          notify(() =>
+            hooks.attempt?.({
+              traceId: record.traceId, position, modelId, providerId, startedAt: Date.now(), outcome: "skipped", contacted: false, format: null, upstreamModel: null, reportedModel: null, usage: null, readyMs: null, failure: describe(error), durationMs: 0,
+            }),
+          ),
+        withdrawn: ({ modelId }) => combos.withdrawn(key.id, route.id, modelId),
+      });
+    }
+
+    const { rules: pinned, strictMcpCheck, ...binding } = sessions.resolve(key.id, route.id, model, session);
     record.modifier = { ...binding, rules: audit };
+    record.modifierSkipReason = null;
+    record.modifierPipeline = binding.profileId !== null ? "applied" : null;
     const required = requiredMcpTools(pinned);
     let mcpCheck: "passed" | "warned" | undefined;
     if (required.length > 0) {
@@ -338,7 +400,19 @@ export function createInference({ keys, providers, egress, combos, sessions, acc
     }
     // The memory for a canonical form goes from the one that a rule has read to the next one.
     const form = (current: JsonObject, own = decoded) => memoize(() => (own.release(), dialect.decodeRequest(current, own)));
-    const { body, core } = await runRules(pinned, rules, { protocol: dialect.protocol, body: original.body }, { memory, limits, signal, packs, sidecars, form, audit, mcpCheck });
+    const sidecarContext = headroom && prefixLedger && ccrStore && binding.profileId !== null
+      ? {
+          keyId: key.id,
+          comboId: route.id,
+          sessionDigest: session.digest.toString("hex"),
+          modifierRevision: `${binding.profileId}@${binding.revision}`,
+          store: original.body.store,
+          headroom: headroom.client(),
+          ledger: prefixLedger,
+          ccr: ccrStore,
+        }
+      : undefined;
+    const { body, core } = await runRules(pinned, rules, { protocol: dialect.protocol, body: original.body }, { memory, limits, signal, packs, sidecars, form, audit, mcpCheck, sidecarContext });
     // A rule must not add what a client may not send either.
     if (body !== original.body) {
       notify(() => capture?.modified(body));

@@ -2,6 +2,7 @@
 import { parseArgs } from "node:util";
 import type { Protocol } from "../../shared/provider-types.ts";
 import { planCost, PRICE_DATE } from "./pricing.ts";
+import { HEADROOM_CACHE_ENV, HEADROOM_DEFAULT_CACHE_DISPLAY, HEADROOM_FIRST_RUN_NOTE, HEADROOM_VERSION, resolveHeadroomCache } from "./headroom-cache.ts";
 
 export const CACHE_PREFIX_TOKENS = 8_000;
 export const CACHE_PAUSE_MS = 3_000;
@@ -42,7 +43,7 @@ export const VENDORS: Record<Vendor["id"], Vendor> = {
     id: "deepseek",
     label: "DeepSeek",
     keyVariable: "DEEPSEEK_API_KEY",
-    maxRunPosts: 50,
+    maxRunPosts: 74,
     maxRunInjections: 2,
     // A key with the prefix of another vendor would be shown to the wrong one.
     isKey: (key) => PRINTABLE.test(key) && !/^sk-(?:or|ant|proj)-/.test(key),
@@ -58,7 +59,7 @@ export const VENDORS: Record<Vendor["id"], Vendor> = {
     id: "openrouter",
     label: "OpenRouter",
     keyVariable: "OPENROUTER_API_KEY",
-    maxRunPosts: 77,
+    maxRunPosts: 101,
     maxRunInjections: 3,
     // The API-key format, not an access token: see OpenRouter Authentication, "Accepted credentials".
     isKey: (key) => /^sk-or-v1-[0-9a-f]{64}$/.test(key),
@@ -73,7 +74,7 @@ export const VENDORS: Record<Vendor["id"], Vendor> = {
 };
 
 export type ClientName = "claude" | "opencode";
-export type Task = "short" | "read" | "cache" | "reasoning" | "cross" | "failover";
+export type Task = "short" | "read" | "cache" | "reasoning" | "cross" | "failover" | "headroom-compress" | "headroom-passthrough";
 export type Reasoning = "off" | "low" | "medium" | "high";
 
 export interface CaseSpec {
@@ -93,6 +94,7 @@ export interface CaseSpec {
 export const upstreamOf = (spec: CaseSpec) => spec.upstreamProtocol ?? spec.protocol;
 export const chained = ({ task }: CaseSpec) => task === "cache" || task === "failover";
 export const needsReplay = ({ task, reasoning }: CaseSpec) => task === "reasoning" || (task === "read" && reasoning === "low");
+export const isHeadroom = ({ task }: CaseSpec) => task === "headroom-compress" || task === "headroom-passthrough";
 
 type Row = [client: ClientName, short: string, protocol: Protocol];
 const MESSAGES: Row[] = [["claude", "messages", "anthropic-messages"], ["opencode", "messages", "anthropic-messages"]];
@@ -143,6 +145,13 @@ function backlog(deepseek: boolean): CaseSpec[] {
       backupModel: deepseek ? flash : protocol === "anthropic-messages" ? HAIKU : LUNA,
       task: "failover", reasoning: deepseek ? "high" : "medium", outputCap: 4096, maxPosts: 3,
     })),
+    ...[MESSAGES[0]!, ...OPENAI, MESSAGES[1]!].flatMap(([client, short, protocol]): CaseSpec[] => {
+      const model = deepseek ? flash : protocol === "anthropic-messages" ? HAIKU : LUNA;
+      return [
+        { id: `headroom-${client}-${short}-compress`, client, protocol, model, task: "headroom-compress", reasoning: "off", outputCap: 512, maxPosts: 5 },
+        { id: `headroom-${client}-${short}-passthrough`, client, protocol, model, task: "headroom-passthrough", reasoning: "off", outputCap: 512, maxPosts: 1 },
+      ];
+    }),
   ];
 }
 
@@ -217,8 +226,9 @@ export function parseCommand(vendorId: string | undefined, argv: string[]): Comm
   if (models.length === 0) throw new UsageError(`Allowed models: ${modelNames(available)}.`);
   const cases = id !== undefined ? models.filter((entry) => entry.id === id) :
     tier === undefined || tier === "full" ? models :
+    tier === "headroom" ? models.filter(isHeadroom) :
     ["basic", "cache", "reasoning", "cross", "failover"].includes(tier) ? models.filter(({ task }) => task === (tier === "basic" ? "short" : tier)) : [];
-  if (cases.length === 0) throw new UsageError(`Unknown --tier or --case. Tiers: basic, cache, reasoning, cross, failover, full. Cases: ${models.map(({ id }) => id).join(", ")}.`);
+  if (cases.length === 0) throw new UsageError(`Unknown --tier or --case. Tiers: basic, cache, reasoning, cross, failover, headroom, full. Cases: ${models.map(({ id }) => id).join(", ")}.`);
   if (log === "") throw new UsageError("--log must name a new file for the results.");
   return { kind: isPlan ? "plan" : "run", plan: planOf(vendor, cases), rehearse, execute, log };
 }
@@ -233,7 +243,7 @@ Live runs start after the plan and key entry, or right after the plan if the key
 At the key prompt, an empty line or Ctrl+C cancels without sending. Live runs are refused in CI.
 Wrong computed answers and the scoped known client limitation are non-blocking outcomes, never passed.
 
-  --tier basic|cache|reasoning|cross|failover|full
+  --tier basic|cache|reasoning|cross|failover|headroom|full
                       Select one tier. Full (default): all cases, at most ${vendor.maxRunPosts} provider requests and ${vendor.maxRunInjections} unsent local failures.
   --case ID           one case only: ${cases.map(({ id }) => id).join(", ")}
   --model NAME        narrow to one of: ${modelNames(cases)}
@@ -243,22 +253,29 @@ Wrong computed answers and the scoped known client limitation are non-blocking o
   --execute           permits a non-terminal live run with an environment key
   --help              shows this text
 
-Environment: ${vendor.keyVariable} (otherwise prompt with terminal echo), and TING_CLAUDE and TING_OPENCODE for the exact paths of the clients if they are not in PATH.
+Environment: ${vendor.keyVariable} (otherwise prompt with terminal echo), TING_CLAUDE and TING_OPENCODE for the exact paths of the clients if they are not in PATH, and ${HEADROOM_CACHE_ENV} to override the reusable Headroom cache path (default: ${HEADROOM_DEFAULT_CACHE_DISPLAY}).
 `;
 
-export function describePlan({ vendor, cases, maxPosts, maxInjections }: Plan, rehearse: boolean): string {
+export function describePlan({ vendor, cases, maxPosts, maxInjections }: Plan, rehearse: boolean, env: NodeJS.ProcessEnv = process.env): string {
   const target = rehearse ? "a LOCAL FIXTURE with a synthetic key. This is no live test." : `${vendor.label}, for real and at your cost`;
   const models = Map.groupBy(cases, ({ model }) => model);
   const cacheCases = cases.filter(({ task }) => task === "cache");
   const cacheCost = planCost(vendor.id, cacheCases, CACHE_PREFIX_TOKENS);
+  const headroomCases = cases.filter(isHeadroom);
   const extra = cases.filter(({ task }) => task === "reasoning" || task === "cross" || task === "failover");
+  let headroomCacheDisplay = HEADROOM_DEFAULT_CACHE_DISPLAY;
+  try {
+    headroomCacheDisplay = resolveHeadroomCache(env);
+  } catch {
+    // Keep the documented default placeholder if the environment override is invalid; run validation will refuse it.
+  }
   return `${[
     `Target:   ${target}`,
     `Provider: ${vendor.label}`,
     ...(vendor.id === "openrouter" ? ["Anthropic models use the Anthropic Messages format; OpenAI models use Chat Completions and Responses to test each format natively."] : []),
     ...[...models].flatMap(([model, own]) => [
       `Model:    ${model} (primary or sole model)`,
-      ...own.map((spec) => `  ${spec.id}: ${spec.protocol}${spec.task === "cross" ? ` -> ${upstreamOf(spec)}` : ""} via ${spec.client}, reasoning ${spec.reasoning}, cap ${spec.outputCap} output tokens, at most ${spec.maxPosts} request${spec.maxPosts === 1 ? "" : "s"} to ${rehearse ? "the fixture in place of " : ""}${vendor.contracts[upstreamOf(spec)].url}${spec.backupModel ? `; A -> B (${spec.backupModel}, separate provider entry) -> A, 1 unsent injected_failure on turn 2` : ""}`),
+      ...own.map((spec) => `  ${spec.id}: ${spec.protocol}${spec.task === "cross" ? ` -> ${upstreamOf(spec)}` : ""} via ${spec.client}, reasoning ${spec.reasoning}, cap ${spec.outputCap} output tokens, at most ${spec.maxPosts} request${spec.maxPosts === 1 ? "" : "s"} to ${rehearse ? "the fixture in place of " : ""}${vendor.contracts[upstreamOf(spec)].url}${spec.backupModel ? `; A -> B (${spec.backupModel}, separate provider entry) -> A, 1 unsent injected_failure on turn 2` : ""}${isHeadroom(spec) ? "; Combo with headroom-compress ccr, strictMcpCheck on, inline prompt pack" : ""}`),
     ]),
     `Limit:    at most ${maxPosts} POST requests to the provider in total${maxInjections ? `, plus ${maxInjections} unsent local failures (${maxPosts + maxInjections} total admissions)` : ""}.`,
     ...(cases.some(({ task }) => task === "reasoning" || task === "failover") ? [
@@ -269,12 +286,19 @@ export function describePlan({ vendor, cases, maxPosts, maxInjections }: Plan, r
       `Extra tiers list-price estimate (${PRICE_DATE}): typical ${planCost(vendor.id, extra, 0, true)}; full cap ${planCost(vendor.id, extra, 0)}.`,
       "          Assumes 2,500 uncached input tokens/send, up to 256 output tokens with thinking off or 1,024 with thinking on for typical; full cap charges every output token allowed. Local failures cost nothing. Neither is a spending limit.",
     ] : []),
+    ...(headroomCases.length ? [
+      `Headroom: ${headroomCases.length} cases against managed Headroom ${HEADROOM_VERSION} (reusable cache: ${headroomCacheDisplay}; override with ${HEADROOM_CACHE_ENV}).`,
+      `          ${HEADROOM_FIRST_RUN_NOTE}`,
+      "          No provider key is passed to the installer or sidecar. Rehearsal requires an already prepared cache offline.",
+      `          Headroom tier list-price estimate (${PRICE_DATE}): typical ${planCost(vendor.id, headroomCases, 0, true)}; full cap ${planCost(vendor.id, headroomCases, 0)}.`,
+      "          Assumes 10,000 uncached input tokens/request, up to 256 output tokens for typical or 512 for full cap. Neither is a spending limit.",
+    ] : []),
     ...(cacheCases.length ? [
       `Cache:    ${cacheCases.length} conversations × 3 requests, each with a fresh synthetic prefix of about 8,000 tokens.`,
       `          Later live requests wait ${CACHE_PAUSE_MS / 1_000}s after admission for the provider to build its cache; no delay in rehearsal.`,
       `          Cache-only extra list-price estimate (${PRICE_DATE}): ${cacheCost}; assumes 2,500 other input tokens/request and full output caps.`,
       "          Hit scenario: the first request writes the prefix, the next two read it. No-hit scenario includes applicable write premiums. Neither is a spending limit.",
-      `Estimate: entire selected plan: ${planCost(vendor.id, cases, CACHE_PREFIX_TOKENS)} (same assumptions, not a bill).`,
+      `Estimate: entire selected plan: ${planCost(vendor.id, cases, CACHE_PREFIX_TOKENS)} (headroom assumes 10,000 uncached input tokens/request; other cases assume 2,500; not a bill).`,
     ] : []),
     ...(vendor.id === "deepseek" && cases.some(({ protocol, reasoning }) => protocol === "anthropic-messages" && reasoning !== "off") ? [
       "          DeepSeek documents that Messages compatibility can raise the effective output cap for certain thinking requests from these clients.",

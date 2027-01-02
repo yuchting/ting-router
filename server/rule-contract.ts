@@ -1,6 +1,32 @@
+import type { CcrStore } from "./ccr-store.ts";
 import type { CoreRequest } from "./inference/core.ts";
 import type { JsonObject } from "./inference/json.ts";
+import type { PrefixLedgerBackend } from "./prefix-ledger.ts";
 import type { Protocol } from "../shared/provider-types.ts";
+import type { HeadroomClientInterface } from "../shared/sidecar-types.ts";
+
+export type HeadroomDegradedReason = "sidecar_error" | "ledger_uncommitted" | "sidecar_and_ledger";
+
+export interface SidecarRuleMetrics {
+  frozenItems: number;
+  liveItems: number;
+  degraded: boolean;
+  degradedReason?: HeadroomDegradedReason;
+  ccrCapturedCount: number;
+  exemptToolResults: number;
+}
+
+export interface SidecarRuntime {
+  keyId: string;
+  comboId: string;
+  sessionDigest: string;
+  modifierRevision: string;
+  store: unknown;
+  headroom: HeadroomClientInterface;
+  ledger: PrefixLedgerBackend;
+  ccr: CcrStore;
+  recordMetrics(metrics: SidecarRuleMetrics): void;
+}
 
 export interface BodySize {
   bytes: number;
@@ -103,7 +129,7 @@ export interface SidecarRule extends RuleBase {
   readonly execution: "async-sidecar";
   /** At most SIDECAR_TIMEOUT_MS counts. */
   timeoutMs(options: JsonObject): number;
-  transform(input: ModifierInput, options: JsonObject, signal: AbortSignal): Promise<JsonObject>;
+  transform(input: ModifierInput, options: JsonObject, signal: AbortSignal, runtime?: SidecarRuntime): Promise<JsonObject>;
 }
 
 /**

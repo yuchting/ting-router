@@ -6,6 +6,7 @@ import { FORMAT_LABELS } from "../shared/provider-types.ts";
 import type { DetailState, UsageAttempt, UsageRequestDetail } from "../shared/usage-types.ts";
 import { Card, ErrorText, LINK } from "./ui.tsx";
 import { cost, duration, time, tokens } from "./usage-format.ts";
+import { ModifierApplied, ModifierDegradations, ModifierSkipped } from "./usage-modifier.tsx";
 import { request, useAction } from "./use-request.ts";
 
 const DETAILS: Record<DetailState, string> = {
@@ -39,10 +40,15 @@ export function UsageRequestPanel({ traceId }: { traceId: string }) {
                 ["API key", entry.keyId === null ? "not authenticated" : (entry.keyName ?? entry.keyId)],
                 ["Client protocol", `${FORMAT_LABELS[entry.protocol]}, ${entry.stream ? "streamed" : "not streamed"}`],
                 ["Client session", entry.session ?? "none"],
-                ["Context modifier", entry.modifier?.revision ? `revision ${entry.modifier.revision} of ${entry.modifier.profileId}` : "none"],
+                ["Context modifier", entry.modifierSkipReason
+                  ? <ModifierSkipped reason={entry.modifierSkipReason} />
+                  : (entry.modifierPipeline === "applied" || entry.modifier?.profileId)
+                    ? <ModifierApplied profileId={entry.modifier?.profileId} revision={entry.modifier?.revision} />
+                    : "none"],
               ]}
             />
           </Card>
+          <ModifierDegradations detail={data.detail} />
           {data.attempts.map((attempt) => <Attempt key={attempt.position} attempt={attempt} />)}
           {data.attempts.length === 0 && <Card title="Attempts"><p>No provider was asked.</p></Card>}
           <Card title="Detail">

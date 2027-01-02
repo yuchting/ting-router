@@ -484,7 +484,8 @@ test("a session whose first turn was malformed starts with the revision of its f
   for (const extra of [{ temperature: "hot" }, { messages: [{ role: "user" }] }, chat({ role: "assistant", audio: { id: "audio_1" } })]) assert.equal((await setup.ask(CHAT, extra, { headers: SESSION })).status, 400);
   assert.deepEqual([setup.tried(), bindings()], [[], 0]);
   setup.modifiers.update(profile.id, { rules: rules("two") });
-  assert.equal((await setup.ask(CHAT, {}, { headers: SESSION })).status, 200);
+  const tools = [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }];
+  assert.equal((await setup.ask(CHAT, { tools }, { headers: SESSION })).status, 200);
   assert.equal(setup.upstream.requests[0]!.body.messages.at(-1).content, "two");
   assert.equal(bindings(), 1);
 });
@@ -522,16 +523,19 @@ test("every attempt, the first included, needs a key, Combo and model that are s
   answerAll();
   const { combos, combo, providers, keys } = setup;
   combos.update(combo.id, { profileId: setup.modifiers.create({ name: "P", rules: [{ type: "test-mark", version: 1, options: { text: "x" } }] }).id });
+  const tools = [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }];
   const run = async (change: () => void, headers: Record<string, string>, secret = setup.secret) => {
     setup.reset();
     act = change;
-    const { status } = await setup.ask(CHAT, {}, { headers: { ...headers, authorization: `Bearer ${secret}` } });
+    const { status } = await setup.ask(CHAT, { tools }, { headers: { ...headers, authorization: `Bearer ${secret}` } });
     act = () => {};
     return [status, setup.tried().join("")];
   };
-  // Without an ID, with a new one, and with one that is already pinned.
+  // Without an ID, the modifier rule is skipped; with a new one or a pinned one, the rule runs.
   assert.deepEqual(await run(() => {}, SESSION), [200, "a"]);
-  for (const headers of [{}, { "x-ting-session-id": "new" }, SESSION] as Record<string, string>[]) {
+  assert.deepEqual(await run(() => providers.update(setup.providerId("a"), { enabled: false }), {}), [200, "a"]);
+  providers.update(setup.providerId("a"), { enabled: true });
+  for (const headers of [{ "x-ting-session-id": "new" }, SESSION] as Record<string, string>[]) {
     assert.deepEqual(await run(() => providers.update(setup.providerId("a"), { enabled: false }), headers), [200, "b"]);
     providers.update(setup.providerId("a"), { enabled: true });
     assert.deepEqual(await run(() => combos.update(combo.id, { enabled: false }), headers), [404, ""]);

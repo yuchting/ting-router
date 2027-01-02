@@ -26,15 +26,18 @@ export interface InferenceSetup {
 /** The base URL an admin would enter: OpenAI formats include /v1, Anthropic does not. */
 export const providerBase = (origin: string, format: Protocol) => `${origin}/api${format === "anthropic-messages" ? "" : "/v1"}`;
 
-/** A real server with one provider per format. The alias of each is "via-<format>", its model "real-model". */
-export async function startInference(options: Pick<StartOptions, "limits" | "peerAddress" | "hooks" | "rules" | "sessionLimits" | "history"> = {}): Promise<InferenceSetup> {
+/**
+ * A real server with one provider per format. The alias of each is "via-<format>", its model "real-model".
+ * With "keyless", the providers need no key, so that no credential is stored and there is no key file.
+ */
+export async function startInference(options: Pick<StartOptions, "limits" | "peerAddress" | "hooks" | "rules" | "sessionLimits" | "history" | "headroomOptions" | "contextMaxBytes"> & { keyless?: boolean } = {}): Promise<InferenceSetup> {
   const upstream = await startUpstream();
   const ting = await startTing({ ...options, bootstrapped: false, privateUpstreams: new Set([upstream.origin]) });
   const keys = new ApiKeys(ting.db);
   const { secret } = keys.create("client");
   const providers = new Providers(ting.db, new SecretStore(ting.db, join(ting.dataDir, "provider.key")), new Set([upstream.origin]));
   for (const format of PROTOCOLS) {
-    const { id } = providers.create({ name: format, format, baseUrl: providerBase(upstream.origin, format), apiKey: PROVIDER_KEY });
+    const { id } = providers.create({ name: format, format, baseUrl: providerBase(upstream.origin, format), ...(options.keyless ? {} : { apiKey: PROVIDER_KEY }) });
     providers.setModels(id, [{ upstreamModel: "real-model", alias: `via-${format}` }]);
   }
   return {

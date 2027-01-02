@@ -151,7 +151,7 @@ function showContext(config: Config): void {
   console.log(`Context store: ${path}`);
   console.log(`Encrypted payloads: ${stats.payloadBytes} of ${maxBytes} bytes`);
   console.log(`Files on disk: ${stats.fileBytes} bytes. They also hold indexes and free space, so they can be larger than the limit of the payloads.`);
-  console.log(`Entries: ${rows.signature_sidecar} signatures, ${rows.response_chains} response chains, ${rows.prefix_snapshots} prefix snapshots, ${rows.prefix_lineages} prefix lineages; ${stats.expired} of them expired`);
+  console.log(`Entries: ${rows.signature_sidecar} signatures, ${rows.response_chains} response chains, ${rows.prefix_snapshots} prefix snapshots, ${rows.prefix_lineages} prefix lineages, ${rows.ccr_entries} CCR entries; ${stats.expired} of them expired`);
   console.log(`Kept for ${ttlMs / (24 * 60 * 60 * 1000)} days after the last use`);
   const isUsable = stats.key === "ready" || stats.key === "unused";
   console.log(`Key file: ${stats.key}${isUsable ? "" : `. The entries cannot be used. Put the original file back at ${config.keyFile}, or purge them`}`);

@@ -1,4 +1,5 @@
 import { ContextStorePanel } from "../../../components/context-store-panel.tsx";
+import { HeadroomSidecarPanel } from "../../../components/headroom-sidecar-panel.tsx";
 import { ModifiersPanel } from "../../../components/modifiers-panel.tsx";
 import { PageSections } from "../../../components/page-sections.tsx";
 import { PromptPackDetail, PromptPacksPanel } from "../../../components/prompt-packs-panel.tsx";
@@ -26,6 +27,7 @@ export default async function ModifiersPage({ searchParams }: { searchParams: Pr
           />
           {selected === null && (
             <>
+              <HeadroomSidecarPanel />
               <PromptPacksPanel />
               <ContextStorePanel />
             </>

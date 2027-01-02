@@ -57,7 +57,8 @@ In the native matrix, Anthropic models use Messages and OpenAI models use Chat C
 | `--tier reasoning` | Four two-request cases per provider: solve the route before the first Read, then check replay. At most 8 requests. |
 | `--tier cross` | Six two-request cross-protocol Combo Read cases per provider, at most 12 requests. |
 | `--tier failover` | Two DeepSeek or three OpenRouter cases, at most 6 or 9 requests plus 2 or 3 unsent local failures. |
-| `--tier full` | The default. All tiers and the original Read cases: 24 DeepSeek or 37 OpenRouter cases, at most 50 or 77 requests plus 2 or 3 unsent local failures. |
+| `--tier headroom` | Eight cases (four tracks × compression + passthrough) against managed Headroom 0.47.0: at most 24 requests per provider, reasoning off, cap 512. |
+| `--tier full` | The default. All tiers and the original Read cases: 32 DeepSeek or 45 OpenRouter cases, at most 74 or 101 requests plus 2 or 3 unsent local failures. |
 | `--model NAME` | Select by sole or primary model, not by failover backup. A selected failover still uses its listed backup. A cross case is selected by upstream model and can require the other client. |
 | `--log FILE` | A new results file outside the repository, or a `live-smoke-*` file directly in `data/log/`. Otherwise, a new `0600` `data/log/live-smoke-<provider>-<UTC time>-<random>.jsonl` file is used. The path is printed at the start and end of the run. |
 | `--case ID` | One case only. `--help` lists them. |
@@ -68,7 +69,7 @@ Exit status: 0 if every case passed or has one of the two non-blocking outcomes 
 
 ## What is limited
 
-- **Requests.** Short: one send; Read, reasoning and cross: two; cache: three; failover: three sends and one unsent admission. The full provider limits are 50 DeepSeek and 77 OpenRouter; including the planned local failures, the admission limits are 52 and 80. The gate counts before dispatch, so an unanswered or canceled send counts too. A client that wants more is stopped, and its case fails. There is no runner retry.
+- **Requests.** Short: one send; Read, reasoning and cross: two; cache: three; failover: three sends and one unsent admission; Headroom compression: at most five sends; Headroom passthrough: one send. The full provider limits are 74 DeepSeek and 101 OpenRouter; including the planned local failures, the admission limits are 76 and 104. The gate counts before dispatch, so an unanswered or canceled send counts too. A client that wants more is stopped, and its case fails. There is no runner retry.
 - **Output.** The gate checks the exact cap of the selected case: 512 with reasoning off, 2048 for the original native low-effort cases, or 4096 for reasoning and failover. Reasoning counts against the cap. OpenRouter native Messages uses adaptive `thinking` with `output_config.effort`; native Chat Completions and Responses use `reasoning.effort`. Cross-protocol Chat uses the gateway's documented-compatible `max_tokens` and `reasoning_effort` wire fields.
 - **Not the cost.** The plan estimates the extra tiers at dated list prices for both typical outputs and full requested caps, with stated input assumptions; it prices the fallback model separately. DeepSeek documents that Messages compatibility can raise the effective output cap for certain thinking requests from Claude Code or OpenCode. There is no spending limit in CNY or USD. Use a limited key or account.
 - **Target.** The key goes only into its own header, and only to the documented address of its provider over verified TLS. No model list is read; only failover cases can try their explicitly listed second upstream. A run in CI is refused.
@@ -88,6 +89,7 @@ OpenRouter results also show the charge **reported by OpenRouter** in USD, separ
 | `passed` | The client, the server and the request that left the server all agree: the right protocol, a regular end, the expected token, and for Read the call and its result in the second request. At low effort, the client must also return the two file values in the requested order and replay any reasoning it received on the tool turn. A provider can skip reasoning for that turn, so a passing Read does not always verify replay. |
 | `model_wrong_answer` | Routed reasoning or failover cases where every other check holds: the right file was read, the request and tool result are intact, replay or opaque continuity is verified, and LEFT and RIGHT match the tool result. Only the order, balance or answer format computed from the prompt is wrong. This is a non-passing outcome, neither passed nor failed; it is totalled separately and does not by itself make exit status 1. A wrong LEFT or RIGHT, or any other failed check, stays `failed`. |
 | `known_client_limitation` | The scoped DeepSeek + OpenCode + Responses plaintext reasoning case when every other check holds and the bodies prove the client's inbound request already lacks the native reasoning item. It is neither passed nor failed, totalled separately, and does not by itself make exit status 1. If inbound has it and outbound lacks or alters it, the result is a `reasoning_gateway_changed` failure. A later client that replays it normally passes. |
+| `headroom_unverified` | A Headroom compression case where compression, injection, prefix preservation, and turn completion hold, but the model answered without calling `ting_router_retrieve_context` with an observed CCR hash. Neither passed nor failed; totalled separately and makes exit status 1. |
 | `failed` | See `category`. `budget_exhausted` means that the client wanted more requests than planned. A gateway-side reasoning change, wrong tool result value, or other failed check remains a failure. |
 | `unsupported` | The provider answered with status 404: it does not have this model or endpoint. |
 | `not_run` | The run was interrupted, or the provider had refused the key before. |
@@ -144,9 +146,45 @@ Chat has no issuer-bound field recognized by the server's Combo continuity rules
 
 The OpenRouter Responses fixture verifies that A gets its encrypted reasoning back from the OpenCode client without the optional `status: "completed"`, and that B gets none of A's encrypted reasoning. This verifies client retention, not disk restoration or provider acceptance. The DeepSeek Responses plaintext reasoning replay with OpenCode is reported as `known_client_limitation` after the bodies prove the client's inbound request already lacks the native reasoning trace; the scoped test also checks that a gateway-side drop still fails as `reasoning_gateway_changed`. The rehearsal suite exits nonzero for unexpected failures, while non-blocking outcomes do not by themselves set exit status 1.
 
+## Headroom compression and passthrough (`--tier headroom`)
+
+Included in `full` and selectable with `--tier headroom`, with at most 24 requests per provider (reasoning off, output cap 512, no retries). Four tracks run against a temporary loopback `ting-router` with its real `/mcp` endpoint and real managed Headroom `0.47.0`, using a Combo bound to a profile with `headroom-compress` (`mode: "ccr"`, fail-closed), `strictMcpCheck: true`, and one inline prompt pack:
+
+| Client | Protocol | DeepSeek model | OpenRouter model |
+| --- | --- | --- | --- |
+| Claude Code | Anthropic Messages | `deepseek-flash` | `anthropic/claude-haiku-5.5` |
+| OpenCode | OpenAI Chat Completions | `deepseek-flash` | `openai/gpt-6-luna` |
+| OpenCode | OpenAI Responses (HTTP) | `deepseek-flash` | `openai/gpt-6-luna` |
+| OpenCode | Anthropic Messages | `deepseek-flash` | `anthropic/claude-haiku-5.5` |
+
+Each track runs two cases:
+
+1. **Compression (`at most 5 requests`):** the client runs `cat service.log` via its shell tool (`Bash` for Claude Code, `shell` for OpenCode) because Headroom `0.47.0` intentionally excludes `Read`/`Glob` outputs. The 132-line synthetic log has two decoy `ERROR` lines and a randomized `audit_code` on an omitted `INFO` line (`req-0066`). The harness verifies that `<ting-router-system>` and `<ting-router-mcp>` were injected, the tool result was compressed before leaving the router with the randomized value removed and a CCR marker present, the model called `ting_router_retrieve_context` with an observed hash, the retrieved payload matched and was not re-compressed, and one continued turn kept the forwarded prefix unchanged (reporting cache read tokens and read/previous-input ratio).
+2. **Passthrough (`at most 1 request`):** a tool-less request on the same profiled Combo takes Path (b) (`no_tools`) and is forwarded untouched with zero injection, zero compression markers, and zero `session_bindings` rows.
+
+Verdicts keep the no-content rule (no log lines, secret values, hashes, prompts, or replies):
+
+- `headroom_unverified` (separate non-pass, exit 1): model answered without calling `ting_router_retrieve_context` with an observed CCR hash.
+- `model_wrong_answer` (separate non-blocking outcome, never `passed`): model retrieved properly, all gateway checks held, and the answer or continuation token format/value was wrong.
+- Failures with fixed categories: `headroom_compression_missing`, `headroom_retrieve_mismatch`, `headroom_prefix_changed`, `headroom_passthrough_modified`, plus standard provider/transport/budget categories.
+
+Headroom is installed through `ting-router`'s own `HeadroomSidecarManager` (PyPI-only HTTPS egress, no provider key in the installer or sidecar environment) into a reusable cache directory outside the repository:
+
+- Default path: `${XDG_CACHE_HOME:-~/.cache}/ting-router-live-smoke/headroom`
+- Override: `TING_HEADROOM_CACHE=/absolute/path/outside/repo`
+- First live run downloads about 1 GB from PyPI and requires Python 3.11+ with `venv`; later runs reuse the cache.
+- Rehearsal (`--rehearse --tier headroom` or `--rehearse`) runs offline against an already prepared cache and refuses cleanly (exit 2) when the cache is missing.
+
+Estimated cost from `pricing.ts` (2026-12-30, assuming 10,000 uncached input tokens/request, 24 requests, reasoning off):
+
+- DeepSeek: `CNY 0.289152 off-peak / 0.578304 peak` at full 512 output cap (`CNY 0.264576 off-peak / 0.529152 peak` at 256 typical output).
+- OpenRouter: `USD 0.030144` at full 512 output cap (`USD 0.027072` at 256 typical output).
+
 ## What this does not show
 
 - WebSockets, `/compact`, or actual cache billing. Reasoning replay compares the native fields on the wire; it does not authenticate provider-issued opaque data. Rehearsal does not verify any real provider's cache or acceptance.
+- Headroom tier does not exercise `lossless` or `lossy_inline` modes, fail-open degradation, sidecar crash/restart recovery mid-session, Responses `store: false` volatile eviction, Codex CLI, or multi-process concurrent `context.db` access.
+- Real provider cache hit ratios on the Headroom continuation turn are reported, not guaranteed or asserted.
 - Which backend of OpenRouter answered, or how often OpenRouter tried another one by itself. ting-router refuses the `provider` field from clients, so this test cannot pin a backend.
 - The key is read from the terminal or, if set in the environment, handed from the launcher to the runner over a pipe. It is not in the runner's initial environment, arguments, or a handoff file. The clients are given only temporary gateway credentials. This is not a sandbox against same-user processes: the operator's shell may still hold the key, and the runner uses it in memory. Run only trusted client binaries.
 - Proxy variables send other client connections to a wall that refuses and counts them. A client that ignores these variables is not stopped. Policies installed by a Claude Code administrator still apply.
@@ -170,3 +208,19 @@ TING_CLAUDE=/path/claude TING_OPENCODE=/path/opencode node --test tests/live/reh
 ```
 
 The first command needs neither client nor network; its terminal tests use the Linux `script` utility (util-linux). The second runs both real clients against the fixture, and is best run where there is no network but loopback. It runs independent fixture plans in up to four lanes, keeps each plan serial, and isolates the timeout and process-cleanup checks from those lanes. It runs each launcher's full matrix once. `npm run check` and CI cover nothing in this directory.
+
+## Phase 2 Headroom exit gate (manual, offline)
+
+This is separate from the vendor smoke tests. It accepts no real credential. It needs a production build, local Claude Code 2.1.358 and OpenCode 2.7.0, Python 3.12 with `venv`, Node 24 or newer, and the locally available `docker.io/library/debian:trixie-slim` image on Linux x86-64 with `sudo -n podman`.
+
+```sh
+# From a clean-environment production-built checkout; supply a private, existing scratch directory.
+stage=$(timeout -k 15s 17m bash tests/live/phase2-headroom-gate.sh prepare "$EVIDENCE_DIR")
+timeout -k 20s 13m bash tests/live/phase2-headroom-gate.sh run "$stage"
+```
+
+Preparation uses ting-router's own Headroom manager for the pinned `headroom-ai[proxy]==0.47.0` installation and an HTTPS tunnel allowlist for PyPI. It copies executable files, not client configuration. The run admits only loopback networking, checks the namespace again before launching clients, and uses a fresh data directory with a read-only installed sidecar. The test command inside the container has `--test-timeout=600000`. The container runs with `apparmor=unconfined`, because the default Podman profile of the development host refused every TCP bind, including loopback; `--network=none`, dropped capabilities and read-only mounts stay in force.
+
+One case runs first, with a provider that has no key, on a data directory, router and fake upstream of its own without `provider.key`: the first context write has to create that file. All later cases start on an empty data directory too, with providers that have a synthetic key. The gate keeps `strictMcpCheck` enabled, verifies that OpenCode title requests across all three protocols take the `no_tools` passthrough path unmodified, and runs four concurrent real clients against the managed Headroom sidecar to confirm parallel requests succeed without `context_busy` failures.
+
+`gate-check` lines report assertions. `gate-request` lines report each client request that reached the router, including pre-dispatch rejections and MCP requests. They omit session identifiers, content, and credentials. `gate-proxy` lines, if present, are refused attempts to use the deny-only proxy. The synthetic binding test has its own fake upstream and does not count as a client or as evidence of a provider's signature acceptance. A failed or blocked client condition makes the command exit nonzero.

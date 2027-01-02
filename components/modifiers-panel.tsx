@@ -243,11 +243,11 @@ function ProfileEditor({
                 />
               </div>
               <p className="mt-075 text-body-sm text-ink-subtle">
-                When enabled, requests to a Combo using recallable skills or CCR tools fail fast with HTTP 400 if the client did not register the built-in MCP tools. Toggling this does not create a revision and applies immediately, also to already-pinned sessions.
+                When enabled, requests with a recognized session to a Combo using recallable skills or Headroom fail fast with HTTP 400 if the client did not register the required MCP tools. Toggling this does not create a revision and applies immediately, also to already-pinned sessions.
               </p>
               <p role="status" className="mt-075 text-body-sm font-medium text-success-ink empty:hidden">{strictStatus}</p>
             </div>
-            {rules.length > 0 && <RuleEditor text={text} onChange={setText} />}
+            {rules.length > 0 && <RuleEditor text={text} available={rules} onChange={setText} />}
             <p className="text-body-sm text-ink-subtle">Changed rules become a new revision for new sessions. A new name does not. Without an active profile, new sessions start with &quot;change nothing&quot; and keep that.</p>
             <p className="text-body-sm text-ink-subtle">A session that has started keeps its revision for good, with the exact version of each prompt pack. Neither an upgrade of a pack nor a new revision changes it. To use new rules, start a new session in the client.</p>
             <ErrorText>{error}</ErrorText>

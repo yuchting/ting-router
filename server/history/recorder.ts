@@ -99,6 +99,8 @@ export function createRecorder(db: DatabaseSync, pricing: Pricing, history: Hist
           request: {
             traceId: record.traceId, at: record.startedAt, durationMs: Math.round(record.durationMs), protocol: record.protocol, stream: record.stream, keyId: record.keyId, keyName: nameOf("api_keys", record.keyId),
             route: route && alias !== null ? { ...route, alias } : null, session: record.session, modifier: modifier && { profileId: modifier.profileId, revision: modifier.revision, binding: modifier.binding },
+            modifierSkipReason: record.modifierSkipReason ?? null,
+            modifierPipeline: record.modifierPipeline ?? record.modifierSkipReason ?? (modifier?.profileId !== null && modifier?.profileId !== undefined ? "applied" : null),
             mcpCheck: record.mcpCheck ?? null,
             outcome: record.outcome, status: record.status, code: record.code,
           },
@@ -117,7 +119,16 @@ function logAttempt(history: History, { traceId, position, outcome, failure }: A
   history.log("attempt.failed", { position, outcome, code: failure!.code, status: failure!.status }, traceId);
 }
 
-function logRequest(history: History, { traceId, outcome, status, code, attempts, durationMs: ms, mcpCheck, mcpMissing }: RequestRecord): void {
+function logRequest(history: History, { traceId, protocol, outcome, status, code, attempts, durationMs: ms, mcpCheck, mcpMissing, modifierSkipReason, skippedUserAgent, modifier }: RequestRecord): void {
+  if (modifierSkipReason) {
+    history.log("request.modifier_skipped", { reason: modifierSkipReason, protocol, ua: skippedUserAgent ?? null }, traceId);
+  } else if (modifier?.profileId !== null && modifier?.profileId !== undefined) {
+    history.log("request.modifier_applied", { protocol, revision: modifier.revision, binding: modifier.binding }, traceId);
+  }
+  const degradedRule = modifier?.rules.find((rule) => rule.degraded === true);
+  if (degradedRule) {
+    history.log("request.headroom_degraded", { protocol, reason: degradedRule.degradedReason ?? "sidecar_error" }, traceId);
+  }
   if (mcpCheck === "warned") history.log("request.mcp_warned", { outcome: "warned", missing: mcpMissing ?? 1 }, traceId);
   if (outcome === "denied") history.log("request.denied", { code, status }, traceId);
   else history.log(outcome === "completed" ? "request.finished" : "request.problem", { outcome, ms, attempts, code, status }, traceId);

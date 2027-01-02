@@ -168,7 +168,7 @@ export function ModifierPreview({
           <EmptyState
             icon={<Info aria-hidden="true" className="size-250" />}
             title="No system instructions injected."
-            description="Add a prompt pack rule to preview the rendered <ting-router-system> and <ting-router-mcp> containers."
+            description="Add a prompt pack or select Headroom’s CCR mode to preview the injected instructions."
           />
         )}
         {preview !== null && (preview.systemContainer !== null || preview.mcpContainer !== null) && (
@@ -184,7 +184,7 @@ export function ModifierPreview({
             {preview.mcpContainer !== null && (
               <RenderedContainerBlock
                 title="<ting-router-mcp>"
-                subtitle="Recallable skills index and retrieval guide (always last)"
+                subtitle={mcpContainerDescription(preview.rows)}
                 text={preview.mcpContainer}
                 testId="preview-mcp"
               />
@@ -312,7 +312,7 @@ export function ModifierPreview({
       {preview?.requiresMcp && (
         <Card
           title="Connect ting-router MCP"
-          description="This profile includes recallable skills or CCR tools that require clients to connect to the built-in Streamable HTTP MCP server."
+          description="Clients using this profile need the built-in Streamable HTTP MCP server for recallable skills or Headroom compression."
         >
           <div className="mb-200 flex flex-wrap items-center justify-between gap-100 rounded-md border border-line bg-surface-sunken px-150 py-150">
             <div className="min-w-0">
@@ -408,6 +408,12 @@ function VendorSelector({
       </Select>
     </div>
   );
+}
+
+function mcpContainerDescription(rows: ModifierPreviewResponse["rows"]): string {
+  const skills = rows.some((row) => row.kind === "recallable-skill");
+  const headroom = rows.some((row) => row.kind === "headroom-ccr");
+  return skills ? `Recallable skills index${headroom ? " and Headroom CCR retrieval guide" : ""}` : "Headroom CCR retrieval guide";
 }
 
 function RenderedContainerBlock({

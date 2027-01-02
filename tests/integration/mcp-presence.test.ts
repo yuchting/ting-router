@@ -59,8 +59,18 @@ function mcpToolsFor(protocol: Protocol) {
   return [{ name: "mcp__ting-router__ting_router_read_skill", input_schema: { type: "object", properties: {} } }];
 }
 
-function bodyFor(protocol: Protocol, model: string, withMcp: boolean) {
-  const tools = withMcp ? mcpToolsFor(protocol) : undefined;
+function nonMcpToolsFor(protocol: Protocol) {
+  if (protocol === "openai-chat") {
+    return [{ type: "function", function: { name: "read_logs", parameters: { type: "object", properties: {} } } }];
+  }
+  if (protocol === "openai-responses") {
+    return [{ type: "function", name: "read_logs", parameters: { type: "object", properties: {} } }];
+  }
+  return [{ name: "read_logs", input_schema: { type: "object", properties: {} } }];
+}
+
+function bodyFor(protocol: Protocol, model: string, withMcp: boolean, withNonMcpTool = false) {
+  const tools = withMcp ? mcpToolsFor(protocol) : withNonMcpTool ? nonMcpToolsFor(protocol) : undefined;
   if (protocol === "openai-chat") {
     return { model, messages: [{ role: "user", content: "hi" }], ...(tools ? { tools } : {}) };
   }
@@ -87,7 +97,7 @@ async function sendInference(path: string, protocol: Protocol, body: unknown, se
 test("strict mode rejects missing MCP tools with 400 ting_router_mcp_required, x-should-retry: false, zero failover, and <PublicUrl>/mcp hint across all 3 protocols", async () => {
   for (const protocol of PROTOCOLS) {
     setup.upstream.requests.length = 0;
-    const res = await sendInference(ROUTES[protocol], protocol, bodyFor(protocol, "best", false), `strict-${protocol}`);
+    const res = await sendInference(ROUTES[protocol], protocol, bodyFor(protocol, "best", false, true), `strict-${protocol}`);
     assert.equal(res.status, 400, protocol);
     assert.equal(res.headers.get("x-should-retry"), "false", protocol);
     assert.equal(setup.upstream.requests.length, 0, `${protocol}: no candidate contacted, no failover`);
@@ -106,13 +116,13 @@ test("strict mode rejects missing MCP tools with 400 ting_router_mcp_required, x
   }
 
   // Normalized /v1/v1/... path also enforces strict MCP check.
-  const norm = await sendInference("/v1/v1/chat/completions", "openai-chat", bodyFor("openai-chat", "best", false));
+  const norm = await sendInference("/v1/v1/chat/completions", "openai-chat", bodyFor("openai-chat", "best", false, true), "strict-norm");
   assert.equal(norm.status, 400);
   assert.equal(norm.json.error.code, "ting_router_mcp_required");
 
   // Configured prefixed PublicUrl appears verbatim in the error message.
   setup.ting.publicUrl.set("https://proxy.example.com/tools/ting");
-  const prefixed = await sendInference("/tools/ting/v1/messages", "anthropic-messages", bodyFor("anthropic-messages", "best", false));
+  const prefixed = await sendInference("/tools/ting/v1/messages", "anthropic-messages", bodyFor("anthropic-messages", "best", false, true), "strict-prefixed");
   assert.equal(prefixed.status, 400);
   assert.ok(String(prefixed.json.error.message).includes("https://proxy.example.com/tools/ting/mcp"), prefixed.json.error.message);
   setup.ting.publicUrl.set(null);
@@ -121,6 +131,78 @@ test("strict mode rejects missing MCP tools with 400 ting_router_mcp_required, x
   setup.replies.a = json(TOOL_ANSWER["openai-chat"].body);
   const direct = await sendInference("/v1/chat/completions", "openai-chat", bodyFor("openai-chat", "direct-a", false));
   assert.equal(direct.status, 200);
+});
+
+test("sessionless request skips strictMcpCheck, MCP injection, and records no_session marker + console warning", async () => {
+  setup.replies.a = json(TOOL_ANSWER["openai-chat"].body);
+  const res = await sendInference("/v1/chat/completions", "openai-chat", bodyFor("openai-chat", "best", false));
+  assert.equal(res.status, 200);
+  const sent = setup.upstream.requests.at(-1)!.body as any;
+  assert.equal(sent.messages.length, 1);
+  assert.equal(sent.messages[0].content, "hi");
+  assert.equal(requests.at(-1)!.modifierSkipReason, "no_session");
+  assert.equal(requests.at(-1)!.modifier?.binding, "skipped");
+  assert.equal(requests.at(-1)!.mcpCheck, undefined);
+
+  await setup.ting.history.status();
+  const listRes = await admin.send("GET", "/api/usage/requests");
+  const row = (listRes.json.requests as any[]).find((r) => r.traceId === requests.at(-1)!.traceId);
+  assert.ok(row);
+  assert.equal(row.modifierSkipReason, "no_session");
+  assert.equal(row.modifier.binding, "skipped");
+
+  const consoleRes = await admin.send("GET", "/api/console?level=warn");
+  const event = (consoleRes.json.events as any[]).find((e) => e.event === "request.modifier_skipped" && e.traceId === requests.at(-1)!.traceId);
+  assert.ok(event);
+  assert.match(event.summary, /no_session/);
+  assert.match(event.summary, /openai-chat/);
+});
+
+test("session with no declared tools skips strictMcpCheck, MCP injection, session binding, and records no_tools marker + console warning", async () => {
+  setup.replies.a = json(TOOL_ANSWER["openai-chat"].body);
+  const res = await sendInference("/v1/chat/completions", "openai-chat", bodyFor("openai-chat", "best", false), "ses-no-tools");
+  assert.equal(res.status, 200);
+  const sent = setup.upstream.requests.at(-1)!.body as any;
+  assert.equal(sent.messages.length, 1);
+  assert.equal(sent.messages[0].content, "hi");
+  assert.equal(requests.at(-1)!.modifierSkipReason, "no_tools");
+  assert.equal(requests.at(-1)!.modifier?.binding, "skipped");
+  assert.equal(requests.at(-1)!.mcpCheck, undefined);
+  assert.equal(Number(setup.ting.db.prepare("SELECT count(*) n FROM session_bindings").get()?.n), 0);
+
+  await setup.ting.history.status();
+  const listRes = await admin.send("GET", "/api/usage/requests");
+  const row = (listRes.json.requests as any[]).find((r) => r.traceId === requests.at(-1)!.traceId);
+  assert.ok(row);
+  assert.equal(row.modifierSkipReason, "no_tools");
+  assert.equal(row.modifierPipeline, "no_tools");
+
+  const consoleRes = await admin.send("GET", "/api/console?level=warn");
+  const event = (consoleRes.json.events as any[]).find((e) => e.event === "request.modifier_skipped" && e.traceId === requests.at(-1)!.traceId);
+  assert.ok(event);
+  assert.match(event.summary, /no_tools/);
+  assert.match(event.summary, /openai-chat/);
+});
+
+test("tool_choice: none with declared tools still enters path (c) and logs request.modifier_applied", async () => {
+  setup.replies.a = json(TOOL_ANSWER["openai-chat"].body);
+  const body = { ...bodyFor("openai-chat", "best", true), tool_choice: "none" };
+  const res = await sendInference("/v1/chat/completions", "openai-chat", body, "ses-tool-choice-none");
+  assert.equal(res.status, 200);
+  const sent = setup.upstream.requests.at(-1)!.body as any;
+  assert.equal(sent.messages[0].content, expectedMcpContainer);
+  assert.equal(requests.at(-1)!.modifierSkipReason ?? null, null);
+  assert.equal(requests.at(-1)!.mcpCheck, "passed");
+
+  await setup.ting.history.status();
+  const listRes = await admin.send("GET", "/api/usage/requests");
+  const row = (listRes.json.requests as any[]).find((r) => r.traceId === requests.at(-1)!.traceId);
+  assert.ok(row);
+  assert.equal(row.modifierPipeline, "applied");
+
+  const consoleRes = await admin.send("GET", "/api/console?level=info");
+  const event = (consoleRes.json.events as any[]).find((e) => e.event === "request.modifier_applied" && e.traceId === requests.at(-1)!.traceId);
+  assert.ok(event);
 });
 
 test("matching MCP tools pass with mcpCheck: passed; toggling strictMcpCheck: false unblocks pinned session with identical bytes and warned telemetry", async () => {
@@ -137,8 +219,8 @@ test("matching MCP tools pass with mcpCheck: passed; toggling strictMcpCheck: fa
   assert.equal(requests.at(-1)!.modifier?.rules[0]?.mcpCheck, "passed");
   assert.equal(attempts.at(-1)!.mcpCheck, "passed");
 
-  // While strictMcpCheck is true, the pinned session without MCP tools is blocked.
-  const blocked = await sendInference("/v1/chat/completions", "openai-chat", bodyFor("openai-chat", "best", false), "ses-pin");
+  // While strictMcpCheck is true, the pinned session with non-MCP tools but no MCP tool is blocked.
+  const blocked = await sendInference("/v1/chat/completions", "openai-chat", bodyFor("openai-chat", "best", false, true), "ses-pin");
   assert.equal(blocked.status, 400);
   assert.equal(blocked.json.error.code, "ting_router_mcp_required");
 
@@ -148,7 +230,7 @@ test("matching MCP tools pass with mcpCheck: passed; toggling strictMcpCheck: fa
   assert.equal(setup.modifiers.get(profileId).current.revision, beforeRev);
 
   setup.replies.a = json(TOOL_ANSWER["openai-chat"].body);
-  const warned = await sendInference("/v1/chat/completions", "openai-chat", bodyFor("openai-chat", "best", false), "ses-pin");
+  const warned = await sendInference("/v1/chat/completions", "openai-chat", bodyFor("openai-chat", "best", false, true), "ses-pin");
   assert.equal(warned.status, 200);
   const injectedWarned = String((setup.upstream.requests.at(-1)!.body as any).messages[0].content);
   assert.equal(injectedWarned, injectedWith, "injection bytes must be identical in non-strict mode");
@@ -178,10 +260,10 @@ test("matching MCP tools pass with mcpCheck: passed; toggling strictMcpCheck: fa
   assert.ok(!event.summary.includes("caveman"), "console warning must stay content-free");
 });
 
-test("history.db Migration 2 upgrades schema 1 databases and preserves mcp_check across backup/restore", async () => {
+test("history.db Migration 4 upgrades schema 1, 2, and 3 databases and preserves mcp_check, modifier_skip_reason, and modifier_pipeline across backup/restore", async () => {
   const dir = tempDir();
   try {
-    assert.equal(HISTORY.migrations.length, 2);
+    assert.equal(HISTORY.migrations.length, 4);
     const oldDbPath = join(dir.path, "old-history.db");
     const raw = new DatabaseSync(oldDbPath);
     raw.exec(HISTORY.migrations[0]!);
@@ -196,79 +278,140 @@ test("history.db Migration 2 upgrades schema 1 databases and preserves mcp_check
     ).run();
     raw.close();
 
-    // Backup from schema 1 remains restorable into a fresh schema 2 database.
+    // Backup from schema 1 remains restorable into a fresh schema 4 database.
     const v1Backup = join(dir.path, "v1-backup.db");
     await backupUsage(oldDbPath, v1Backup);
     const freshPath = join(dir.path, "fresh.db");
     assert.deepEqual(await restoreUsage(v1Backup, freshPath), { added: 1, skipped: 0 });
     const freshStore = new HistoryStore(freshPath);
     assert.equal(freshStore.find("00000000-0000-4000-8000-000000000001")!.request.mcpCheck, null);
+    assert.equal(freshStore.find("00000000-0000-4000-8000-000000000001")!.request.modifierSkipReason, null);
+    assert.equal(freshStore.find("00000000-0000-4000-8000-000000000001")!.request.modifierPipeline, null);
     assert.equal(freshStore.find("00000000-0000-4000-8000-000000000001")!.attempts[0]!.mcpCheck, null);
 
-    // Schema 1 opens and upgrades cleanly to schema 2.
+    // Schema 1 opens and upgrades cleanly to schema 4.
     const upgraded = openHistory(oldDbPath);
-    assert.equal(upgraded.prepare("PRAGMA user_version").get()?.user_version, 2);
-    assert.equal(upgraded.prepare("SELECT mcp_check FROM requests WHERE id = 1").get()?.mcp_check, null);
+    assert.equal(upgraded.prepare("PRAGMA user_version").get()?.user_version, 4);
+    assert.equal(upgraded.prepare("SELECT mcp_check, modifier_skip_reason, modifier_pipeline FROM requests WHERE id = 1").get()?.mcp_check, null);
+    assert.equal(upgraded.prepare("SELECT mcp_check, modifier_skip_reason, modifier_pipeline FROM requests WHERE id = 1").get()?.modifier_skip_reason, null);
+    assert.equal(upgraded.prepare("SELECT mcp_check, modifier_skip_reason, modifier_pipeline FROM requests WHERE id = 1").get()?.modifier_pipeline, null);
     upgraded.close();
 
-    // Schema 2 record with mcpCheck: "warned" round-trips through backupUsage + restoreUsage.
-    freshStore.record({
-      request: {
-        traceId: "00000000-0000-4000-8000-000000000002",
-        at: 2000,
-        durationMs: 20,
-        protocol: "openai-chat",
-        stream: false,
-        keyId: null,
-        keyName: null,
-        route: null,
-        session: null,
-        modifier: null,
-        mcpCheck: "warned",
-        outcome: "completed",
-        status: null,
-        code: null,
-      },
-      attempts: [{
-        position: 0,
-        at: 2000,
-        durationMs: 20,
-        readyMs: null,
-        modelId: "m1",
-        providerId: null,
-        provider: null,
-        upstreamModel: null,
-        reportedModel: null,
-        contacted: true,
-        outcome: "completed",
-        status: null,
-        code: null,
-        usage: null,
-        input: null,
-        uncachedInput: null,
-        cacheRead: null,
-        cacheWrite: null,
-        cacheWrite5m: null,
-        cacheWrite1h: null,
-        output: null,
-        reasoning: null,
-        price: null,
-        costState: "unknown",
-        cost: null,
-        mcpCheck: "warned",
-      }],
-      detail: null,
-    });
+    // Schema 2 opens and upgrades cleanly to schema 4.
+    const v2DbPath = join(dir.path, "v2-history.db");
+    const rawV2 = new DatabaseSync(v2DbPath);
+    rawV2.exec(HISTORY.migrations[0]!);
+    rawV2.exec(HISTORY.migrations[1]!);
+    rawV2.exec("PRAGMA application_id = 1414090312; PRAGMA user_version = 2;");
+    rawV2.prepare(
+      `INSERT INTO requests (trace_id, at, duration_ms, protocol, stream, outcome, detail, mcp_check)
+       VALUES ('00000000-0000-4000-8000-000000000003', 1500, 15, 'openai-chat', 0, 'completed', 'none', 'passed')`,
+    ).run();
+    rawV2.close();
+    const upgradedV2 = openHistory(v2DbPath);
+    assert.equal(upgradedV2.prepare("PRAGMA user_version").get()?.user_version, 4);
+    assert.equal(upgradedV2.prepare("SELECT mcp_check, modifier_skip_reason, modifier_pipeline FROM requests WHERE id = 1").get()?.mcp_check, "passed");
+    assert.equal(upgradedV2.prepare("SELECT mcp_check, modifier_skip_reason, modifier_pipeline FROM requests WHERE id = 1").get()?.modifier_skip_reason, null);
+    assert.equal(upgradedV2.prepare("SELECT mcp_check, modifier_skip_reason, modifier_pipeline FROM requests WHERE id = 1").get()?.modifier_pipeline, null);
+    upgradedV2.close();
+
+    // Schema 3 opens and upgrades cleanly to schema 4, backfilling modifier_pipeline.
+    const v3DbPath = join(dir.path, "v3-history.db");
+    const rawV3 = new DatabaseSync(v3DbPath);
+    rawV3.exec(HISTORY.migrations[0]!);
+    rawV3.exec(HISTORY.migrations[1]!);
+    rawV3.exec(HISTORY.migrations[2]!);
+    rawV3.exec("PRAGMA application_id = 1414090312; PRAGMA user_version = 3;");
+    rawV3.prepare(
+      `INSERT INTO requests (trace_id, at, duration_ms, protocol, stream, outcome, detail, profile_id, modifier_skip_reason)
+       VALUES ('00000000-0000-4000-8000-000000000004', 1600, 10, 'openai-chat', 0, 'completed', 'none', 'prof-1', NULL)`,
+    ).run();
+    rawV3.prepare(
+      `INSERT INTO requests (trace_id, at, duration_ms, protocol, stream, outcome, detail, profile_id, modifier_skip_reason)
+       VALUES ('00000000-0000-4000-8000-000000000005', 1700, 10, 'openai-chat', 0, 'completed', 'none', NULL, 'no_session')`,
+    ).run();
+    rawV3.close();
+    const upgradedV3 = openHistory(v3DbPath);
+    assert.equal(upgradedV3.prepare("PRAGMA user_version").get()?.user_version, 4);
+    assert.equal(upgradedV3.prepare("SELECT modifier_pipeline FROM requests WHERE trace_id = '00000000-0000-4000-8000-000000000004'").get()?.modifier_pipeline, "applied");
+    assert.equal(upgradedV3.prepare("SELECT modifier_pipeline FROM requests WHERE trace_id = '00000000-0000-4000-8000-000000000005'").get()?.modifier_pipeline, "no_session");
+    upgradedV3.close();
+
+    // Schema 4 records with applied, no_session, and no_tools round-trip through backupUsage + restoreUsage.
+    const baseAttempt = {
+      position: 0,
+      at: 2000,
+      durationMs: 20,
+      readyMs: null,
+      modelId: "m1",
+      providerId: null,
+      provider: null,
+      upstreamModel: null,
+      reportedModel: null,
+      contacted: true,
+      outcome: "completed" as const,
+      status: null,
+      code: null,
+      usage: null,
+      input: null,
+      uncachedInput: null,
+      cacheRead: null,
+      cacheWrite: null,
+      cacheWrite5m: null,
+      cacheWrite1h: null,
+      output: null,
+      reasoning: null,
+      price: null,
+      costState: "unknown" as const,
+      cost: null,
+      mcpCheck: "warned" as const,
+    };
+    for (const [traceId, modifierPipeline, modifierSkipReason, profileIdVal] of [
+      ["00000000-0000-4000-8000-000000000002", "no_session", "no_session", null],
+      ["00000000-0000-4000-8000-000000000006", "no_tools", "no_tools", null],
+      ["00000000-0000-4000-8000-000000000007", "applied", null, "prof-1"],
+    ] as const) {
+      freshStore.record({
+        request: {
+          traceId,
+          at: 2000,
+          durationMs: 20,
+          protocol: "openai-chat",
+          stream: false,
+          keyId: null,
+          keyName: null,
+          route: null,
+          session: null,
+          modifier: { profileId: profileIdVal, revision: profileIdVal ? 1 : null, binding: profileIdVal ? "existing" : "skipped" },
+          modifierPipeline,
+          modifierSkipReason,
+          mcpCheck: "warned",
+          outcome: "completed",
+          status: null,
+          code: null,
+        },
+        attempts: [baseAttempt],
+        detail: null,
+      });
+    }
     freshStore.close();
 
-    const v2Backup = join(dir.path, "v2-backup.db");
-    await backupUsage(freshPath, v2Backup);
+    const v4Backup = join(dir.path, "v4-backup.db");
+    await backupUsage(freshPath, v4Backup);
     const restoredPath = join(dir.path, "restored.db");
-    assert.deepEqual(await restoreUsage(v2Backup, restoredPath), { added: 2, skipped: 0 });
+    assert.deepEqual(await restoreUsage(v4Backup, restoredPath), { added: 4, skipped: 0 });
     const restoredStore = new HistoryStore(restoredPath);
-    const rec = restoredStore.find("00000000-0000-4000-8000-000000000002")!;
-    assert.equal(rec.request.mcpCheck, "warned");
-    assert.equal(rec.attempts[0]!.mcpCheck, "warned");
+    const rNoSes = restoredStore.find("00000000-0000-4000-8000-000000000002")!;
+    assert.equal(rNoSes.request.mcpCheck, "warned");
+    assert.equal(rNoSes.request.modifierSkipReason, "no_session");
+    assert.equal(rNoSes.request.modifierPipeline, "no_session");
+    const rNoTools = restoredStore.find("00000000-0000-4000-8000-000000000006")!;
+    assert.equal(rNoTools.request.modifierSkipReason, "no_tools");
+    assert.equal(rNoTools.request.modifierPipeline, "no_tools");
+    const rApplied = restoredStore.find("00000000-0000-4000-8000-000000000007")!;
+    assert.equal(rApplied.request.modifierSkipReason, null);
+    assert.equal(rApplied.request.modifierPipeline, "applied");
+    assert.equal(rNoSes.attempts[0]!.mcpCheck, "warned");
     restoredStore.close();
   } finally {
     dir.remove();

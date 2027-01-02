@@ -212,7 +212,8 @@ test("both dialogs test a draft without saving it, forget the result after a cha
     assert.equal(rows("providers"), before, "tests store nothing");
     assert.ok(upstream.requests.slice(sent).every(({ method }) => method === "GET"));
     await page.reload();
-    await page.getByRole("heading", { name: "Configured providers" }).waitFor();
+    const configured = page.locator("section").filter({ has: page.getByRole("heading", { name: "Configured providers" }) });
+    await configured.getByText("No custom providers yet.").or(configured.getByRole("table")).waitFor();
     assert.equal(await page.getByRole("link", { name: `Draft ${index}` }).count(), 0);
 
     await opener.click();

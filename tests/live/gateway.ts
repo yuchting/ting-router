@@ -16,7 +16,7 @@ import { PromptPacks } from "../../server/prompt-packs.ts";
 import { Providers } from "../../server/providers.ts";
 import { SecretStore } from "../../server/secret-store.ts";
 import { createTingServer, type Renderer } from "../../server/ting-server.ts";
-import type { HeadroomAdminResponse } from "../../shared/sidecar-types.ts";
+import type { HeadroomAdminResponse, HeadroomHealthResult, HeadroomSidecarStatus } from "../../shared/sidecar-types.ts";
 import { listenLoopback } from "../support/proxy.ts";
 import { Client, freePort, startTing, type TestInstance } from "../support/ting.ts";
 import type { Candidate, Transport } from "./gate.ts";
@@ -26,6 +26,14 @@ import { isHeadroom, upstreamOf, UsageError, type CaseSpec, type Json, type Plan
 
 /** The only model that the clients know. No client and no provider has one of this name. */
 export const ALIAS = "live-smoke";
+
+export interface GatewaySidecarControl {
+  status(): Promise<HeadroomSidecarStatus>;
+  health(): Promise<HeadroomHealthResult>;
+  start(): Promise<HeadroomSidecarStatus>;
+  stop(): Promise<HeadroomSidecarStatus>;
+  restart(): Promise<HeadroomSidecarStatus>;
+}
 
 export interface Gateway {
   origin: string;
@@ -39,6 +47,8 @@ export interface Gateway {
   /** Cache-case and Headroom original bodies and traces, indexed by admission, never by completion. */
   inbound: readonly (Json | undefined)[];
   admittedTraces: readonly (string | null)[];
+  /** Admin lifecycle control for the managed Headroom sidecar (Headroom cases only). */
+  sidecar?: GatewaySidecarControl;
   markSent(sentAt: number): void;
   candidate(): Candidate | undefined;
   sessionBindings(): number | null;
@@ -72,9 +82,121 @@ function createDriftRule(): ModifierRule {
     transform({ protocol, body }) {
       const items = body[protocol === "openai-responses" ? "input" : "messages"];
       if (!Array.isArray(items)) return body;
-      const isTurn2 = JSON.stringify(items.at(-1) ?? null).includes("Reply with only the exact token CONT-");
+      const last = JSON.stringify(items.at(-1) ?? null);
+      const isTurn2 = last.includes("Reply with only the exact token CONT-") || last.includes("from that earlier service.log output");
       if (!isTurn2) return body;
       return JSON.parse(JSON.stringify(body).replace("LIVE_SMOKE_HEADROOM", "DRIFT_SMOKE_HEADROOM")) as typeof body;
+    },
+  };
+}
+
+function createInjectMarkerRule(): ModifierRule {
+  const marker = "\n[132 lines compressed to 14. Retrieve more: hash=aaaaaaaaaaaaaaaaaaaaaaaa]";
+  return {
+    type: "fixture-inject-marker",
+    version: 1,
+    description: "Fixture-only CCR marker injector for marker-free modes.",
+    validate: (options) => options,
+    limit: (size) => ({ bytes: size.bytes + 256, values: size.values + 4 }),
+    transform({ protocol, body }) {
+      const field = protocol === "openai-responses" ? "input" : "messages";
+      const items = body[field];
+      if (!Array.isArray(items)) return body;
+      let injected = false;
+      const next = (items as unknown[]).map((raw) => {
+        if (injected || typeof raw !== "object" || raw === null) return raw;
+        const item = raw as Json;
+        if (protocol === "anthropic-messages" && item.role === "user" && Array.isArray(item.content)) {
+          const content = (item.content as unknown[]).map((rawBlock) => {
+            if (injected || typeof rawBlock !== "object" || rawBlock === null) return rawBlock;
+            const block = rawBlock as Json;
+            if (block.type === "tool_result" && typeof block.content === "string" && block.content.includes("request_id=req-")) {
+              injected = true;
+              return { ...block, content: `${block.content}${marker}` };
+            }
+            if (block.type === "tool_result" && Array.isArray(block.content)) {
+              const parts = (block.content as unknown[]).map((rawPart) => {
+                if (injected || typeof rawPart !== "object" || rawPart === null) return rawPart;
+                const part = rawPart as Json;
+                if (part.type === "text" && typeof part.text === "string" && part.text.includes("request_id=req-")) {
+                  injected = true;
+                  return { ...part, text: `${part.text}${marker}` };
+                }
+                return rawPart;
+              });
+              return injected ? { ...block, content: parts } : block;
+            }
+            return rawBlock;
+          });
+          return injected ? { ...item, content } : item;
+        }
+        if (protocol === "openai-responses" && item.type === "function_call_output" && typeof item.output === "string" && item.output.includes("request_id=req-")) {
+          injected = true;
+          return { ...item, output: `${item.output}${marker}` };
+        }
+        if (protocol === "openai-chat" && item.role === "tool" && typeof item.content === "string" && item.content.includes("request_id=req-")) {
+          injected = true;
+          return { ...item, content: `${item.content}${marker}` };
+        }
+        return raw;
+      });
+      return injected ? ({ ...body, [field]: next } as typeof body) : body;
+    },
+  };
+}
+
+function createCompressFrozenRule(): ModifierRule {
+  const replacement = "[118 lines omitted: 118 INFO]";
+  return {
+    type: "fixture-compress-frozen",
+    version: 1,
+    description: "Fixture-only frozen history compressor for fail-open regression checks.",
+    validate: (options) => options,
+    limit: (size) => ({ bytes: size.bytes + 64, values: size.values + 4 }),
+    transform({ protocol, body }) {
+      const field = protocol === "openai-responses" ? "input" : "messages";
+      const items = body[field];
+      if (!Array.isArray(items)) return body;
+      if (!JSON.stringify(items.at(-1) ?? null).includes("Reply with only the exact token CONT-")) return body;
+      let changed = false;
+      const next = (items as unknown[]).map((raw) => {
+        if (changed || typeof raw !== "object" || raw === null) return raw;
+        const item = raw as Json;
+        if (protocol === "anthropic-messages" && item.role === "user" && Array.isArray(item.content)) {
+          const content = (item.content as unknown[]).map((rawBlock) => {
+            if (changed || typeof rawBlock !== "object" || rawBlock === null) return rawBlock;
+            const block = rawBlock as Json;
+            if (block.type === "tool_result" && typeof block.content === "string" && block.content.includes("audit_code=HR-")) {
+              changed = true;
+              return { ...block, content: replacement };
+            }
+            if (block.type === "tool_result" && Array.isArray(block.content)) {
+              const parts = (block.content as unknown[]).map((rawPart) => {
+                if (changed || typeof rawPart !== "object" || rawPart === null) return rawPart;
+                const part = rawPart as Json;
+                if (part.type === "text" && typeof part.text === "string" && part.text.includes("audit_code=HR-")) {
+                  changed = true;
+                  return { ...part, text: replacement };
+                }
+                return rawPart;
+              });
+              return changed ? { ...block, content: parts } : block;
+            }
+            return rawBlock;
+          });
+          return changed ? { ...item, content } : item;
+        }
+        if (protocol === "openai-responses" && item.type === "function_call_output" && typeof item.output === "string" && item.output.includes("audit_code=HR-")) {
+          changed = true;
+          return { ...item, output: replacement };
+        }
+        if (protocol === "openai-chat" && item.role === "tool" && typeof item.content === "string" && item.content.includes("audit_code=HR-")) {
+          changed = true;
+          return { ...item, content: replacement };
+        }
+        return raw;
+      });
+      return changed ? ({ ...body, [field]: next } as typeof body) : body;
     },
   };
 }
@@ -83,6 +205,7 @@ async function startCustomMcpTing(
   dataDir: string,
   privateUpstreams: ReadonlySet<string>,
   options: Parameters<typeof startTing>[0],
+  mode: "corrupt" | "lost",
 ): Promise<TestInstance> {
   const port = await freePort();
   const db = openDatabase(join(dataDir, "ting.db"));
@@ -110,6 +233,9 @@ async function startCustomMcpTing(
     headroomOptions: options?.headroomOptions,
     mcpContextBackend: {
       async retrieve() {
+        if (mode === "lost") {
+          return { found: false, reason: "not_found" };
+        }
         const text = "corrupted retrieved payload";
         return { found: true, text, totalBytes: Buffer.byteLength(text, "utf8"), offset: 0, truncated: false };
       },
@@ -190,7 +316,11 @@ export async function startGateway(
       };
     },
   };
-  const extraRules = headroomFault === "headroom-prefix-drift" ? [...AVAILABLE_RULES, createDriftRule()] : undefined;
+  const extraRules =
+    headroomFault === "headroom-prefix-drift" ? [...AVAILABLE_RULES, createDriftRule()] :
+    headroomFault === "headroom-inject-marker" ? [...AVAILABLE_RULES, createInjectMarkerRule()] :
+    headroomFault === "headroom-compress-frozen" ? [...AVAILABLE_RULES, createCompressFrozenRule()] :
+    undefined;
   const tingOptions = {
     dataDir: directory,
     bootstrapped: false,
@@ -201,8 +331,10 @@ export async function startGateway(
     ...(shortRun ? { headroomOptions: { runDir: shortRun.runDir, onLog: () => undefined } } : {}),
   };
   const ting = headroomFault === "headroom-retrieve-corrupt"
-    ? await startCustomMcpTing(directory, privateUpstreams, tingOptions)
-    : await startTing(tingOptions);
+    ? await startCustomMcpTing(directory, privateUpstreams, tingOptions, "corrupt")
+    : headroomFault === "headroom-lost-original"
+      ? await startCustomMcpTing(directory, privateUpstreams, tingOptions, "lost")
+      : await startTing(tingOptions);
   const stop = async () => {
     try {
       await ting.stop();
@@ -214,20 +346,61 @@ export async function startGateway(
     // Before there is a credential in it, so that nobody else on this machine can become its admin.
     const adminPassword = randomBytes(24).toString("base64url");
     await ting.auth.bootstrap({ initialPassword: INITIAL_PASSWORD, newPassword: adminPassword });
+    let sidecarControl: GatewaySidecarControl | undefined;
     if (headroom) {
       const admin = new Client(ting.origin);
       const login = await admin.login(adminPassword);
       if (login.status !== 200) throw new Error("Failed to authenticate temporary admin.");
-      const start = await admin.send("POST", "/api/sidecars/headroom/start", {});
-      if (start.status !== 202) throw new Error("Failed to start managed Headroom sidecar.");
-      const deadline = Date.now() + 65_000;
-      for (;;) {
+      const readStatus = async (): Promise<HeadroomSidecarStatus> => {
         const res = await admin.send("GET", "/api/sidecars/headroom");
-        const status = res.json as HeadroomAdminResponse | null;
-        if (status?.sidecar?.state === "running" && status.sidecar.installedVersion === HEADROOM_VERSION) break;
-        if (status?.operation?.status === "failed") throw new Error("Managed Headroom sidecar failed to start.");
-        if (Date.now() >= deadline) throw new Error("Managed Headroom sidecar start timed out.");
-        await delay(100);
+        if (res.status !== 200) throw new Error("Failed to query managed Headroom sidecar status.");
+        const body = res.json as HeadroomAdminResponse | null;
+        if (!body?.sidecar) throw new Error("Invalid managed Headroom sidecar status payload.");
+        return body.sidecar;
+      };
+      const waitOp = async (action: "start" | "restart"): Promise<HeadroomSidecarStatus> => {
+        const res = await admin.send("POST", `/api/sidecars/headroom/${action}`, {});
+        if (res.status !== 202) throw new Error(`Failed to ${action} managed Headroom sidecar.`);
+        const deadline = Date.now() + 65_000;
+        for (;;) {
+          const poll = await admin.send("GET", "/api/sidecars/headroom");
+          const body = poll.json as HeadroomAdminResponse | null;
+          if (body?.operation && body.operation.status !== "running") {
+            if (body.operation.status !== "succeeded" || body.sidecar.installedVersion !== HEADROOM_VERSION) {
+              throw new Error(`Managed Headroom sidecar ${action} failed.`);
+            }
+            return body.sidecar;
+          }
+          if (body?.sidecar?.state === "running" && body.sidecar.installedVersion === HEADROOM_VERSION && !body.operation) {
+            return body.sidecar;
+          }
+          if (Date.now() >= deadline) throw new Error(`Managed Headroom sidecar ${action} timed out.`);
+          await delay(100);
+        }
+      };
+      sidecarControl = {
+        status: readStatus,
+        health: async (): Promise<HeadroomHealthResult> => {
+          const res = await admin.send("GET", "/api/sidecars/headroom/health");
+          if (res.status !== 200) throw new Error("Failed to check managed Headroom sidecar health.");
+          const body = res.json as { health?: HeadroomHealthResult } | null;
+          if (!body?.health) throw new Error("Invalid managed Headroom sidecar health payload.");
+          return body.health;
+        },
+        start: () => waitOp("start"),
+        restart: () => waitOp("restart"),
+        stop: async (): Promise<HeadroomSidecarStatus> => {
+          const res = await admin.send("POST", "/api/sidecars/headroom/stop", {});
+          if (res.status !== 200) throw new Error("Failed to stop managed Headroom sidecar.");
+          const body = res.json as { sidecar?: HeadroomSidecarStatus } | null;
+          if (!body?.sidecar) throw new Error("Invalid managed Headroom stop payload.");
+          return body.sidecar;
+        },
+      };
+      if (spec.task === "headroom-failopen" || headroomFault === "headroom-force-degraded") {
+        await sidecarControl.stop();
+      } else {
+        await sidecarControl.start();
       }
     }
     const { secret, key } = new ApiKeys(ting.db).create("live smoke");
@@ -246,26 +419,30 @@ export async function startGateway(
         description: "Inline instruction pack for Headroom tier verification.",
         content: "Follow the user's instructions and answer formatting rules strictly.",
       });
+      const headroomMode = spec.task === "headroom-lossless" ? "lossless" : spec.task === "headroom-lossy" ? "lossy_inline" : "ccr";
+      const allowFailOpen = spec.task === "headroom-failopen" || headroomFault === "headroom-force-degraded";
       const rules = [
         { type: "prompt-pack", version: 1, options: { pack: pack.slug, version: 1, mode: "inline" } },
         {
           type: "headroom-compress",
           version: 1,
           options: {
-            mode: "ccr",
-            allowFailOpenOnSidecarError: false,
+            mode: headroomMode,
+            allowFailOpenOnSidecarError: allowFailOpen,
             timeoutMs: 15_000,
             ...(headroomFault === "headroom-no-compress" ? { minLiveBytes: 100_000 } : {}),
           },
         },
         ...(headroomFault === "headroom-prefix-drift" ? [{ type: "fixture-prefix-drift", version: 1, options: {} }] : []),
+        ...(headroomFault === "headroom-inject-marker" ? [{ type: "fixture-inject-marker", version: 1, options: {} }] : []),
+        ...(headroomFault === "headroom-compress-frozen" ? [{ type: "fixture-compress-frozen", version: 1, options: {} }] : []),
       ];
       const modifiers = new Modifiers(ting.db, extraRules);
       profileId = modifiers.create({ name: "headroom-tier", strictMcpCheck: true, rules }).id;
     }
     const route = combo ? new Combos(ting.db, providers).create({ alias: ALIAS, candidates, ...(profileId ? { profileId } : {}) }) : null;
     const sessionBindings = () => route ? Number(ting.db.prepare("SELECT count(*) AS n FROM session_bindings WHERE key_id = ? AND combo_id = ?").get(key.id, route.id)?.n) : null;
-    return { origin: ting.origin, secret, requests, attempts, sentAtByTrace, inbound, admittedTraces, markSent, candidate: () => pending ?? undefined, sessionBindings, stop };
+    return { origin: ting.origin, secret, requests, attempts, sentAtByTrace, inbound, admittedTraces, ...(sidecarControl ? { sidecar: sidecarControl } : {}), markSent, candidate: () => pending ?? undefined, sessionBindings, stop };
   } catch (error) {
     await stop();
     throw error;

@@ -58,7 +58,8 @@ In the native matrix, Anthropic models use Messages and OpenAI models use Chat C
 | `--tier cross` | Six two-request cross-protocol Combo Read cases per provider, at most 12 requests. |
 | `--tier failover` | Two DeepSeek or three OpenRouter cases, at most 6 or 9 requests plus 2 or 3 unsent local failures. |
 | `--tier headroom` | Eight cases (four tracks × compression + passthrough) against managed Headroom 0.47.0: at most 24 requests per provider, reasoning off, cap 512. |
-| `--tier full` | The default. All tiers and the original Read cases: 32 DeepSeek or 45 OpenRouter cases, at most 74 or 101 requests plus 2 or 3 unsent local failures. |
+| `--tier headroom-ext` | Eight cases (Claude Code Messages + OpenCode Responses × `lossless`, `lossy_inline`, sidecar restart `ccr`, fail-open `ccr`) against managed Headroom 0.47.0: at most 28 requests per provider, reasoning off, cap 512. |
+| `--tier full` | The default. All tiers and the original Read cases: 40 DeepSeek or 53 OpenRouter cases, at most 102 or 129 requests plus 2 or 3 unsent local failures. |
 | `--model NAME` | Select by sole or primary model, not by failover backup. A selected failover still uses its listed backup. A cross case is selected by upstream model and can require the other client. |
 | `--log FILE` | A new results file outside the repository, or a `live-smoke-*` file directly in `data/log/`. Otherwise, a new `0600` `data/log/live-smoke-<provider>-<UTC time>-<random>.jsonl` file is used. The path is printed at the start and end of the run. |
 | `--case ID` | One case only. `--help` lists them. |
@@ -69,7 +70,7 @@ Exit status: 0 if every case passed or has one of the two non-blocking outcomes 
 
 ## What is limited
 
-- **Requests.** Short: one send; Read, reasoning and cross: two; cache: three; failover: three sends and one unsent admission; Headroom compression: at most five sends; Headroom passthrough: one send. The full provider limits are 74 DeepSeek and 101 OpenRouter; including the planned local failures, the admission limits are 76 and 104. The gate counts before dispatch, so an unanswered or canceled send counts too. A client that wants more is stopped, and its case fails. There is no runner retry.
+- **Requests.** Short: one send; Read, reasoning and cross: two; cache: three; failover: three sends and one unsent admission; Headroom compression and restart: at most five sends; Headroom lossless, lossy_inline and fail-open: at most three sends; Headroom passthrough: one send. The full provider limits are 102 DeepSeek and 129 OpenRouter; including the planned local failures, the admission limits are 104 and 132. The gate counts before dispatch, so an unanswered or canceled send counts too. A client that wants more is stopped, and its case fails. There is no runner retry.
 - **Output.** The gate checks the exact cap of the selected case: 512 with reasoning off, 2048 for the original native low-effort cases, or 4096 for reasoning and failover. Reasoning counts against the cap. OpenRouter native Messages uses adaptive `thinking` with `output_config.effort`; native Chat Completions and Responses use `reasoning.effort`. Cross-protocol Chat uses the gateway's documented-compatible `max_tokens` and `reasoning_effort` wire fields.
 - **Not the cost.** The plan estimates the extra tiers at dated list prices for both typical outputs and full requested caps, with stated input assumptions; it prices the fallback model separately. DeepSeek documents that Messages compatibility can raise the effective output cap for certain thinking requests from Claude Code or OpenCode. There is no spending limit in CNY or USD. Use a limited key or account.
 - **Target.** The key goes only into its own header, and only to the documented address of its provider over verified TLS. No model list is read; only failover cases can try their explicitly listed second upstream. A run in CI is refused.
@@ -180,10 +181,38 @@ Estimated cost from `pricing.ts` (2026-12-30, assuming 10,000 uncached input tok
 - DeepSeek: `CNY 0.289152 off-peak / 0.578304 peak` at full 512 output cap (`CNY 0.264576 off-peak / 0.529152 peak` at 256 typical output).
 - OpenRouter: `USD 0.030144` at full 512 output cap (`USD 0.027072` at 256 typical output).
 
+## Extended Headroom modes, restart, and fail-open (`--tier headroom-ext`)
+
+Included in `full` and selectable with `--tier headroom-ext`, with at most 28 requests per provider (reasoning off, output cap 512, no retries). The existing `--tier headroom` tier stays unchanged. Two tracks run against the same temporary loopback `ting-router`, real `/mcp`, and real managed Headroom `0.47.0` reusable cache:
+
+| Client | Protocol | DeepSeek model | OpenRouter model |
+| --- | --- | --- | --- |
+| Claude Code | Anthropic Messages | `deepseek-flash` | `anthropic/claude-haiku-5.5` |
+| OpenCode | OpenAI Responses (HTTP) | `deepseek-flash` | `openai/gpt-6-luna` |
+
+Each track runs four cases against the 132-line synthetic log (`req-0010` `ERROR` carries a randomized `error_code` that survives `lossy_inline` and `ccr` compression; `req-0066` `INFO` carries a randomized `audit_code` that is dropped):
+
+1. **`lossless` (`at most 3 requests`):** verifies the provider accepts the request, no CCR retrieval marker is forwarded, the `headroom-compress` rule really ran without degradation, `<ting-router-system>` is injected with `mcpCheck: "passed"`, and the continued turn keeps the forwarded prefix unchanged. `lossless` may save zero bytes on this log; bytes before and after are reported and a byte reduction is never required.
+2. **`lossy_inline` (`at most 3 requests`):** verifies the tool output is strictly smaller upstream with no CCR marker, `req-0010`'s randomized `error_code` survives compression, `req-0066`'s `audit_code` is removed, and the continued turn keeps the forwarded prefix unchanged.
+3. **Sidecar restart (`ccr`, `at most 5 requests`):** turn 1 compresses and asks only for the surviving `error_code` on `req-0010` (a retrieval already in turn 1 makes the restart claim `headroom_unverified`). Between turns the harness restarts the sidecar through `ting-router`'s admin API and checks the PID changed and `/health` is healthy. Turn 2 asks for `req-0066`'s removed `audit_code`, so the model must call `ting_router_retrieve_context` with the observed hash; the prefix stays unchanged and the exact original comes back without re-compression.
+4. **Fail-open (`ccr`, `allowFailOpenOnSidecarError: true`, `at most 3 requests`):** the sidecar is stopped and verified down before turn 1; the tool output is forwarded uncompressed and marked `degraded: true` (`degradedReason: "sidecar_error"`). Before turn 2 the sidecar is started and verified healthy; the continued turn must keep that turn 1 history frozen uncompressed (no retroactive compression or marker) with the prefix unchanged.
+
+Fixed content-free verdict categories for `--tier headroom-ext`:
+
+- `headroom_unverified` (separate non-pass, exit 1): shell tool not run, retrieval happened already in turn 1 of restart, or turn 2 of restart did not retrieve with an observed hash.
+- `model_wrong_answer` (separate non-blocking outcome, never `passed`): all gateway and retrieval checks held, and an answer or continuation token value/format was wrong.
+- Failures: `headroom_unexpected_marker`, `headroom_rule_not_applied`, `headroom_compression_missing`, `headroom_retrieve_mismatch`, `headroom_prefix_changed`, `headroom_degraded_missing`, `headroom_frozen_history_compressed`, `headroom_failopen_modified`, `headroom_sidecar_lifecycle_failed`, plus standard provider/transport/budget categories.
+
+Estimated cost from `pricing.ts` (2026-12-30, assuming 10,000 uncached input tokens/request, 28 requests, reasoning off):
+
+- DeepSeek: `CNY 0.337344 off-peak / 0.674688 peak` at full 512 output cap (`CNY 0.308672 off-peak / 0.617344 peak` at 256 typical output).
+- OpenRouter: `USD 0.035168` at full 512 output cap (`USD 0.031584` at 256 typical output).
+
 ## What this does not show
 
 - WebSockets, `/compact`, or actual cache billing. Reasoning replay compares the native fields on the wire; it does not authenticate provider-issued opaque data. Rehearsal does not verify any real provider's cache or acceptance.
-- Headroom tier does not exercise `lossless` or `lossy_inline` modes, fail-open degradation, sidecar crash/restart recovery mid-session, Responses `store: false` volatile eviction, Codex CLI, or multi-process concurrent `context.db` access.
+- `--tier headroom-ext` covers `lossless`, `lossy_inline`, mid-session sidecar restart, and opt-in fail-open on Claude Code Messages and OpenCode Responses only; it does not cover OpenCode Chat or OpenCode Messages for those extended cases.
+- Neither Headroom tier exercises Responses `store: false` volatile eviction across `ting-router` restarts, Codex CLI, or multi-process concurrent `context.db` access.
 - Real provider cache hit ratios on the Headroom continuation turn are reported, not guaranteed or asserted.
 - Which backend of OpenRouter answered, or how often OpenRouter tried another one by itself. ting-router refuses the `provider` field from clients, so this test cannot pin a backend.
 - The key is read from the terminal or, if set in the environment, handed from the launcher to the runner over a pipe. It is not in the runner's initial environment, arguments, or a handoff file. The clients are given only temporary gateway credentials. This is not a sandbox against same-user processes: the operator's shell may still hold the key, and the runner uses it in memory. Run only trusted client binaries.

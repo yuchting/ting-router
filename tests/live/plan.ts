@@ -43,7 +43,7 @@ export const VENDORS: Record<Vendor["id"], Vendor> = {
     id: "deepseek",
     label: "DeepSeek",
     keyVariable: "DEEPSEEK_API_KEY",
-    maxRunPosts: 74,
+    maxRunPosts: 102,
     maxRunInjections: 2,
     // A key with the prefix of another vendor would be shown to the wrong one.
     isKey: (key) => PRINTABLE.test(key) && !/^sk-(?:or|ant|proj)-/.test(key),
@@ -59,7 +59,7 @@ export const VENDORS: Record<Vendor["id"], Vendor> = {
     id: "openrouter",
     label: "OpenRouter",
     keyVariable: "OPENROUTER_API_KEY",
-    maxRunPosts: 101,
+    maxRunPosts: 129,
     maxRunInjections: 3,
     // The API-key format, not an access token: see OpenRouter Authentication, "Accepted credentials".
     isKey: (key) => /^sk-or-v1-[0-9a-f]{64}$/.test(key),
@@ -74,7 +74,7 @@ export const VENDORS: Record<Vendor["id"], Vendor> = {
 };
 
 export type ClientName = "claude" | "opencode";
-export type Task = "short" | "read" | "cache" | "reasoning" | "cross" | "failover" | "headroom-compress" | "headroom-passthrough";
+export type Task = "short" | "read" | "cache" | "reasoning" | "cross" | "failover" | "headroom-compress" | "headroom-passthrough" | "headroom-lossless" | "headroom-lossy" | "headroom-restart" | "headroom-failopen";
 export type Reasoning = "off" | "low" | "medium" | "high";
 
 export interface CaseSpec {
@@ -94,7 +94,10 @@ export interface CaseSpec {
 export const upstreamOf = (spec: CaseSpec) => spec.upstreamProtocol ?? spec.protocol;
 export const chained = ({ task }: CaseSpec) => task === "cache" || task === "failover";
 export const needsReplay = ({ task, reasoning }: CaseSpec) => task === "reasoning" || (task === "read" && reasoning === "low");
-export const isHeadroom = ({ task }: CaseSpec) => task === "headroom-compress" || task === "headroom-passthrough";
+export const isHeadroomBase = ({ task }: CaseSpec) => task === "headroom-compress" || task === "headroom-passthrough";
+export const isHeadroomExt = ({ task }: CaseSpec) => task === "headroom-lossless" || task === "headroom-lossy" || task === "headroom-restart" || task === "headroom-failopen";
+export const isHeadroom = (spec: CaseSpec) => isHeadroomBase(spec) || isHeadroomExt(spec);
+export const isHeadroomToolTask = (spec: CaseSpec) => isHeadroom(spec) && spec.task !== "headroom-passthrough";
 
 type Row = [client: ClientName, short: string, protocol: Protocol];
 const MESSAGES: Row[] = [["claude", "messages", "anthropic-messages"], ["opencode", "messages", "anthropic-messages"]];
@@ -150,6 +153,15 @@ function backlog(deepseek: boolean): CaseSpec[] {
       return [
         { id: `headroom-${client}-${short}-compress`, client, protocol, model, task: "headroom-compress", reasoning: "off", outputCap: 512, maxPosts: 5 },
         { id: `headroom-${client}-${short}-passthrough`, client, protocol, model, task: "headroom-passthrough", reasoning: "off", outputCap: 512, maxPosts: 1 },
+      ];
+    }),
+    ...[MESSAGES[0]!, OPENAI[1]!].flatMap(([client, short, protocol]): CaseSpec[] => {
+      const model = deepseek ? flash : protocol === "anthropic-messages" ? HAIKU : LUNA;
+      return [
+        { id: `headroom-ext-${client}-${short}-lossless`, client, protocol, model, task: "headroom-lossless", reasoning: "off", outputCap: 512, maxPosts: 3 },
+        { id: `headroom-ext-${client}-${short}-lossy`, client, protocol, model, task: "headroom-lossy", reasoning: "off", outputCap: 512, maxPosts: 3 },
+        { id: `headroom-ext-${client}-${short}-restart`, client, protocol, model, task: "headroom-restart", reasoning: "off", outputCap: 512, maxPosts: 5 },
+        { id: `headroom-ext-${client}-${short}-failopen`, client, protocol, model, task: "headroom-failopen", reasoning: "off", outputCap: 512, maxPosts: 3 },
       ];
     }),
   ];
@@ -226,9 +238,10 @@ export function parseCommand(vendorId: string | undefined, argv: string[]): Comm
   if (models.length === 0) throw new UsageError(`Allowed models: ${modelNames(available)}.`);
   const cases = id !== undefined ? models.filter((entry) => entry.id === id) :
     tier === undefined || tier === "full" ? models :
-    tier === "headroom" ? models.filter(isHeadroom) :
+    tier === "headroom" ? models.filter(isHeadroomBase) :
+    tier === "headroom-ext" ? models.filter(isHeadroomExt) :
     ["basic", "cache", "reasoning", "cross", "failover"].includes(tier) ? models.filter(({ task }) => task === (tier === "basic" ? "short" : tier)) : [];
-  if (cases.length === 0) throw new UsageError(`Unknown --tier or --case. Tiers: basic, cache, reasoning, cross, failover, headroom, full. Cases: ${models.map(({ id }) => id).join(", ")}.`);
+  if (cases.length === 0) throw new UsageError(`Unknown --tier or --case. Tiers: basic, cache, reasoning, cross, failover, headroom, headroom-ext, full. Cases: ${models.map(({ id }) => id).join(", ")}.`);
   if (log === "") throw new UsageError("--log must name a new file for the results.");
   return { kind: isPlan ? "plan" : "run", plan: planOf(vendor, cases), rehearse, execute, log };
 }
@@ -243,7 +256,7 @@ Live runs start after the plan and key entry, or right after the plan if the key
 At the key prompt, an empty line or Ctrl+C cancels without sending. Live runs are refused in CI.
 Wrong computed answers and the scoped known client limitation are non-blocking outcomes, never passed.
 
-  --tier basic|cache|reasoning|cross|failover|headroom|full
+  --tier basic|cache|reasoning|cross|failover|headroom|headroom-ext|full
                       Select one tier. Full (default): all cases, at most ${vendor.maxRunPosts} provider requests and ${vendor.maxRunInjections} unsent local failures.
   --case ID           one case only: ${cases.map(({ id }) => id).join(", ")}
   --model NAME        narrow to one of: ${modelNames(cases)}
@@ -256,12 +269,29 @@ Wrong computed answers and the scoped known client limitation are non-blocking o
 Environment: ${vendor.keyVariable} (otherwise prompt with terminal echo), TING_CLAUDE and TING_OPENCODE for the exact paths of the clients if they are not in PATH, and ${HEADROOM_CACHE_ENV} to override the reusable Headroom cache path (default: ${HEADROOM_DEFAULT_CACHE_DISPLAY}).
 `;
 
+function headroomPlanNote(spec: CaseSpec): string {
+  switch (spec.task) {
+    case "headroom-lossless":
+      return "; Combo with headroom-compress lossless, strictMcpCheck on, inline prompt pack";
+    case "headroom-lossy":
+      return "; Combo with headroom-compress lossy_inline, strictMcpCheck on, inline prompt pack";
+    case "headroom-restart":
+      return "; Combo with headroom-compress ccr (sidecar restart mid-session), strictMcpCheck on, inline prompt pack";
+    case "headroom-failopen":
+      return "; Combo with headroom-compress ccr (allowFailOpenOnSidecarError on, sidecar stopped then restored), strictMcpCheck on, inline prompt pack";
+    default:
+      return isHeadroom(spec) ? "; Combo with headroom-compress ccr, strictMcpCheck on, inline prompt pack" : "";
+  }
+}
+
 export function describePlan({ vendor, cases, maxPosts, maxInjections }: Plan, rehearse: boolean, env: NodeJS.ProcessEnv = process.env): string {
   const target = rehearse ? "a LOCAL FIXTURE with a synthetic key. This is no live test." : `${vendor.label}, for real and at your cost`;
   const models = Map.groupBy(cases, ({ model }) => model);
   const cacheCases = cases.filter(({ task }) => task === "cache");
   const cacheCost = planCost(vendor.id, cacheCases, CACHE_PREFIX_TOKENS);
   const headroomCases = cases.filter(isHeadroom);
+  const headroomBaseCases = cases.filter(isHeadroomBase);
+  const headroomExtCases = cases.filter(isHeadroomExt);
   const extra = cases.filter(({ task }) => task === "reasoning" || task === "cross" || task === "failover");
   let headroomCacheDisplay = HEADROOM_DEFAULT_CACHE_DISPLAY;
   try {
@@ -275,7 +305,7 @@ export function describePlan({ vendor, cases, maxPosts, maxInjections }: Plan, r
     ...(vendor.id === "openrouter" ? ["Anthropic models use the Anthropic Messages format; OpenAI models use Chat Completions and Responses to test each format natively."] : []),
     ...[...models].flatMap(([model, own]) => [
       `Model:    ${model} (primary or sole model)`,
-      ...own.map((spec) => `  ${spec.id}: ${spec.protocol}${spec.task === "cross" ? ` -> ${upstreamOf(spec)}` : ""} via ${spec.client}, reasoning ${spec.reasoning}, cap ${spec.outputCap} output tokens, at most ${spec.maxPosts} request${spec.maxPosts === 1 ? "" : "s"} to ${rehearse ? "the fixture in place of " : ""}${vendor.contracts[upstreamOf(spec)].url}${spec.backupModel ? `; A -> B (${spec.backupModel}, separate provider entry) -> A, 1 unsent injected_failure on turn 2` : ""}${isHeadroom(spec) ? "; Combo with headroom-compress ccr, strictMcpCheck on, inline prompt pack" : ""}`),
+      ...own.map((spec) => `  ${spec.id}: ${spec.protocol}${spec.task === "cross" ? ` -> ${upstreamOf(spec)}` : ""} via ${spec.client}, reasoning ${spec.reasoning}, cap ${spec.outputCap} output tokens, at most ${spec.maxPosts} request${spec.maxPosts === 1 ? "" : "s"} to ${rehearse ? "the fixture in place of " : ""}${vendor.contracts[upstreamOf(spec)].url}${spec.backupModel ? `; A -> B (${spec.backupModel}, separate provider entry) -> A, 1 unsent injected_failure on turn 2` : ""}${headroomPlanNote(spec)}`),
     ]),
     `Limit:    at most ${maxPosts} POST requests to the provider in total${maxInjections ? `, plus ${maxInjections} unsent local failures (${maxPosts + maxInjections} total admissions)` : ""}.`,
     ...(cases.some(({ task }) => task === "reasoning" || task === "failover") ? [
@@ -290,7 +320,8 @@ export function describePlan({ vendor, cases, maxPosts, maxInjections }: Plan, r
       `Headroom: ${headroomCases.length} cases against managed Headroom ${HEADROOM_VERSION} (reusable cache: ${headroomCacheDisplay}; override with ${HEADROOM_CACHE_ENV}).`,
       `          ${HEADROOM_FIRST_RUN_NOTE}`,
       "          No provider key is passed to the installer or sidecar. Rehearsal requires an already prepared cache offline.",
-      `          Headroom tier list-price estimate (${PRICE_DATE}): typical ${planCost(vendor.id, headroomCases, 0, true)}; full cap ${planCost(vendor.id, headroomCases, 0)}.`,
+      ...(headroomBaseCases.length ? [`          Headroom tier list-price estimate (${PRICE_DATE}): typical ${planCost(vendor.id, headroomBaseCases, 0, true)}; full cap ${planCost(vendor.id, headroomBaseCases, 0)}.`] : []),
+      ...(headroomExtCases.length ? [`          Headroom-ext tier list-price estimate (${PRICE_DATE}): typical ${planCost(vendor.id, headroomExtCases, 0, true)}; full cap ${planCost(vendor.id, headroomExtCases, 0)}.`] : []),
       "          Assumes 10,000 uncached input tokens/request, up to 256 output tokens for typical or 512 for full cap. Neither is a spending limit.",
     ] : []),
     ...(cacheCases.length ? [

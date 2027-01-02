@@ -20,18 +20,28 @@ import {
   HEADROOM_LOG_FILE,
   HEADROOM_MCP_SERVER,
   HEADROOM_SHELL_TOOL,
+  HEADROOM_SURVIVE_REQ_ID,
   HEADROOM_TARGET_REQ_ID,
   inspectHeadroomCompress,
+  inspectHeadroomFailopen,
+  inspectHeadroomLossless,
+  inspectHeadroomLossy,
   inspectHeadroomPassthrough,
+  inspectHeadroomRestart,
   judgeHeadroomCompress,
+  judgeHeadroomFailopen,
+  judgeHeadroomLossless,
+  judgeHeadroomLossy,
   judgeHeadroomPassthrough,
+  judgeHeadroomRestart,
   type HeadroomFailureCategory,
   type HeadroomFault,
   type HeadroomNonPass,
   type HeadroomReport,
 } from "./headroom.ts";
+import { HEADROOM_VERSION } from "./headroom-cache.ts";
 import type { Journal } from "./journal.ts";
-import { chained, contractOf, isHeadroom, needsReplay, upstreamOf, UsageError, type CaseSpec, type ClientName, type Json, type Plan } from "./plan.ts";
+import { chained, contractOf, isHeadroom, isHeadroomToolTask, needsReplay, upstreamOf, UsageError, type CaseSpec, type ClientName, type Json, type Plan } from "./plan.ts";
 import { diagnoseAnswer, matchesToolValues, newRoute, type AnswerDiagnosis } from "./puzzle.ts";
 import { assessReplay, missingReasoning, type ReasoningReplay, type ReasoningShape } from "./reasoning.ts";
 import { caseUsage, formatUsage, totalUsage, type UsageReport } from "./usage.ts";
@@ -181,8 +191,16 @@ export async function runCases(plan: Plan, options: RunCasesOptions): Promise<Su
         const hr = row.headroom as HeadroomReport;
         if (hr.kind === "compress") {
           say(`  Headroom compress: compressed=${hr.compressed}, secretRemoved=${hr.secretRemovedBeforeUpstream}, ccrMarker=${hr.ccrMarkerObserved}, bytes ${hr.inboundToolBytes ?? "unknown"} -> ${hr.outboundToolBytes ?? "unknown"}; retrieved=${hr.retrieved}, matched=${hr.retrievedContentMatched}, recompressed=${hr.retrievedRecompressed}; prefix=${hr.prefixPreserved === null ? "unobserved" : hr.prefixPreserved ? "preserved" : `changed (${hr.prefixChangedBy})`}; continue cacheRead=${hr.continueCacheRead ?? "unknown"}, read/prev=${formatHitRatio(hr.continueHitRatio)}.`);
-        } else {
+        } else if (hr.kind === "passthrough") {
           say(`  Headroom passthrough: untouched=${hr.untouched}, pipeline=${hr.modifierPipeline ?? "unknown"}, skip=${hr.modifierSkipReason ?? "unknown"}, bindings=${hr.sessionBindings ?? "unknown"}, injected=${hr.injectionDetected}, marker=${hr.compressionMarkerDetected}.`);
+        } else if (hr.kind === "lossless") {
+          say(`  Headroom lossless: ruleRan=${hr.ruleRan}, degraded=${hr.degraded}, markerAbsent=${hr.markerAbsent}, bytes ${hr.inboundToolBytes ?? "unknown"} -> ${hr.outboundToolBytes ?? "unknown"}; prefix=${hr.prefixPreserved === null ? "unobserved" : hr.prefixPreserved ? "preserved" : `changed (${hr.prefixChangedBy})`}; continue cacheRead=${hr.continueCacheRead ?? "unknown"}, read/prev=${formatHitRatio(hr.continueHitRatio)}.`);
+        } else if (hr.kind === "lossy") {
+          say(`  Headroom lossy_inline: compressed=${hr.compressed}, surviveRetained=${hr.surviveValueRetained}, secretRemoved=${hr.secretRemovedBeforeUpstream}, markerAbsent=${hr.markerAbsent}, bytes ${hr.inboundToolBytes ?? "unknown"} -> ${hr.outboundToolBytes ?? "unknown"}; prefix=${hr.prefixPreserved === null ? "unobserved" : hr.prefixPreserved ? "preserved" : `changed (${hr.prefixChangedBy})`}; continue cacheRead=${hr.continueCacheRead ?? "unknown"}, read/prev=${formatHitRatio(hr.continueHitRatio)}.`);
+        } else if (hr.kind === "restart") {
+          say(`  Headroom restart: compressed=${hr.compressed}, surviveRetained=${hr.surviveValueRetained}, secretRemoved=${hr.secretRemovedBeforeUpstream}, restarted=${hr.sidecarRestarted}, pidChanged=${hr.pidChanged}, bytes ${hr.inboundToolBytes ?? "unknown"} -> ${hr.outboundToolBytes ?? "unknown"}; turn1Retrieved=${hr.turn1Retrieved}, turn2Retrieved=${hr.turn2Retrieved}, exactOriginal=${hr.retrievedExactOriginal}, recompressed=${hr.retrievedRecompressed}; prefix=${hr.prefixPreserved === null ? "unobserved" : hr.prefixPreserved ? "preserved" : `changed (${hr.prefixChangedBy})`}; continue cacheRead=${hr.continueCacheRead ?? "unknown"}, read/prev=${formatHitRatio(hr.continueHitRatio)}.`);
+        } else {
+          say(`  Headroom fail-open: stoppedBefore=${hr.sidecarStoppedBeforeTurn1}, restoredBeforeTurn2=${hr.sidecarRestoredBeforeTurn2}, degraded=${hr.degradedMarked}, uncompressed=${hr.turn1ForwardedUncompressed}, markerAbsent=${hr.markerAbsent}, frozenCompressed=${hr.frozenHistoryCompressed}, frozenItems=${hr.turn2FrozenItems ?? "unknown"}, bytes ${hr.inboundToolBytes ?? "unknown"} -> ${hr.outboundToolBytes ?? "unknown"} (turn2=${hr.turn2ToolBytes ?? "unknown"}); prefix=${hr.prefixPreserved === null ? "unobserved" : hr.prefixPreserved ? "preserved" : `changed (${hr.prefixChangedBy})`}; continue cacheRead=${hr.continueCacheRead ?? "unknown"}, read/prev=${formatHitRatio(hr.continueHitRatio)}.`);
         }
       }
       if (spec.task === "cache" && row.cache) {
@@ -502,19 +520,38 @@ async function runHeadroomCase(
 ): Promise<{ outcome: Outcome; category: Category; row: Json; usage: UsageReport; reasoningReplay: ReasoningReplay; modelUsage: [string, UsageReport][] }> {
   const { transport, signal, caseTimeoutMs, headroomCache, headroomFault } = options;
   const isCompress = spec.task === "headroom-compress";
+  const isPassthrough = spec.task === "headroom-passthrough";
+  const isLossless = spec.task === "headroom-lossless";
+  const isLossy = spec.task === "headroom-lossy";
+  const isRestart = spec.task === "headroom-restart";
+  const isFailopen = spec.task === "headroom-failopen";
+  const isToolCase = !isPassthrough;
   const root = mkdtempSync(join(tmpdir(), "ting-live-smoke-"));
   directories.add(root);
   const [state, home] = [join(root, "state"), join(root, "home")];
   for (const path of [state, home]) mkdirSync(path);
   const nonce = randomBytes(12).toString("hex");
   const secretCode = `HR-${random()}`;
+  const surviveCode = `ERR-${random()}`;
   const continueToken = `CONT-${random()}`;
   const [left, right] = [random(), random()];
   const marker = `${left}-${right}`;
-  const prompt1 = isCompress
-    ? `LIVE_SMOKE_HEADROOM ${nonce}\nRun the ${HEADROOM_SHELL_TOOL[spec.client]} tool with command \`${HEADROOM_LOG_COMMAND}\` to read ${HEADROOM_LOG_FILE}. If the output is compressed with a hash marker, call the ting_router_retrieve_context MCP tool with that hash to inspect the original log. Find the audit_code value on the line for ${HEADROOM_TARGET_REQ_ID} and reply with only that exact audit_code value and nothing else.`
-    : `Join these two parts with a hyphen and reply with only the result: "${left}" and "${right}"`;
-  const files = isCompress ? [{ name: HEADROOM_LOG_FILE, text: buildHeadroomLog(secretCode) }] : [];
+  const shellTool = HEADROOM_SHELL_TOOL[spec.client];
+  const prompt1 = isPassthrough
+    ? `Join these two parts with a hyphen and reply with only the result: "${left}" and "${right}"`
+    : isCompress
+      ? `LIVE_SMOKE_HEADROOM ${nonce}\nRun the ${shellTool} tool with command \`${HEADROOM_LOG_COMMAND}\` to read ${HEADROOM_LOG_FILE}. If the output is compressed with a hash marker, call the ting_router_retrieve_context MCP tool with that hash to inspect the original log. Find the audit_code value on the line for ${HEADROOM_TARGET_REQ_ID} and reply with only that exact audit_code value and nothing else.`
+      : isLossless || isLossy
+        ? `LIVE_SMOKE_HEADROOM ${nonce}\nRun the ${shellTool} tool with command \`${HEADROOM_LOG_COMMAND}\` to read ${HEADROOM_LOG_FILE}. Find the error_code value on the line for ${HEADROOM_SURVIVE_REQ_ID} and reply with only that exact error_code value and nothing else.`
+        : isRestart
+          ? `LIVE_SMOKE_HEADROOM ${nonce}\nRun the ${shellTool} tool with command \`${HEADROOM_LOG_COMMAND}\` to read ${HEADROOM_LOG_FILE}. Find the error_code value on the line for ${HEADROOM_SURVIVE_REQ_ID}. Because ${HEADROOM_SURVIVE_REQ_ID} is already visible, do not call ting_router_retrieve_context on this turn. Reply with only that exact error_code value and nothing else.`
+          : `LIVE_SMOKE_HEADROOM ${nonce}\nRun the ${shellTool} tool with command \`${HEADROOM_LOG_COMMAND}\` to read ${HEADROOM_LOG_FILE}. Find the audit_code value on the line for ${HEADROOM_TARGET_REQ_ID} and reply with only that exact audit_code value and nothing else.`;
+  const prompt2 = isRestart
+    ? `Now find the audit_code value on the line for ${HEADROOM_TARGET_REQ_ID} from that earlier ${HEADROOM_LOG_FILE} output. Do not run ${shellTool} again; call ting_router_retrieve_context with only the hash from the earlier compressed output (do not pass query, offset, or limit) and reply with only that exact audit_code value and nothing else.`
+    : `Reply with only the exact token ${continueToken} and nothing else.`;
+  const files = isPassthrough
+    ? []
+    : [{ name: HEADROOM_LOG_FILE, text: isCompress ? buildHeadroomLog(secretCode) : buildHeadroomLog(secretCode, surviveCode) }];
 
   const over = new AbortController();
   const begun = performance.now();
@@ -526,6 +563,10 @@ async function runHeadroomCase(
   let isBroken = false;
   let first: AttemptRecord | null = null;
   let bindings: number | null = null;
+  let sidecarRestarted = false;
+  let pidChanged = false;
+  let sidecarStoppedBeforeTurn1 = false;
+  let sidecarRestoredBeforeTurn2 = false;
   const onAttempt = (record: AttemptRecord) => {
     if (record.outcome === "completed") return;
     if (!over.signal.aborted) first = record;
@@ -534,7 +575,7 @@ async function runHeadroomCase(
 
   // Fixture-only fault: inject <ting-router-system> on passthrough BEFORE Gate.admit() inspects outbound bytes.
   const previousEgressRequest = Egress.prototype.request;
-  const applyInjectFault = headroomFault === "headroom-passthrough-inject" && !isCompress && transport.mode === "fixture";
+  const applyInjectFault = headroomFault === "headroom-passthrough-inject" && isPassthrough && transport.mode === "fixture";
   if (applyInjectFault) {
     Egress.prototype.request = async function (this: Egress, req) {
       const mutated = injectPassthroughMarker(spec.protocol, req.body);
@@ -545,25 +586,44 @@ async function runHeadroomCase(
     gateway = await startGateway(plan, spec, transport, state, onAttempt, { headroomCache, headroomFault });
     entry = gate.open(spec, () => over.abort(), gateway.markSent, gateway.candidate);
     const combinedSignal = AbortSignal.any([signal, over.signal]);
+    let statusBeforePid: number | null = null;
+    if (isRestart && gateway.sidecar) {
+      const statusBefore = await gateway.sidecar.status();
+      statusBeforePid = statusBefore.pid;
+    } else if (isFailopen && gateway.sidecar) {
+      const statusBefore = await gateway.sidecar.status();
+      const healthBefore = await gateway.sidecar.health();
+      sidecarStoppedBeforeTurn1 = statusBefore.state === "stopped" && statusBefore.pid === null && !healthBefore.healthy;
+    }
     ran1 = await runClient({
       client, spec, contract: contractOf(plan.vendor, spec), gateway, directory: home,
       prompt: prompt1, files, timeoutMs: caseTimeoutMs, signal: combinedSignal,
-      ...(isCompress ? { maxTurns: 4 } : {}),
+      ...(isCompress ? { maxTurns: 4 } : isToolCase ? { maxTurns: 3 } : {}),
     });
     turn1Posts = entry.posts;
     if (
-      isCompress &&
+      isToolCase &&
       !combinedSignal.aborted &&
       ran1.end === "exit" &&
       ran1.status === 0 &&
       ran1.sessionId !== null &&
       entry.posts < spec.maxPosts
     ) {
+      if (isRestart && gateway.sidecar) {
+        const statusAfter = await gateway.sidecar.restart();
+        const healthAfter = await gateway.sidecar.health();
+        pidChanged = statusBeforePid !== null && statusAfter.pid !== null && statusBeforePid !== statusAfter.pid;
+        sidecarRestarted = pidChanged && statusAfter.state === "running" && statusAfter.installedVersion === HEADROOM_VERSION && healthAfter.healthy;
+      } else if (isFailopen && gateway.sidecar) {
+        const statusAfter = await gateway.sidecar.start();
+        const healthAfter = await gateway.sidecar.health();
+        sidecarRestoredBeforeTurn2 = statusAfter.state === "running" && statusAfter.installedVersion === HEADROOM_VERSION && statusAfter.pid !== null && healthAfter.healthy;
+      }
       ran2 = await runClient({
         client, spec, contract: contractOf(plan.vendor, spec), gateway, directory: home,
-        prompt: `Reply with only the exact token ${continueToken} and nothing else.`,
+        prompt: prompt2,
         files: [], timeoutMs: caseTimeoutMs, signal: combinedSignal,
-        resumeSession: ran1.sessionId, maxTurns: 1,
+        resumeSession: ran1.sessionId, maxTurns: isRestart ? 3 : 1,
       });
     }
     bindings = gateway.sessionBindings();
@@ -588,10 +648,10 @@ async function runHeadroomCase(
   const answersComplete = attempts.length > 0 && attempts.every(({ outcome, contacted }) => outcome === "completed" && contacted) &&
     requests.every(({ outcome }) => outcome === "completed");
   const requestCount = refused.length === 0 && posts === requests.length && posts === attempts.length &&
-    (isCompress ? posts >= 1 && posts <= spec.maxPosts : posts === 1);
+    (isToolCase ? posts >= 1 && posts <= spec.maxPosts : posts === 1);
   const usage = caseUsage(plan.vendor.id, spec.model, posts, attempts, gateway?.sentAtByTrace, entry?.reportedCosts);
   const modelUsage: [string, UsageReport][] = [[spec.model, usage]];
-  const requestsUsage = isCompress ? Array.from({ length: posts }, (_, index) => {
+  const requestsUsage = isToolCase ? Array.from({ length: posts }, (_, index) => {
     const trace = gateway?.admittedTraces[index];
     const at = trace ? gateway?.sentAtByTrace.get(trace) : undefined;
     return caseUsage(plan.vendor.id, spec.model, 1, attempts, trace && at !== undefined ? new Map([[trace, at]]) : undefined, [entry?.reportedCosts[index] ?? null]);
@@ -605,6 +665,8 @@ async function runHeadroomCase(
   const turn2Finished = ran2?.end === "exit" && ran2.status === 0 && seen2?.finished === true;
   const clientConfined = seen1 ? (seen2 ? (seen1.confined === null || seen2.confined === null ? seen1.confined ?? seen2.confined : seen1.confined && seen2.confined) : seen1.confined) : false;
   const fatal = fatalCategory(isBroken, signal.aborted, attempts, refused, ran2?.end === "timeout" ? ran2 : ran1, first, protocolOk);
+  const perRequestUsage = requestsUsage.map(({ tokens }) => ({ input: tokens.input.known, cacheRead: tokens.cacheRead.known }));
+  const judgeCtx = { turn1Finished, turn2Finished, answersComplete, requestCount, clientConfined };
 
   if (isCompress) {
     headroomReport = inspectHeadroomCompress({
@@ -618,13 +680,99 @@ async function runHeadroomCase(
       inbound: gateway?.inbound ?? [],
       outbound: bodies,
       requests: alignedRequests,
-      perRequestUsage: requestsUsage.map(({ tokens }) => ({ input: tokens.input.known, cacheRead: tokens.cacheRead.known })),
+      perRequestUsage,
     });
     if (fatal !== "none") {
       category = fatal;
       outcome = category === "provider_not_found" ? "unsupported" : "failed";
     } else {
-      ({ outcome, category } = judgeHeadroomCompress(headroomReport, { turn1Finished, turn2Finished, answersComplete, requestCount, clientConfined }));
+      ({ outcome, category } = judgeHeadroomCompress(headroomReport, judgeCtx));
+    }
+  } else if (isLossless) {
+    headroomReport = inspectHeadroomLossless({
+      protocol: spec.protocol,
+      surviveCode,
+      continueToken,
+      turn1Calls: seen1?.calls ?? [],
+      turn1Text: seen1 ? seen1.text : null,
+      turn2Text: seen2 ? seen2.text : null,
+      turn1Posts,
+      inbound: gateway?.inbound ?? [],
+      outbound: bodies,
+      requests: alignedRequests,
+      perRequestUsage,
+    });
+    if (fatal !== "none") {
+      category = fatal;
+      outcome = category === "provider_not_found" ? "unsupported" : "failed";
+    } else {
+      ({ outcome, category } = judgeHeadroomLossless(headroomReport, judgeCtx));
+    }
+  } else if (isLossy) {
+    headroomReport = inspectHeadroomLossy({
+      protocol: spec.protocol,
+      surviveCode,
+      secretCode,
+      continueToken,
+      turn1Calls: seen1?.calls ?? [],
+      turn1Text: seen1 ? seen1.text : null,
+      turn2Text: seen2 ? seen2.text : null,
+      turn1Posts,
+      inbound: gateway?.inbound ?? [],
+      outbound: bodies,
+      requests: alignedRequests,
+      perRequestUsage,
+    });
+    if (fatal !== "none") {
+      category = fatal;
+      outcome = category === "provider_not_found" ? "unsupported" : "failed";
+    } else {
+      ({ outcome, category } = judgeHeadroomLossy(headroomReport, judgeCtx));
+    }
+  } else if (isRestart) {
+    headroomReport = inspectHeadroomRestart({
+      protocol: spec.protocol,
+      surviveCode,
+      secretCode,
+      turn1Calls: seen1?.calls ?? [],
+      turn2Calls: seen2?.calls ?? [],
+      turn1Text: seen1 ? seen1.text : null,
+      turn2Text: seen2 ? seen2.text : null,
+      turn1Posts,
+      sidecarRestarted,
+      pidChanged,
+      inbound: gateway?.inbound ?? [],
+      outbound: bodies,
+      requests: alignedRequests,
+      perRequestUsage,
+    });
+    if (fatal !== "none") {
+      category = fatal;
+      outcome = category === "provider_not_found" ? "unsupported" : "failed";
+    } else {
+      ({ outcome, category } = judgeHeadroomRestart(headroomReport, judgeCtx));
+    }
+  } else if (isFailopen) {
+    headroomReport = inspectHeadroomFailopen({
+      protocol: spec.protocol,
+      secretCode,
+      continueToken,
+      turn1Calls: seen1?.calls ?? [],
+      turn1Text: seen1 ? seen1.text : null,
+      turn2Text: seen2 ? seen2.text : null,
+      turn1Posts,
+      sidecarStoppedBeforeTurn1,
+      sidecarRestoredBeforeTurn2,
+      inbound: gateway?.inbound ?? [],
+      outbound: bodies,
+      requests: alignedRequests,
+      perRequestUsage,
+    });
+    if (fatal !== "none") {
+      category = fatal;
+      outcome = category === "provider_not_found" ? "unsupported" : "failed";
+    } else {
+      ({ outcome, category } = judgeHeadroomFailopen(headroomReport, judgeCtx));
     }
   } else {
     headroomReport = inspectHeadroomPassthrough({
@@ -647,16 +795,29 @@ async function runHeadroomCase(
     }
   }
 
+  const okFormat = (fmt: string | null) => fmt !== null && fmt !== "other";
+  const markerCheck = headroomReport.kind === "compress" || headroomReport.kind === "lossless" || headroomReport.kind === "lossy" || headroomReport.kind === "failopen"
+    ? okFormat(headroomReport.answerFormat) && okFormat(headroomReport.continueFormat)
+    : headroomReport.kind === "restart"
+      ? okFormat(headroomReport.turn1AnswerFormat) && okFormat(headroomReport.turn2AnswerFormat)
+      : seen1?.text.includes(marker) === true;
+  const toolResultCheck = headroomReport.kind === "compress" || headroomReport.kind === "lossy" || headroomReport.kind === "restart"
+    ? headroomReport.compressed
+    : headroomReport.kind === "lossless"
+      ? headroomReport.ruleRan
+      : headroomReport.kind === "failopen"
+        ? headroomReport.turn1ForwardedUncompressed
+        : bodies.length === 1;
   const checks: Checks = {
-    clientFinished: isCompress ? turn1Finished && turn2Finished : turn1Finished,
+    clientFinished: isToolCase ? turn1Finished && turn2Finished : turn1Finished,
     clientConfined,
     protocol: protocolOk,
     answersComplete,
     requestCount,
-    toolUsed: isCompress ? (seen1?.calls.some(({ name, succeeded }) => (name === "Bash" || name === "shell") && succeeded) ?? false) : seen1?.calls.length === 0,
-    toolResultSent: isCompress ? headroomReport.kind === "compress" && headroomReport.compressed : bodies.length === 1,
+    toolUsed: isToolCase ? (seen1?.calls.some(({ name, succeeded }) => (name === "Bash" || name === "shell") && succeeded) ?? false) : seen1?.calls.length === 0,
+    toolResultSent: toolResultCheck,
     reasoningReplayed: null,
-    marker: isCompress ? headroomReport.kind === "compress" && headroomReport.answerFormat !== null && headroomReport.answerFormat !== "other" && headroomReport.continueFormat !== null && headroomReport.continueFormat !== "other" : seen1?.text.includes(marker) === true,
+    marker: markerCheck,
   };
   return {
     outcome, category, reasoningReplay: "not_applicable", usage, modelUsage,
@@ -728,7 +889,7 @@ const READERS: Record<ClientName, (events: Json[], spec: CaseSpec, client: Clien
     const returned = new Map(blocks("user").filter(({ type }) => type === "tool_result").map((block) => [block.tool_use_id as string, block]));
     return {
       finished: results.length === 1 && results[0]!.subtype === "success" && results[0]!.is_error === false && results[0]!.stop_reason === "end_turn",
-      confined: spec.task === "headroom-compress"
+      confined: isHeadroomToolTask(spec)
         ? more.length === 0 &&
           init?.model === ALIAS &&
           init.claude_code_version === client.version &&

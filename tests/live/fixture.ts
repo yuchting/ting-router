@@ -25,9 +25,10 @@ import { solveRoute } from "./puzzle.ts";
  * - cache-unverified: a long-prefix continuation does not report how much it read from the cache.
  * - reject-continuation: a provider refuses the second request, after a demonstrated tool call.
  * - headroom-skip-retrieve: answers without calling ting_router_retrieve_context on a compressed log.
- * - headroom-wrong-answer: retrieves properly but alters the reported audit_code.
+ * - headroom-early-retrieve: calls ting_router_retrieve_context already on Turn 1 of the restart case.
+ * - headroom-wrong-answer: retrieves properly but alters the reported audit_code or error_code.
  */
-export type Fault = "wrong-file" | "wrong-left" | "wrapped-final" | "extra-final" | "empty-thinking" | "signature-only" | "wrong-final" | "reject-continuation" | "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | "cache-miss" | "cache-unverified" | "headroom-skip-retrieve" | "headroom-wrong-answer" | { status: number };
+export type Fault = "wrong-file" | "wrong-left" | "wrapped-final" | "extra-final" | "empty-thinking" | "signature-only" | "wrong-final" | "reject-continuation" | "loop" | "hang" | "cut" | "endless" | "wrong" | "no-tool" | "echo-error" | "echo-answer" | "no-reasoning" | "late-reasoning" | "cache-miss" | "cache-unverified" | "headroom-skip-retrieve" | "headroom-early-retrieve" | "headroom-wrong-answer" | { status: number };
 
 export interface Fixture extends Pick<FakeUpstream, "origin" | "requests" | "close"> {
   fault: Fault | null;
@@ -50,6 +51,16 @@ function headroomStep(protocol: Protocol, body: Json, entries: Json[], last: Jso
   const lastText = JSON.stringify(last ?? null);
   const contMatch = /Reply with only the exact token (CONT-[0-9A-F]{10})\b/.exec(lastText);
   if (contMatch) return { text: contMatch[1]! };
+  const isRestartTurn2 = result === undefined && lastText.includes("from that earlier service.log output") && lastText.includes("audit_code");
+  if (isRestartTurn2) {
+    if (fault === "headroom-skip-retrieve") return { text: "Unable to find req-0066." };
+    const earlierHashes = extractCcrMarkerHashes(entries);
+    const retrieveTool = findToolName(protocol, body.tools, (name) => matchesMcpToolName(name, "ting_router_retrieve_context"));
+    if (earlierHashes.length > 0 && retrieveTool) {
+      return { call: { name: retrieveTool, input: { hash: earlierHashes[0]! } } };
+    }
+    return { text: "Unable to retrieve compressed output." };
+  }
   const shellTool = findToolName(protocol, body.tools, (name) => name === "Bash" || name === "shell");
   if (result === undefined) {
     if (shellTool && fault !== "no-tool") return { call: { name: shellTool, input: { command: "cat service.log" } } };
@@ -58,6 +69,21 @@ function headroomStep(protocol: Protocol, body: Json, entries: Json[], last: Jso
   if (fault === "loop" && shellTool) return { call: { name: shellTool, input: { command: "cat service.log" } } };
   const resultText = typeof result === "string" ? result : JSON.stringify(result);
   const hashes = extractCcrMarkerHashes(result);
+  const firstUserText = JSON.stringify(entries.find((entry) => entry?.role === "user") ?? "");
+  const asksErrorCode = firstUserText.includes("error_code") && !entries.some((entry) => entry?.role === "user" && JSON.stringify(entry).includes("from that earlier service.log output"));
+  if (asksErrorCode) {
+    if (fault === "headroom-early-retrieve" && hashes.length > 0) {
+      const retrieveTool = findToolName(protocol, body.tools, (name) => matchesMcpToolName(name, "ting_router_retrieve_context"));
+      if (retrieveTool) return { call: { name: retrieveTool, input: { hash: hashes[0]! } } };
+    }
+    const errMatch = /error_code=(ERR-[0-9A-F]{10})/.exec(resultText);
+    if (!errMatch) return { text: "ERR-NOTFOUND" };
+    const code = errMatch[1]!;
+    if ((fault === "headroom-wrong-answer" || fault === "wrong-final") && hashes.length === 0) {
+      return { text: `${code.slice(0, -1)}${code.endsWith("0") ? "1" : "0"}` };
+    }
+    return { text: code };
+  }
   if (hashes.length > 0) {
     if (fault === "headroom-skip-retrieve") return { text: "Unable to find req-0066." };
     const retrieveTool = findToolName(protocol, body.tools, (name) => matchesMcpToolName(name, "ting_router_retrieve_context"));
@@ -70,7 +96,6 @@ function headroomStep(protocol: Protocol, body: Json, entries: Json[], last: Jso
   if (fault === "headroom-wrong-answer" || fault === "wrong-final") {
     return { text: `${code.slice(0, -1)}${code.endsWith("0") ? "1" : "0"}` };
   }
-  void entries;
   return { text: code };
 }
 
